@@ -461,7 +461,7 @@ function avvisoCreditoIA(){
 </nav>
 
 <script>
-var APP_VERSION='8.17.3';
+var APP_VERSION='8.18.0';
 var BUILD_VERSION=APP_VERSION, BUILD_NUM=APP_VERSION;
 var APP={key:'ordini',nome:'Ordini',versione:APP_VERSION,authKey:'or_auth_v2',oldAuthKey:'ceraldi_ordini_auth_session',
   markBg:'linear-gradient(145deg,#FFC04D 0%,#FF9F0A 50%,#C2410C 100%)',
@@ -1492,7 +1492,7 @@ function prodottoDaBarcode(lista, c){ return (lista || []).find(function(p){ ret
    ══════════════════════════════════════════════════════════════════ */
 var U = { nome: '', email: '', uid: '', admin: false, lettura: false };
 var CAT = [], CATMAP = {}, FORN = [], STORICO = [], RICH = [], PF = [], PD = [], PROFILI = [];
-var COLS = 'id,name,conf,cat,subcat,iva,prices,best,settore,settori_extra,updated_at,qty_min,nota_ordine,best_override,giacenza,scorta_min,barcode';
+var COLS = 'id,name,conf,cat,subcat,iva,prices,best,settore,settori_extra,updated_at,qty_min,nota_ordine,best_override,giacenza,scorta_min,barcode,kg_conf,al_kg';
 var SETTORI_BASE = ['Bar', 'Pasticceria', 'Cucina', 'Carta'];
 var STATO_SYNC = { ultimo: 0, errore: '' };
 
@@ -1520,23 +1520,120 @@ function fornNomi(){ return FORN.map(function(f){ return f.nome; }); }
 function fornDi(nome){ var k = String(nome || '').toLowerCase().trim(); return FORN.find(function(f){ return f.nome.toLowerCase() === k; }) || null; }
 function chiavePrezzo(p, forn){ if(!p || !p.prices || !forn) return null; if(p.prices[forn] !== undefined) return forn; var lo = forn.toLowerCase(); return Object.keys(p.prices).find(function(k){ return k.toLowerCase() === lo; }) || null; }
 function prezzoDi(p, forn){ var k = chiavePrezzo(p, forn); if(k == null) return null; var v = num(p.prices[k]); return v != null && v > 0 ? v : null; }
-// Tutti i prezzi del prodotto, dal più basso; "orfano" = fornitore che non esiste più
+/* ── Confezioni vendute a peso ─────────────────────────────────────
+   Alcuni fornitori fatturano al chilo merce che si ordina a confezione
+   (25 kg di farina a 0,92 €/kg). Il prodotto ricorda:
+     kg_conf = quanti chili ha la confezione che si ordina
+     al_kg   = i fornitori il cui prezzo salvato è al chilo
+   prezzoDi() resta il prezzo come lo scrive la fattura (serve ai confronti);
+   tutto ciò che si ordina o si paga usa prezzoConf(). */
+function kgConf(p){ var k = num(p && p.kg_conf); return k != null && k > 0 ? k : null; }
+function alKg(p, forn){ if(!kgConf(p) || !forn) return false; var lo = String(forn).toLowerCase(); return (p.al_kg || []).some(function(f){ return String(f).toLowerCase() === lo; }); }
+// Prezzo di UNA confezione ordinata (v = prezzo salvato o appena arrivato; se manca lo prende dal prodotto)
+function prezzoConf(p, forn, v){ if(v === undefined) v = prezzoDi(p, forn); return v != null && alKg(p, forn) ? r2x(v * kgConf(p)) : v; }
+function numTesto(n){ return String(r2x(n)).replace('.', ','); }
+// Come si presenta la confezione: "CT da 10 kg" (nel messaggio al fornitore e nelle schede)
+function confTesto(p){ var k = kgConf(p), c = String((p && p.conf) || '').trim(); if(!k) return c; return (c && !/^(KG|GR)$/i.test(c) ? c : 'CF') + ' da ' + numTesto(k) + ' kg'; }
+// al_kg aggiornato: stato = true (al chilo), false (a confezione), null (non so: lascio com'è)
+function segnaAlKg(lista, forn, stato){
+  var lo = String(forn).toLowerCase(), gia = (lista || []).some(function(f){ return String(f).toLowerCase() === lo; });
+  if(stato == null) return lista || null;
+  var l = (lista || []).filter(function(f){ return String(f).toLowerCase() !== lo; }); if(stato) l.push(forn);
+  return stato === gia ? (lista || null) : (l.length ? l : null);
+}
+function unitaAlKg(um){ return /^(KG\.?|KGM|CHILI|CHILO|CHILOGRAMMI)$/i.test(String(um || '').trim()); }
+// Pesi di confezione scritti in una descrizione, dal più probabile: prima "2,5X4", poi "KG 25", poi i grammi
+function pesiDa(testo){
+  var s = ' ' + String(testo || '').toUpperCase().replace(/(\d),(\d)/g, '$1.$2') + ' ', out = [], m;
+  var N = '(\\d+(?:\\.\\d+)?)', KG = '(?:KG|CHILI)(?![A-Z])\\.?';
+  function metti(v){ v = r2x(v); if(v > 0 && v <= 1000 && out.indexOf(v) < 0) out.push(v); }
+  function tutti(re, fn){ var r = new RegExp(re, 'g'); while((m = r.exec(s))) fn(m); }
+  tutti(KG + '\\s*' + N + '\\s*X\\s*(\\d+)(?![\\d.])', function(m){ metti(Number(m[1]) * Number(m[2])); });          // KG 2,5X4
+  tutti('(\\d+)\\s*X\\s*' + N + '\\s*' + KG + '(?!\\s*\\d)', function(m){ metti(Number(m[1]) * Number(m[2])); });        // 2X5KG
+  tutti('(\\d+)\\s*X\\s*' + KG + '\\s*' + N, function(m){ metti(Number(m[1]) * Number(m[2])); });                          // 4 X KG 2,5
+  tutti('(?<![A-Z])' + KG + '\\s*' + N, function(m){ metti(Number(m[1])); });                                                // KG 25
+  tutti(N + '\\s*' + KG + '(?!\\s*\\d)', function(m){ metti(Number(m[1])); });                                                // 25 KG (non "6X6 KG 5")
+  tutti('(?<![A-Z])GR\\.?\\s*(\\d{2,5})(?![\\d.])', function(m){ metti(Number(m[1]) / 1000); });                                   // GR.800
+  tutti('(?<![\\d.])(\\d{2,5})\\s*GR(?![A-Z])', function(m){ metti(Number(m[1]) / 1000); });
+  return out;
+}
+function confezioniIntere(qta, kg){ var n = Number(qta) / kg; return n >= 0.999 && Math.abs(n - Math.round(n)) < 0.001; }
+function tipoConfezione(testi, attuale){
+  var s = ' ' + testi.join(' ').toUpperCase() + ' ';
+  if(/\bSACCO\b|\bSACCHI\b|\bSACCHETT/.test(s)) return { tipo: 'SAC' };
+  if(/\bSECCHI|\bSECCHIEL/.test(s)) return { tipo: 'SEC' };
+  if(/\bFUST/.test(s)) return { tipo: 'FU' };
+  if(/\bLATTA\b|\bLATTE DA\b/.test(s)) return { tipo: 'LAT' };
+  if(/\bCARTON[EI]\b|\bCT\b|\d\s*X\s*\d+(?:[.,]\d+)?\s*KG|KG\.?\s*\d+(?:[.,]\d+)?\s*X\s*\d/.test(s)) return { tipo: 'CT' };
+  if(/\bCONFEZIO|\bCONF\b|\bCF\b/.test(s)) return { tipo: 'CF' };
+  var c = String(attuale || '').trim();
+  if(c && !/^(KG|GR)$/i.test(c)) return { tipo: c };
+  return { tipo: 'CF', incerto: true };
+}
+/* Il prodotto si ordina a confezione ma si paga al chilo? Legge nome e righe di fattura e fa la doppia conferma
+   (quantità × prezzo = totale riga, quantità = confezioni intere).
+   righe: [{ forn, descr, qta, pu, um, tot, sc }] dalla più recente.
+   Risposta: null = non riguarda il prodotto · { esito: 'chili' } = si ordina a chili ·
+   { esito: 'ok' | 'dubbia', kg, tipo, alKg: [fornitori], motivi: [...], scelte: [kg possibili] } */
+function analizzaConfezione(p, righe){
+  var prezzi = {}; Object.keys(p.prices || {}).forEach(function(f){ var v = num(p.prices[f]); if(v > 0) prezzi[f] = v; });
+  var fornitori = Object.keys(prezzi), prova = {};
+  // un prezzo "torna" con una riga se è la stessa grandezza (differenze di IVA e piccoli rincari)
+  function torna(v, pu){ var q = pu > 0 ? v / pu : 0; return q >= 0.8 && q <= 1.5; }
+  fornitori.forEach(function(f){
+    var mie = righe.filter(function(r){ return r.um && String(r.forn || '').toLowerCase() === f.toLowerCase(); });
+    var buone = mie.filter(function(r){ return torna(prezzi[f], r.pu); }), r = buone[0] || mie[0];
+    if(r) prova[f] = { kg: unitaAlKg(r.um), torna: !!buone.length };
+  });
+  var certiKg = fornitori.filter(function(f){ return prova[f] && prova[f].kg && prova[f].torna; });
+  if(!certiKg.length) return null;
+  var aPeso = righe.filter(function(r){ return unitaAlKg(r.um); }), nelNome = pesiDa(p.name), motivi = [], kg = null;
+  var pesate = aPeso.map(function(r){ var c = pesiDa(r.descr); if(!c.length) return null; var giusto = c.filter(function(w){ return confezioniIntere(r.qta, w); }); var preferito = giusto.filter(function(w){ return nelNome.indexOf(w) >= 0; })[0]; return { r: r, kg: preferito || giusto[0] || c[0], intere: !!giusto.length }; }).filter(Boolean);
+  // senza peso nel nome vale solo l'ultima fattura: una vecchia riga di un altro formato non decide
+  if(!nelNome.length && (!pesate.length || pesate[0].r !== aPeso[0])) return { esito: 'chili' };
+  if(pesate.length){
+    var u = pesate[0]; kg = u.kg;
+    if(!u.intere) motivi.push('In fattura ' + numTesto(u.r.qta) + ' kg non fanno confezioni intere da ' + numTesto(kg) + ' kg');
+    if(nelNome.length && nelNome.indexOf(kg) < 0) motivi.push('Nel nome ci sono ' + numTesto(nelNome[0]) + ' kg, nell\'ultima fattura ' + numTesto(kg) + ' kg: controlla che sia lo stesso prodotto');
+  } else {
+    var ok = nelNome.filter(function(w){ return aPeso.every(function(r){ return confezioniIntere(r.qta, w); }); })[0]; kg = ok || nelNome[0];
+    if(!ok) motivi.push('Le quantità fatturate non fanno confezioni intere da ' + numTesto(kg) + ' kg');
+  }
+  var conTotale = aPeso.filter(function(r){ return num(r.tot) != null; })[0];
+  if(!conTotale) motivi.push('Manca il totale di riga per la doppia conferma');
+  else{
+    var lordo = conTotale.qta * conTotale.pu, netto = lordo * (1 - (num(conTotale.sc) || 0) / 100), t = num(conTotale.tot), toll = Math.max(0.02, Math.abs(t) * 0.005);
+    if(Math.abs(lordo - t) > toll && Math.abs(netto - t) > toll) motivi.push('In fattura quantità × prezzo non fa il totale di riga');
+  }
+  var lista = [];
+  fornitori.forEach(function(f){
+    if(prova[f]){ if(prova[f].kg) lista.push(f); if(!prova[f].torna && kg !== 1) motivi.push('Il prezzo di ' + f + ' non torna con le sue fatture'); return; }
+    if(kg === 1) return;
+    // nessuna fattura di questo fornitore: propongo dalla grandezza del prezzo, ma decidi tu
+    if(prezzi[f] < prezzi[certiKg[0]] * kg * 0.5) lista.push(f);
+    motivi.push('Di ' + f + ' non ho fatture: controlla se il suo prezzo è al chilo o a confezione');
+  });
+  var t2 = tipoConfezione([p.name].concat(pesate.length ? [pesate[0].r.descr] : []), p.conf), scelte = [];
+  [kg].concat(nelNome.slice(0, 1), pesate.map(function(x){ return x.kg; })).forEach(function(w){ if(w && scelte.indexOf(w) < 0) scelte.push(w); });
+  return { esito: motivi.length ? 'dubbia' : 'ok', descr: pesate.length ? pesate[0].r.descr : '', kg: kg, tipo: t2.tipo, tipoIncerto: !!t2.incerto, alKg: lista, motivi: motivi, scelte: scelte.slice(0, 3) };
+}
+// Tutti i prezzi del prodotto, dal più basso (prezzo = a confezione; base = com'è salvato); "orfano" = fornitore che non esiste più
 function prezziOrdinati(p){
   var ord = fornNomi();
   return Object.keys(p.prices || {}).map(function(k){
-    var f = fornDi(k); return { forn: f ? f.nome : k, chiave: k, prezzo: num(p.prices[k]), orfano: !f, pos: f ? ord.indexOf(f.nome) : 999 };
+    var f = fornDi(k), b = num(p.prices[k]); return { forn: f ? f.nome : k, chiave: k, base: b, alKg: alKg(p, k), prezzo: b != null && alKg(p, k) ? r2x(b * kgConf(p)) : b, orfano: !f, pos: f ? ord.indexOf(f.nome) : 999 };
   }).filter(function(x){ return x.prezzo != null && x.prezzo > 0; })
     .sort(function(a, b){ if(a.orfano !== b.orfano) return a.orfano ? 1 : -1; if(Math.abs(a.prezzo - b.prezzo) > 0.0005) return a.prezzo - b.prezzo; return a.pos - b.pos; });
 }
 // Fornitore "migliore": quello fissato a mano se valido, altrimenti il più economico
 function migliore(p){
   if(!p) return { forn: '', prezzo: 0, fisso: false };
-  if(p.best_override){ var f = fornDi(p.best_override), pr = prezzoDi(p, p.best_override); if(f && pr != null) return { forn: f.nome, prezzo: pr, fisso: true }; }
+  if(p.best_override){ var f = fornDi(p.best_override), pr = prezzoConf(p, p.best_override); if(f && pr != null) return { forn: f.nome, prezzo: pr, fisso: true }; }
   var l = prezziOrdinati(p).filter(function(x){ return !x.orfano; }), rep = l.filter(function(x){ return fornCompatibileProdotto(x.forn, p); });
   if(rep.length) l = rep;   // prima i fornitori del reparto del prodotto
   return l.length ? { forn: l[0].forn, prezzo: l[0].prezzo, fisso: false } : { forn: '', prezzo: 0, fisso: false };
 }
-function migliorNome(prices){ var p = { prices: prices || {} }; var m = migliore(p); return m.forn || ''; }
+function migliorNome(prices, conf){ var p = { prices: prices || {}, kg_conf: conf && conf.kg_conf, al_kg: conf && conf.al_kg }; var m = migliore(p); return m.forn || ''; }
 function coloreForn(nome){ var h = 0, s = String(nome || ''); for(var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return 'linear-gradient(145deg,hsl(' + h + ',70%,58%),hsl(' + ((h + 30) % 360) + ',65%,42%))'; }
 function iniziali(nome){ var p = String(nome || '?').replace(/[^A-Za-zÀ-ÿ0-9 ]/g, ' ').trim().split(/\s+/); return ((p[0] || '?')[0] + (p[1] ? p[1][0] : '')).toUpperCase(); }
 
@@ -1670,7 +1767,7 @@ async function aggiornaProdotto(id, campi){
 async function impostaPrezzi(id, mappa, opz){
   opz = opz || {};
   for(var tent = 0; tent < 4; tent++){
-    var fr = await api('catalogo_ceraldi?select=prices,best_override,updated_at&id=eq.' + encodeURIComponent(id));
+    var fr = await api('catalogo_ceraldi?select=prices,best_override,updated_at,kg_conf,al_kg&id=eq.' + encodeURIComponent(id));
     if(!fr || !fr.length) throw new Error('Prodotto non trovato');
     var prima = fr[0].prices || {}, p = Object.assign({}, prima), cambi = [];
     Object.keys(mappa).forEach(function(forn){
@@ -1680,10 +1777,16 @@ async function impostaPrezzi(id, mappa, opz){
       if(v == null){ if(p[forn] !== undefined){ delete p[forn]; cambi.push({ forn: forn, v: null }); } }
       else if(vecchio == null || Math.abs(vecchio - v) > 0.00005){ p[forn] = v; cambi.push({ forn: forn, v: v }); }
     });
-    var campi = { prices: p, best: migliorNome(p) };
+    // unità del prezzo: tolto il prezzo → tolgo anche "al chilo"; opz.alKg = { fornitore: true|false|null (non so) }
+    var al = fr[0].al_kg || null;
+    Object.keys(mappa).forEach(function(forn){ if(mappa[forn] == null) al = segnaAlKg(al, forn, false); else if(opz.alKg && opz.alKg[forn] != null) al = segnaAlKg(al, forn, opz.alKg[forn]); });
+    var cambiaAl = JSON.stringify(al) !== JSON.stringify(fr[0].al_kg || null);
+    var campi = { prices: p };
+    if(cambiaAl) campi.al_kg = al;
     if(opz.extra) Object.assign(campi, opz.extra);
+    campi.best = migliorNome(p, { kg_conf: campi.kg_conf !== undefined ? campi.kg_conf : fr[0].kg_conf, al_kg: campi.al_kg !== undefined ? campi.al_kg : fr[0].al_kg });
     if(fr[0].best_override && mappa.hasOwnProperty(fr[0].best_override) && mappa[fr[0].best_override] == null) campi.best_override = null;
-    if(!cambi.length && !opz.extra){ if(CATMAP[id]) CATMAP[id].prices = prima; return CATMAP[id]; }
+    if(!cambi.length && !opz.extra && !cambiaAl){ if(CATMAP[id]) CATMAP[id].prices = prima; return CATMAP[id]; }
     var r = await api('catalogo_ceraldi?id=eq.' + encodeURIComponent(id) + '&updated_at=eq.' + encodeURIComponent(fr[0].updated_at) + '&select=' + COLS,
       { method: 'PATCH', prefer: 'return=representation', body: campi });
     if(r && r.length){ sostituisciProdotto(r[0]); sincronizzaPrezziCeraldi(id, cambi, opz.fonte); return r[0]; }
@@ -1726,18 +1829,21 @@ async function nuovoProdotto(campi, opz){
   if(!campi.name) throw new Error('Manca il nome');
   // Prima di creare: c'è già? Allora aggiorno quello (prezzi e campi vuoti) invece di fare un doppione
   if(!opz.forza){
-    var u = trovaUguale(campi.name, { prezzi: campi.prices, settore: campi.settore });
+    var u = trovaUguale(opz.confronta || campi.name, { prezzi: campi.prices, settore: campi.settore });
     if(u.sicuro){
       var es = u.sicuro, mp = {};
       Object.keys(campi.prices || {}).forEach(function(f){ var v = num(campi.prices[f]); if(v > 0 && prezzoDi(es, f) == null) mp[f] = v; });
-      var extra = {}; ['conf', 'cat', 'barcode', 'iva'].forEach(function(k){ if(campi[k] && !es[k]) extra[k] = campi[k]; });
-      if(Object.keys(mp).length) es = await impostaPrezzi(es.id, mp, Object.keys(extra).length ? { extra: extra } : {});
+      var extra = {}; ['conf', 'cat', 'subcat', 'barcode', 'iva'].forEach(function(k){ if(campi[k] && !es[k]) extra[k] = campi[k]; });
+      // se ha già dei prezzi, la confezione a peso la decidi in "Confezioni da controllare" (non so in che unità sono)
+      if(kgConf(campi) && !kgConf(es) && !Object.keys(es.prices || {}).length){ extra.kg_conf = campi.kg_conf; extra.conf = campi.conf || es.conf; }
+      var alNuovi = {}; Object.keys(mp).forEach(function(f){ if(kgConf(campi) && (kgConf(extra) || kgConf(es)) === kgConf(campi)) alNuovi[f] = alKg(campi, f); });
+      if(Object.keys(mp).length) es = await impostaPrezzi(es.id, mp, { extra: Object.keys(extra).length ? extra : null, alKg: alNuovi });
       else if(Object.keys(extra).length) es = await aggiornaProdotto(es.id, extra);
       salvaAlias(campi.name, es.id);
       return Object.assign({}, es, { _esistente: true });
     }
   }
-  campi.best = migliorNome(campi.prices);
+  campi.best = migliorNome(campi.prices, campi);
   var top = await api('catalogo_ceraldi?select=id&order=id.desc&limit=1');
   var id = (top && top[0] ? top[0].id : 0) + 1;
   for(var tent = 0; tent < 6; tent++){
@@ -2067,8 +2173,8 @@ async function rinominaFornitore(f, nuovo, avanzamento){
   for(var i = 0; i < coinvolti.length; i++){
     var p = coinvolti[i], m = {}, k = chiavePrezzo(p, vecchio);
     try{
-      if(k != null){ m[nuovo] = num(p.prices[k]); m[k] = null; }
-      await impostaPrezzi(p.id, m, String(p.best_override || '').toLowerCase() === vecchio.toLowerCase() ? { extra: { best_override: nuovo } } : {});
+      var al = {}; if(k != null){ m[nuovo] = num(p.prices[k]); m[k] = null; if(kgConf(p)) al[nuovo] = alKg(p, k); }
+      await impostaPrezzi(p.id, m, { alKg: al, extra: String(p.best_override || '').toLowerCase() === vecchio.toLowerCase() ? { best_override: nuovo } : null });
     }catch(e){ falliti++; _registraErrore('rinomina', p.id + ': ' + e.message); }
     if(avanzamento) avanzamento(i + 1, coinvolti.length);
   }
@@ -2119,7 +2225,9 @@ async function caricaRichieste(){
   RICH = r || []; lsSet('or8_rich', RICH);
 }
 async function caricaPF(){
-  PF = await api('prezzi_da_fatture?select=*&stato=in.(pending,new_product,new_price,review,no_match)&order=data_fattura.desc.nullslast,id.desc&limit=800') || [];
+  var l = await api('prezzi_da_fatture?select=*&stato=in.(pending,new_product,new_price,review,no_match)&order=data_fattura.desc.nullslast,id.desc&limit=800') || [];
+  try{ await completaUnita(l, true); }catch(e){ _registraErrore('unità fatture', e.message); }
+  PF = l;
 }
 async function caricaPD(){ PD = await api('prezzi_difformi?select=*&stato=eq.attivo&order=data.desc&limit=600') || []; }
 async function caricaProfili(){
@@ -2609,6 +2717,11 @@ function prezziUniti(righe, tenuto){
   });
   return out;
 }
+// quali fornitori restano "al chilo" dopo un'unione: guardo la scheda da cui arriva il prezzo
+function alKgUniti(righe, prezzi){
+  var l = Object.keys(prezzi).filter(function(f){ var r = righe.find(function(x){ var v = prezzoDi(x, f); return v != null && Math.abs(v - prezzi[f]) < 0.00005; }); return r && alKg(r, f); });
+  return l.length ? l : null;
+}
 async function unisciGruppo(ids, tieniId, opz){
   opz = opz || {};
   if(U.lettura) throw new Error('Accesso in sola lettura');
@@ -2624,8 +2737,11 @@ async function unisciGruppo(ids, tieniId, opz){
   await caricaProvePrezzi(ids);
   var pd = prezziDatati(tutte);
   var campi = { prices: pd.prezzi };
-  campi.best = migliorNome(campi.prices);
   ['conf', 'cat', 'subcat', 'iva', 'barcode', 'qty_min', 'settore'].forEach(function(k){ if(tieni[k] == null || tieni[k] === ''){ var v = via.map(function(r){ return r[k]; }).find(function(x){ return x != null && x !== ''; }); if(v != null) campi[k] = v; } });
+  // confezioni a peso: ogni prezzo tenuto resta con la sua unità
+  var conKg = tutte.filter(kgConf)[0];
+  if(conKg){ var u = alKgUniti(tutte, campi.prices); if(!kgConf(tieni)){ campi.kg_conf = conKg.kg_conf; campi.conf = conKg.conf || campi.conf; } campi.al_kg = u; }
+  campi.best = migliorNome(campi.prices, Object.assign({}, tieni, campi));
   var g = tutte.filter(function(r){ return r.giacenza != null; }).sort(function(a, b){ return String(b.updated_at).localeCompare(String(a.updated_at)); })[0];
   if(g && g.giacenza !== tieni.giacenza) campi.giacenza = g.giacenza;
   var sm = tutte.map(function(r){ return r.scorta_min; }).filter(function(x){ return x != null; });
@@ -2885,7 +3001,7 @@ async function sostituisciFornitore(vecchio, nuovo, avanz){
   if(nuovo != null){ var fn = fornDi(nuovo); if(!fn) throw new Error('Scegli un fornitore esistente'); nuovo = fn.nome; if(vecchio.toLowerCase() === nuovo.toLowerCase()) return { n: 0 }; }
   var coinvolti = CAT.filter(function(p){ return chiavePrezzo(p, vecchio) != null || String(p.best_override || '').toLowerCase() === vecchio.toLowerCase(); });
   await caricaProvePrezzi(coinvolti.map(function(p){ return p.id; }));
-  var prima = coinvolti.map(function(p){ return { id: p.id, prices: JSON.parse(JSON.stringify(p.prices || {})), best: p.best || '', best_override: p.best_override || null }; });
+  var prima = coinvolti.map(function(p){ return { id: p.id, prices: JSON.parse(JSON.stringify(p.prices || {})), best: p.best || '', best_override: p.best_override || null, al_kg: p.al_kg || null }; });
   var rigaVecchia = fornDi(vecchio);
   var voce = { id: uid(), tipo: 'fornitore', at: new Date().toISOString(), vecchio: vecchio, nuovo: nuovo, prima: prima, riga: rigaVecchia ? JSON.parse(JSON.stringify(rigaVecchia)) : null, extra: extraForn(vecchio) };
   var ok = await docModifica('or8_unioni', function(d){ d.voci = (d.voci || []).slice(0, 150); d.voci.unshift(voce); }, true);
@@ -2900,20 +3016,21 @@ async function sostituisciFornitore(vecchio, nuovo, avanz){
   }, true);
   var err = 0, spostati = 0, tenuti = 0;
   for(var i = 0; i < coinvolti.length; i++){
-    var p = coinvolti[i], k = chiavePrezzo(p, vecchio), m = {};
+    var p = coinvolti[i], k = chiavePrezzo(p, vecchio), m = {}, al = {};
     try{
       if(k != null){
         var vv = num(p.prices[k]), vn = nuovo ? prezzoDi(p, nuovo) : null;
         if(!nuovo){ /* solo tolto */ }
         else if(vv > 0 && vn == null){ m[nuovo] = vv; spostati++; }
-        else if(vv > 0 && vn != null && Math.abs(vv - vn) > 0.005){
+        else if(vv > 0 && vn != null && Math.abs(prezzoConf(p, k, vv) - prezzoConf(p, nuovo, vn)) > 0.005){
           var dv = dataPrezzo(p, k, vv), dn = dataPrezzo(p, nuovo, vn);
           if(!dv.debole && String(dv.data) > String(dn.data)){ m[nuovo] = vv; spostati++; } else tenuti++;
         }
+        if(nuovo && m[nuovo] != null && kgConf(p)) al[nuovo] = alKg(p, k);
         m[k] = null;
       }
-      var ex = String(p.best_override || '').toLowerCase() === vecchio.toLowerCase() ? { extra: { best_override: nuovo || null } } : {};
-      await impostaPrezzi(p.id, m, ex);
+      var ex = String(p.best_override || '').toLowerCase() === vecchio.toLowerCase() ? { best_override: nuovo || null } : null;
+      await impostaPrezzi(p.id, m, { alKg: al, extra: ex });
     }catch(e){ err++; _registraErrore('sostituisci fornitore', p.id + ': ' + e.message); }
     if(avanz) avanz(i + 1, coinvolti.length);
   }
@@ -2931,7 +3048,7 @@ async function annullaSostituzione(idVoce){
     var x = v.prima[i];
     try{
       var att = CATMAP[x.id] ? CATMAP[x.id].prices || {} : {};
-      await aggiornaProdotto(x.id, { prices: x.prices, best: x.best || migliorNome(x.prices), best_override: x.best_override });
+      await aggiornaProdotto(x.id, Object.assign({ prices: x.prices, best: x.best || migliorNome(x.prices, CATMAP[x.id]), best_override: x.best_override }, x.al_kg !== undefined ? { al_kg: x.al_kg } : {}));
       var cambi = []; Object.keys(Object.assign({}, att, x.prices)).forEach(function(f){ cambi.push({ forn: f, v: x.prices[f] != null ? num(x.prices[f]) : null }); });
       sincronizzaPrezziCeraldi(x.id, cambi);
     }catch(e){}
@@ -3063,11 +3180,13 @@ function coerenzaPrezzo(p, forn, prezzo){
   var st = (MEMF.storia[p.id + '|' + forn] || []).slice().sort(function(a, b){ return String(b.t).localeCompare(String(a.t)); });
   if(st.length && (rif == null || st[0].w >= 3)) { rif = rif == null ? st[0].v : rif; }
   if(rif == null){
-    var altri = Object.keys(p.prices || {}).map(function(k){ return num(p.prices[k]); }).filter(function(v){ return v > 0; }).sort(function(a, b){ return a - b; });
+    var altri = Object.keys(p.prices || {}).map(function(k){ return prezzoConf(p, k, num(p.prices[k])); }).filter(function(v){ return v > 0; }).sort(function(a, b){ return a - b; });
     if(!altri.length) return { stato: null };
     rif = altri[Math.floor(altri.length / 2)]; da = 'altri fornitori'; larga = true;
   }
   var q = prezzo / rif, lo = larga ? 0.5 : 0.65, hi = larga ? 2 : 1.5;
+  // merce a peso: il prezzo di un altro fornitore è a confezione, quello nuovo può essere al chilo
+  if(larga && kgConf(p) && !(q >= lo && q <= hi)) q = prezzo * kgConf(p) / rif;
   if(q >= lo && q <= hi) return { stato: 'ok', q: q, rif: rif, da: da };
   var pz = (typeof DUP !== 'undefined' ? DUP.analizza(nomeTecnico(p)).pack : null);
   var perPezzo = pz > 1 && Math.abs(q * pz - 1) < 0.12, perCartone = pz > 1 && Math.abs(q / pz - 1) < 0.12;
@@ -3315,7 +3434,9 @@ function fornRiga(r){
   if(r.forn && fornDi(r.forn)) return fornDi(r.forn).nome;
   return p ? migliore(p).forn : '';
 }
-function prezzoRiga(r){ var p = r.id != null ? CATMAP[r.id] : null; if(!p) return r.prezzo != null ? r.prezzo : null; return prezzoDi(p, fornRiga(r)); }
+function prezzoRiga(r){ var p = r.id != null ? CATMAP[r.id] : null; if(!p) return r.prezzo != null ? r.prezzo : null; return prezzoConf(p, fornRiga(r)); }
+// confezione di una riga: quella aggiornata del catalogo (se a peso, con i chili)
+function confRiga(r){ var p = r.id != null ? CATMAP[r.id] : null; return p && kgConf(p) ? confTesto(p) : (r.conf || ''); }
 function gruppiCarrello(){
   var g = {}, righe = carr().righe;
   Object.keys(righe).forEach(function(k){
@@ -3394,7 +3515,7 @@ function renderProdotti(){
 }
 function rigaProdotto(p){
   var b = migliore(p), r = carr().righe['p' + p.id], nForn = prezziOrdinati(p).filter(function(x){ return !x.orfano; }).length;
-  var meta = [p.conf, catDi(p)].filter(Boolean).join(' · ');
+  var meta = [confTesto(p), catDi(p)].filter(Boolean).join(' · ');
   var badges = (preferito(p.id) ? '<span class="bdg o">★</span>' : '') + (vediScorta() && sottoScorta(p) ? '<span class="bdg r">sotto scorta · ne hai ' + p.giacenza + '</span>' : '') +
     (b.fisso ? '<span class="bdg b">📌 ' + esc(b.forn) + '</span>' : '') + (nForn > 1 ? '<span class="bdg n">' + nForn + ' fornitori</span>' : '') + (!b.forn ? '<span class="bdg o">senza prezzo</span>' : '');
   var dx = r ? '<span class="stp" onclick="event.stopPropagation()"><button aria-label="Meno" onclick="cambiaQ(\'p' + p.id + '\',-1)">−</button><b class="tq" data-q="p' + p.id + '" onclick="chiediQuantita(\'p' + p.id + '\')">' + r.qty + '</b><button aria-label="Più" onclick="cambiaQ(\'p' + p.id + '\',1)">+</button></span>'
@@ -3667,7 +3788,7 @@ var _schedaId = null;
 function apriProdotto(id){
   var p = CATMAP[id]; if(!p) return;
   _schedaId = id;
-  apriSheet('shProd', { titolo: nomeBreve(p.name, 40), sotto: (nomeOriginale(p) ? 'orig. ' + esc(nomeOriginale(p)) + '<br>' : '') + esc([p.conf, catDi(p), repartiDi(p).join(' + ')].filter(Boolean).join(' · ')), corpo: '<div id="prodBody"></div>', piede: '<div id="prodPiede"></div>', alto: true, onChiudi: function(){ _schedaId = null; } });
+  apriSheet('shProd', { titolo: nomeBreve(p.name, 40), sotto: (nomeOriginale(p) ? 'orig. ' + esc(nomeOriginale(p)) + '<br>' : '') + esc([confTesto(p), catDi(p), repartiDi(p).join(' + ')].filter(Boolean).join(' · ')), corpo: '<div id="prodBody"></div>', piede: '<div id="prodPiede"></div>', alto: true, onChiudi: function(){ _schedaId = null; } });
   renderScheda();
 }
 function renderScheda(){
@@ -3676,10 +3797,11 @@ function renderScheda(){
   var sett = repartiDi(p).join(' + '), altri = lp.filter(function(x){ return !x.orfano && !fornCompatibileProdotto(x.forn, p); });
   lp = lp.filter(function(x){ return altri.indexOf(x) < 0; });
   var senza = fornDelProdotto(p).filter(function(f){ return prezzoDi(p, f.nome) == null; });
-  var h = '<div class="sec-title">Prezzi · fornitori ' + esc(sett) + (ro ? '' : '<button class="lnk" onclick="aggiungiPrezzoForn()">+ fornitore</button>') + '</div><div class="grp">';
+  var h = '<div class="sec-title">Prezzi' + (kgConf(p) ? ' a confezione' : '') + ' · fornitori ' + esc(sett) + (ro ? '' : '<button class="lnk" onclick="aggiungiPrezzoForn()">+ fornitore</button>') + '</div><div class="grp">';
   h += lp.length || senza.length ? lp.map(function(x){
     var top = !x.orfano && x.forn === m.forn;
     return '<div class="row"><span class="sup-av" style="background:' + coloreForn(x.forn) + '">' + esc(iniziali(x.forn)) + '</span><div class="row-main"><div class="row-t">' + esc(x.forn) + (top ? ' <span class="bdg g">' + (m.fisso ? '📌 scelto da te' : 'il più conveniente') + '</span>' : '') + (x.orfano ? ' <span class="bdg o">fornitore non più in elenco</span>' : '') + '</div>' +
+      (x.alKg ? '<div class="row-s">' + eur(x.base) + ' al kg × ' + numTesto(kgConf(p)) + ' kg</div>' : '') +
       (top || x.orfano || !m.prezzo ? '' : '<div class="row-s">+' + eur(x.prezzo - m.prezzo) + ' rispetto a ' + esc(m.forn) + '</div>') + '</div>' +
       '<b class="tnum" style="font-size:16px">' + eur(x.prezzo) + '</b>' + (ro ? '' : '<button class="more-b" data-f="' + esc(x.chiave) + '" onclick="menuPrezzo(this.dataset.f)">⋯</button>') + '</div>';
   }).join('') + senza.map(function(f){ return '<button class="row"' + (ro ? ' disabled' : ' onclick="aggiungiPrezzoForn(' + jsq(f.nome) + ')"') + '><span class="sup-av" style="background:' + coloreForn(f.nome) + ';opacity:.45">' + esc(iniziali(f.nome)) + '</span><div class="row-main"><div class="row-t" style="color:var(--ink3)">' + esc(f.nome) + '</div><div class="row-s">nessun prezzo' + (ro ? '' : ' · tocca per inserirlo') + '</div></div><b class="tnum" style="color:var(--ink3)">—</b></button>'; }).join('')
@@ -3692,12 +3814,14 @@ function renderScheda(){
     rigaCampo('🔢', 'Quantità di solito', p.qty_min != null ? p.qty_min + ' alla volta' : 'non impostata', 'qty_min') +
     rigaCampo('📝', 'Nota per il fornitore', p.nota_ordine || 'nessuna', 'nota_ordine') +
     '<label class="row"><div class="row-ico ic-o">★</div><div class="row-main"><div class="row-t">Preferito</div><div class="row-s">In cima alla lista e nel filtro Preferiti</div></div><span class="tgl"><input type="checkbox" ' + (preferito(p.id) ? 'checked' : '') + (ro ? ' disabled' : '') + ' onchange="togglePreferito(' + p.id + ',this.checked)"><span></span></span></label></div>';
+  // Confezione venduta a peso
+  if(!ro) h += '<div class="grp"><button class="row" onclick="apriConfezione(' + p.id + ')"><div class="row-ico ic-b">⚖️</div><div class="row-main"><div class="row-t">Confezione a peso</div><div class="row-s">' + esc(kgConf(p) ? 'Si ordina: ' + confTesto(p) : 'Fatturato al chilo ma ordinato a confezione? Impostalo qui') + '</div></div><span class="chev">›</span></button></div>';
   // Magazzino
   h += '<div class="sec-title">Magazzino</div><div class="grp"><div class="row"><div class="row-ico ic-b">📦</div><div class="row-main"><div class="row-t">Giacenza</div><div class="row-s">' + (p.giacenza == null ? 'mai contata' : 'ne hai ' + p.giacenza) + '</div></div><input class="num-in' + (p.giacenza != null ? ' filled' : '') + '" inputmode="numeric" value="' + (p.giacenza == null ? '' : p.giacenza) + '" placeholder="–" ' + (ro ? 'disabled' : '') + ' onchange="salvaNumero(' + p.id + ',\'giacenza\',this)"></div>' +
     '<div class="row"><div class="row-ico ic-r">⚠️</div><div class="row-main"><div class="row-t">Scorta minima</div><div class="row-s">Sotto questa quantità va riordinato · la usa anche Richieste</div></div><input class="num-in' + (p.scorta_min != null ? ' filled' : '') + '" inputmode="numeric" value="' + (p.scorta_min == null ? '' : p.scorta_min) + '" placeholder="–" ' + (ro ? 'disabled' : '') + ' onchange="salvaNumero(' + p.id + ',\'scorta_min\',this)"></div></div>';
   // Dati
   h += '<div class="sec-title">Dati del prodotto' + (ro ? '' : '<button class="lnk" onclick="modificaDati(' + p.id + ')">Modifica</button>') + '</div><div class="grp">' +
-    [['Nome', p.name]].concat(nomeOriginale(p) ? [['Nome originale', nomeOriginale(p)]] : []).concat([['Confezione', p.conf], ['Categoria', catDi(p)], ['Reparto', repartiDi(p).join(' + ')], ['IVA', p.iva ? p.iva + '%' : ''], ['Codici a barre', barcodeLista(p).join(', ')]]).map(function(x){ return '<div class="row"><div class="row-main row-s" style="margin:0">' + x[0] + '</div><div class="row-r" style="color:var(--ink);max-width:62%;overflow:hidden;text-overflow:ellipsis">' + esc(x[1] || '—') + '</div></div>'; }).join('') + '</div>';
+    [['Nome', p.name]].concat(nomeOriginale(p) ? [['Nome originale', nomeOriginale(p)]] : []).concat([['Confezione', confTesto(p)], ['Categoria', catDi(p)], ['Reparto', repartiDi(p).join(' + ')], ['IVA', p.iva ? p.iva + '%' : ''], ['Codici a barre', barcodeLista(p).join(', ')]]).map(function(x){ return '<div class="row"><div class="row-main row-s" style="margin:0">' + x[0] + '</div><div class="row-r" style="color:var(--ink);max-width:62%;overflow:hidden;text-overflow:ellipsis">' + esc(x[1] || '—') + '</div></div>'; }).join('') + '</div>';
   // Nomi per fatture e fornitori (v8.8.0)
   var origs = nomiOriginali(p), daF = nomiDaFatture(p).slice(0, 8);
   h += '<div class="sec-title">Nomi in fattura e dai fornitori' + (ro ? '' : '<button class="lnk" onclick="aggiungiNomeDaScheda()">+ nome</button>') + '</div><div class="grp">' +
@@ -3741,36 +3865,43 @@ async function modificaCampo(campo){
 function menuPrezzo(chiave){
   var p = CATMAP[_schedaId]; if(!p) return;
   var f = fornDi(chiave), pr = num(p.prices[chiave]);
-  apriSheet('shMP', { titolo: chiave, sotto: eur(pr) + ' · ' + esc(nomeBreve(p.name, 36)), corpo: '<div class="grp">' +
+  apriSheet('shMP', { titolo: chiave, sotto: eur(pr) + (alKg(p, chiave) ? ' al kg' : kgConf(p) ? ' a confezione' : '') + ' · ' + esc(nomeBreve(p.name, 36)), corpo: '<div class="grp">' +
+    (kgConf(p) ? '<button class="row" onclick="chiudiSheet(\'shMP\');cambiaUnita(' + jsq(chiave) + ')"><div class="row-ico ic-b">⚖️</div><div class="row-main"><div class="row-t">' + (alKg(p, chiave) ? 'Questo prezzo è a confezione' : 'Questo prezzo è al chilo') + '</div><div class="row-s">Adesso lo leggo ' + (alKg(p, chiave) ? 'al chilo' : 'a confezione') + '</div></div></button>' : '') +
     '<button class="row" onclick="chiudiSheet(\'shMP\');cambiaPrezzo(' + jsq(chiave) + ')"><div class="row-ico ic-b">✎</div><div class="row-main"><div class="row-t">Cambia prezzo</div></div></button>' +
     (f ? '<button class="row" onclick="chiudiSheet(\'shMP\');fissaFornitore(' + jsq(f.nome) + ')"><div class="row-ico ic-o">📌</div><div class="row-main"><div class="row-t">Ordina sempre da ' + esc(f.nome) + '</div><div class="row-s">Anche se un altro costa meno</div></div></button>' : '') +
     '<button class="row" onclick="chiudiSheet(\'shMP\');togliPrezzo(' + jsq(chiave) + ')"><div class="row-ico ic-r">✕</div><div class="row-main"><div class="row-t" style="color:var(--red)">Togli questo fornitore dal prodotto</div></div></button></div>' });
 }
 async function cambiaPrezzo(forn){
   var p = CATMAP[_schedaId]; if(!p) return;
-  var v = await chiediTesto('Prezzo ' + forn, 'Prezzo IVA inclusa (€)', p.prices[forn] != null ? String(p.prices[forn]).replace('.', ',') : '', 'Es. 12,50');
+  var v = await chiediTesto('Prezzo ' + forn, 'Prezzo IVA inclusa (€)' + (alKg(p, forn) ? ' AL CHILO' : kgConf(p) ? ' di una confezione (' + numTesto(kgConf(p)) + ' kg)' : ''), p.prices[forn] != null ? String(p.prices[forn]).replace('.', ',') : '', 'Es. 12,50');
   if(v === null) return;
   var n = num(v); if(n == null || n <= 0){ toast('Prezzo non valido'); return; }
   try{ await impostaPrezzo(p.id, forn, n); renderScheda(); aggiornaRiga(p.id); toast('Prezzo aggiornato ✓'); }catch(e){ toast('⚠️ ' + e.message); }
 }
+async function cambiaUnita(forn){
+  var p = CATMAP[_schedaId]; if(!p || !kgConf(p)) return;
+  var m = {}; m[forn] = !alKg(p, forn);
+  try{ var pr = {}; pr[forn] = prezzoDi(p, forn); await impostaPrezzi(p.id, pr, { alKg: m }); renderScheda(); aggiornaRiga(p.id); toast('Fatto ✓'); }catch(e){ toast('⚠️ ' + e.message); }
+}
 async function togliPrezzo(forn){
   var p = CATMAP[_schedaId]; if(!p) return;
-  var vecchio = num(p.prices[forn]);
+  var vecchio = num(p.prices[forn]), era = {}; era[forn] = alKg(p, forn);
   try{ await impostaPrezzo(p.id, forn, null); renderScheda(); aggiornaRiga(p.id);
-    toast('Tolto ' + forn, { azione: 'Annulla', onAzione: function(){ impostaPrezzo(p.id, forn, vecchio).then(function(){ renderScheda(); aggiornaRiga(p.id); }); } });
+    toast('Tolto ' + forn, { azione: 'Annulla', onAzione: function(){ impostaPrezzo(p.id, forn, vecchio, { alKg: era }).then(function(){ renderScheda(); aggiornaRiga(p.id); }); } });
   }catch(e){ toast('⚠️ ' + e.message); }
 }
 async function fissaFornitore(forn){ var p = CATMAP[_schedaId]; if(!p) return; try{ await aggiornaProdotto(p.id, { best_override: forn }); renderScheda(); aggiornaRiga(p.id); toast(forn ? 'Ordinerai sempre da ' + forn : 'Torna il più conveniente'); }catch(e){ toast('⚠️ ' + e.message); } }
 function aggiungiPrezzoForn(scelto){
   var p = CATMAP[_schedaId]; if(!p) return;
   var liberi = fornDelProdotto(p).filter(function(f){ return prezzoDi(p, f.nome) == null; });
-  apriSheet('shAP', { titolo: 'Prezzo di un altro fornitore', sotto: 'Fornitori del reparto ' + esc(repartiDi(p).join(' + ')), corpo: '<div class="field"><label>Fornitore</label><select class="inp" id="apF" onchange="if(this.value===\'__nuovo__\'){this.value=\'\';chiudiSheet(\'shAP\');apriNuovoFornitore({ settore: settoreDi(CATMAP[_schedaId]), onCreato: function(f){ aggiungiPrezzoForn(f.nome); } });}">' + liberi.map(function(f){ return '<option' + (f.nome === scelto ? ' selected' : '') + '>' + esc(f.nome) + '</option>'; }).join('') + '<option value="__nuovo__">+ Nuovo fornitore…</option></select></div><div class="field"><label>Prezzo IVA inclusa (€)</label><input class="inp" id="apP" inputmode="decimal" placeholder="Es. 12,50"></div>',
+  apriSheet('shAP', { titolo: 'Prezzo di un altro fornitore', sotto: 'Fornitori del reparto ' + esc(repartiDi(p).join(' + ')), corpo: '<div class="field"><label>Fornitore</label><select class="inp" id="apF" onchange="if(this.value===\'__nuovo__\'){this.value=\'\';chiudiSheet(\'shAP\');apriNuovoFornitore({ settore: settoreDi(CATMAP[_schedaId]), onCreato: function(f){ aggiungiPrezzoForn(f.nome); } });}">' + liberi.map(function(f){ return '<option' + (f.nome === scelto ? ' selected' : '') + '>' + esc(f.nome) + '</option>'; }).join('') + '<option value="__nuovo__">+ Nuovo fornitore…</option></select></div>' + (kgConf(p) ? '<div class="field"><label>Questo prezzo è</label><select class="inp" id="apU"><option value="">a confezione (' + numTesto(kgConf(p)) + ' kg)</option><option value="kg">al chilo</option></select></div>' : '') + '<div class="field"><label>Prezzo IVA inclusa (€)</label><input class="inp" id="apP" inputmode="decimal" placeholder="Es. 12,50"></div>',
     piede: '<button class="btn btn-p" onclick="salvaPrezzoForn()">Salva</button>' });
 }
 async function salvaPrezzoForn(){
   var f = document.getElementById('apF').value, n = num(document.getElementById('apP').value);
   if(!f || n == null || n <= 0){ toast('Scegli il fornitore e scrivi il prezzo'); return; }
-  try{ await impostaPrezzo(_schedaId, f, n); chiudiSheet('shAP'); renderScheda(); aggiornaRiga(_schedaId); toast('Prezzo di ' + f + ' salvato ✓'); }catch(e){ toast('⚠️ ' + e.message); }
+  var u = document.getElementById('apU'), al = {}; if(u) al[f] = u.value === 'kg';
+  try{ await impostaPrezzo(_schedaId, f, n, { alKg: al }); chiudiSheet('shAP'); renderScheda(); aggiornaRiga(_schedaId); toast('Prezzo di ' + f + ' salvato ✓'); }catch(e){ toast('⚠️ ' + e.message); }
 }
 /* ══════════════════════════════════════════════════════════════════
    SCHEDA PRODOTTO: CATEGORIA, FORMATO E FORNITORI GIUSTI (07/10/2026)
@@ -3797,6 +3928,54 @@ function sottocategorie(settore, cat){
   var c = {}; CAT.forEach(function(p){ if(settoreDi(p) !== settore || String(p.cat || '').toUpperCase() !== String(cat || '').toUpperCase()) return; var k = String(p.subcat || '').trim().toUpperCase(); if(!k || /\d/.test(k) || k.length > 24) return; c[k] = (c[k] || 0) + 1; });
   return Object.keys(c).sort(function(a, b){ return c[b] - c[a] || a.localeCompare(b); });
 }
+/* Sottocategoria: prima la imparo dal catalogo (stessa prima parola), poi dalle parole del nome.
+   Vince la parola che viene PRIMA nel nome ("CREMA AL CACAO" è una crema). L'IA solo se non basta (vedi fpChiediIA). */
+var SOTTO_PAROLE = {
+  Pasticceria: [
+    ['FRUTTA E CONFETTURE', /CANDIT|CONFETTUR|MARMELLAT|CILIEG|VISCIOL|ALBICOCC|FRAGOL|AMARENA|CEDRO|CLEMENTIN|FICHI|CUBETTI|PASSATA|SCIROPPO|SULTANINA|UVETTA|SCORZ/],
+    ['FRUTTA SECCA', /MANDORL|NOCCIOL|PISTACCHI|NOCI\b|PINOLI|ARACHIDI/],
+    ['CREME E FARCE', /CREMA|FARCITELLA|FARCITURA|FARCIA/],
+    ['FARINE E AMIDI', /FARINA|SEMOLA|AMIDO|FECOLA/],
+    ['LIEVITI E AROMI', /LIEVITO|AROMA|VANIGLI/],
+    ['DECORAZIONI', /GRANELLA|SCAGLIETT|CODETTE|PERLINE|DECOR/],
+    ['BASI E MIX', /BASE\b|MIX\b|GELATINA|PREPARATO/],
+    ['GRASSI E LATTICINI', /STRUTTO|PANNA|LATTE\b|BURRO|MARGARINA|MELANGE|RICOTTA|MASCARPONE/],
+    ['ZUCCHERI', /ZUCCHER|FONDANT|DESTROSIO|GLUCOSIO|MIELE/],
+    ['CIOCCOLATO E SURROGATI', /SURROGATO|CIOCCOLAT|CACAO|GOCCE|GOCCINE/],
+    ['CONTENITORI', /PIROTTIN|VASSOI|SOTTOTORT|SAC A POCHE/],
+    ['UOVA', /UOVA|UOVO|TUORLO|ALBUME/]
+  ],
+  Bar: [
+    ['GIN', /\bGIN\b/], ['VODKA', /\bVODKA\b/], ['RUM', /\bRUM\b/], ['WHISKY', /\bWHISK/], ['TEQUILA', /TEQUILA|MEZCAL/], ['AMARI', /\bAMARO\b/], ['VERMOUTH', /VERMOUTH|VERMUT/], ['GRAPPE', /\bGRAPPA\b/], ['BOLLICINE', /PROSECCO|SPUMANTE|CHAMPAGNE|FRANCIACORTA/]
+  ],
+  Carta: [ ['BICCHIERI', /BICCHIER/], ['TOVAGLIOLI', /TOVAGLIOL/], ['CANNUCCE', /CANNUCC/] ]
+};
+function sottoValida(k, cat){ return !!k && k !== cat && k !== 'ALTRO' && k !== 'BAR' && !/\d/.test(k) && k.length <= 24; }
+function primaParola(nome){ return norm(nome).split(' ').filter(function(w){ return w.length >= 3 && !/\d/.test(w); })[0] || ''; }
+// → { sub, perche, nuova } oppure null
+function proponiSottocategoria(nome, settore, cat){
+  cat = String(cat || '').toUpperCase(); var testa = primaParola(nome), esiste = sottocategorie(settore, cat);
+  if(testa){
+    var voti = {}, tot = 0;
+    CAT.forEach(function(p){ if(settoreDi(p) !== settore || String(p.cat || '').toUpperCase() !== cat) return; var k = String(p.subcat || '').trim().toUpperCase(); if(!sottoValida(k, cat) || primaParola(p.name) !== testa) return; voti[k] = (voti[k] || 0) + 1; tot++; });
+    var m = Object.keys(voti).sort(function(a, b){ return voti[b] - voti[a]; })[0];
+    if(m && voti[m] >= 2 && voti[m] / tot >= 0.7) return { sub: m, perche: 'come gli altri «' + testa + '» del catalogo', nuova: false };
+  }
+  var n = ' ' + norm(nome) + ' ', scelta = null;
+  (SOTTO_PAROLE[settore] || []).forEach(function(r){ var x = r[1].exec(n); if(x && (!scelta || x.index < scelta.pos)) scelta = { sub: r[0], pos: x.index, parola: n.slice(x.index).trim().split(' ')[0] }; });
+  return scelta ? { sub: scelta.sub, perche: 'nel nome c\'è «' + scelta.parola + '»', nuova: esiste.indexOf(scelta.sub) < 0 } : null;
+}
+// Nome da proporre: via il codice finale e, se si ordina a peso, anche imballo e chili (li mostra la confezione)
+function nomePulito(descr, aPeso){
+  var s = maiusc(descrPulita(descr)), t = s.replace(/\s*\((?=[A-Z0-9.\-\/]*\d)[A-Z0-9.\-\/]{4,}\)\s*$/, '');
+  if(aPeso) t = t.replace(/\s*\([^)]*\bKG\b[^)]*\)\s*$|\s*\([^)]*\dKG[^)]*\)\s*$/, '').replace(/[\s.]+(?:IN\s+)?(?:(?:CARTON[EI]|CONFEZION[EI]|CONF\.?|CF|CT|SACC(?:O|HI)|SECCHIO|LATTA|FUSTO)\s+)?(?:DA\s+)?(?:KG\.?\s*\d+(?:[.,]\d+)?(?:\s*X\s*\d+)?|(?:\d+\s*X\s*)?\d+(?:[.,]\d+)?\s*KG\.?)\s*$/, '');
+  t = t.trim(); return t.length >= 3 ? t : s;
+}
+// Confezione a peso letta dalla riga di fattura con cui sto creando il prodotto
+function confezioneDaRiga(r, forn){
+  if(!forn) return null; var pz = {}; pz[forn] = pfPrezzo(r); var d = descrPulita(r.descrizione);
+  return analizzaConfezione({ name: d, conf: '', prices: pz }, [{ forn: forn, descr: d, qta: num(r.qta), pu: num(r.prezzo_unit), um: String(r.unita_misura || '').trim(), tot: r.tot, sc: r.sc }]);
+}
 /* Proposta dai prodotti simili: { settore, cat, subcat, conf, iva, simili: [nomi], perche } */
 function proponiDati(nome, opz){
   opz = opz || {}; var out = { simili: [] };
@@ -3814,7 +3993,8 @@ function proponiDati(nome, opz){
     out.cat = Object.keys(conta).sort(function(a, b){ return conta[b] - conta[a]; })[0] || categorieReparto(out.settore)[0] || null;
     if(out.cat) out.catDaFornitore = true;
   }
-  out.subcat = voto('sub', function(p){ return String(p.cat || '').toUpperCase() === out.cat && p.subcat && !/\d/.test(p.subcat) ? String(p.subcat).toUpperCase() : null; });
+  out.sotto = out.cat ? proponiSottocategoria(nome, out.settore || 'Bar', out.cat) : null;
+  out.subcat = out.sotto ? out.sotto.sub : null;
   out.iva = opz.iva != null && opz.iva !== '' ? String(Math.round(num(opz.iva))) : voto('iva', function(p){ return p.iva ? String(p.iva) : null; });
   out.conf = formatoDalNome(nome) || voto('conf', function(p){ return codiceFormato(p.conf); });
   out.simili = c.slice(0, 3).map(function(x){ return x.c.name; });
@@ -3831,7 +4011,7 @@ function formatoDalNome(nome){
   var s = ' ' + String(nome || '').toUpperCase() + ' ';
   if(/\bFUST[OI]\b/.test(s)) return 'FU';
   if(/\bCF\b|\bCONF\b|CONFEZIONE|BUSTINE|MONODOSE/.test(s)) return 'CF';
-  if(/\bCTX?\s?\d|\bCT\b|CARTONE|\dX\d|\bX\s?\d{1,3}\b/.test(s)) return 'CT';
+  if(/\bCTX?\s?\d|\bCT\b|CARTON[EI]|\dX\d|\bX\s?\d{1,3}\b/.test(s)) return 'CT';
   if(/\bSACCO\b/.test(s)) return 'SAC';
   if(/\bSECCHIO|SECCHIELLO\b/.test(s)) return 'SEC';
   if(/\bVASCHETT/.test(s)) return 'VS';
@@ -3848,19 +4028,36 @@ function formProdotto(p, opz){
   var settore = p.settore || (nuovo && pr.settore) || (p.id ? settoreDi(p) : 'Bar');
   var cat = String(p.cat || pr.cat || '').toUpperCase(), cats = categorieReparto(settore);
   if(cat && cats.indexOf(cat) < 0) cats.unshift(cat);
-  var sub = String(p.subcat || (nuovo ? pr.subcat : '') || '').toUpperCase(), subs = sottocategorie(settore, cat); if(sub && subs.indexOf(sub) < 0) subs.unshift(sub);
+  var proposta = nuovo && !p.subcat && cat ? proponiSottocategoria(p.name, settore, cat) : null;
+  var sub = String(p.subcat || (proposta ? proposta.sub : '') || '').toUpperCase(), subs = sottocategorie(settore, cat); if(sub && subs.indexOf(sub) < 0) subs.unshift(sub);
   var confC = codiceFormato(p.conf) || (nuovo ? pr.conf : null), confAltro = p.conf && !codiceFormato(p.conf) ? p.conf : '';
   var iva = String(p.iva || (nuovo ? pr.iva : '') || '22');
   var spiega = nuovo && pr.simili.length ? '<div class="hint" style="margin:-4px 2px 10px">Ho proposto reparto, categoria, confezione e IVA guardando i prodotti simili: ' + pr.simili.map(function(n){ return esc(nomeBreve(n, 34)); }).join(', ') + '. Controlla e cambia se serve.</div>'
     : nuovo && pr.catDaFornitore ? '<div class="hint" style="margin:-4px 2px 10px">Nessun prodotto simile in catalogo: ho proposto la categoria che usi di più per ' + (opz.forn ? esc(opz.forn) : 'questo reparto') + '. Controlla e cambia se serve.</div>' : '';
-  return '<div class="field"><label>Nome</label><input class="inp" id="fpN" autocapitalize="characters" value="' + esc(p.name || '') + '"' + (nuovo ? ' onchange="fpRiproponi()"' : '') + '>' + (nuovo ? '' : '<div class="hint" style="font-size:12.5px;margin-top:5px">Chiamalo come preferisci: il nome di prima resta tra i nomi in fattura, così fatture e fornitori lo riconoscono ancora.</div>') + '</div>' + spiega +
+  return '<div class="field"><label>' + (opz.nomeFattura ? 'Come lo chiamiamo noi' : 'Nome') + '</label><input class="inp" id="fpN" autocapitalize="characters" value="' + esc(p.name || '') + '"' + (nuovo ? ' onchange="fpRiproponi()"' : '') + '>' + (opz.nomeFattura ? '<div class="hint" style="font-size:12.5px;margin-top:5px">Nome in fattura: «' + esc(opz.nomeFattura) + '». Resta collegato: le fatture e il messaggio al fornitore lo usano ancora.</div>' : '') + (nuovo ? '' : '<div class="hint" style="font-size:12.5px;margin-top:5px">Chiamalo come preferisci: il nome di prima resta tra i nomi in fattura, così fatture e fornitori lo riconoscono ancora.</div>') + '</div>' + spiega +
     '<div class="field"><label>Reparto principale</label><div class="seg" id="fpR">' + SETTORI_BASE.map(function(s){ return '<button type="button" class="seg-b' + (settore === s ? ' active' : '') + '" onclick="fpReparto(this)">' + s + '</button>'; }).join('') + '</div>' +
       '<div class="row-s" style="font-size:12.5px;margin:8px 2px 6px">Compare anche in (tocca per aggiungere):</div><div class="chips" id="fpRx" style="flex-wrap:wrap;gap:6px">' + fpChipExtra(settore, p.settori_extra || []) + '</div></div>' +
     '<div class="field"><label>Categoria</label><select class="inp" id="fpKs" onchange="fpCategoria()">' + (cat ? '' : '<option value="">Scegli…</option>') + opzioni(cats, cat, '+ Altra categoria…') + '</select><input class="inp hidden" id="fpK" autocapitalize="characters" placeholder="Nome della nuova categoria" style="margin-top:6px" value="' + esc(cat) + '"></div>' +
-    '<div class="field"><label>Sottocategoria (facoltativa)</label><select class="inp" id="fpSs" onchange="fpSotto()"><option value="">Nessuna</option>' + opzioni(subs, sub, '+ Altra…') + '</select><input class="inp hidden" id="fpS" autocapitalize="characters" placeholder="Nome della sottocategoria" style="margin-top:6px" value="' + esc(sub) + '"></div>' +
+    '<div class="field"><label>Sottocategoria (facoltativa)</label><select class="inp" id="fpSs" onchange="fpSotto()"><option value="">Nessuna</option>' + opzioni(subs, sub, '+ Altra…') + '</select><input class="inp hidden" id="fpS" autocapitalize="characters" placeholder="Nome della sottocategoria" style="margin-top:6px" value="' + esc(sub) + '"><div class="hint" id="fpSp" style="font-size:12.5px;margin-top:5px">' + testoProposta(proposta) + '</div></div>' +
     '<div class="btn-row"><div class="field" style="flex:1.3"><label>Confezione (come lo ordini)</label><select class="inp" id="fpCs" onchange="fpConf()">' + (confC || confAltro ? '' : '<option value="">Scegli…</option>') + opzioni(FORMATI, confC, 'Altro…') + (confAltro ? '<option value="__altro__" selected>' + esc(confAltro) + '</option>' : '') + '</select><input class="inp' + (confAltro ? '' : ' hidden') + '" id="fpC" placeholder="Es. VASSOIO" style="margin-top:6px" value="' + esc(confAltro || confC || '') + '"></div>' +
     '<div class="field" style="flex:1"><label>IVA %</label><select class="inp" id="fpI">' + opzioni(IVE.indexOf(iva) >= 0 ? IVE : IVE.concat([iva]), iva) + '</select></div></div>' +
     '<div class="field"><label>Codici a barre (se più d\'uno, separati da virgola)</label><input class="inp" id="fpB" value="' + esc(p.barcode || '') + '"></div>';
+}
+function testoProposta(x){ return x ? 'Proposta' + (x.nuova ? ' (sottocategoria nuova)' : '') + ': ' + esc(x.perche) + '.' : ''; }
+// sceglie nel modulo la sottocategoria proposta (aggiungendola all'elenco se è nuova)
+function fpMettiSotto(x){
+  var ss = document.getElementById('fpSs'), inp = document.getElementById('fpS'), nota = document.getElementById('fpSp'); if(!ss || !x) return;
+  if(!Array.prototype.some.call(ss.options, function(o){ return o.value === x.sub; })){ var o = document.createElement('option'); o.value = x.sub; o.textContent = x.sub; ss.insertBefore(o, ss.options[1] || null); }
+  ss.value = x.sub; inp.value = x.sub; inp.classList.add('hidden'); if(nota) nota.innerHTML = testoProposta(x);
+}
+// nuovo prodotto senza proposta: chiedo all'IA di scegliere tra le sottocategorie che esistono (da confermare)
+async function fpChiediIA(){
+  if(!iaRiconoscimentoAttiva() || !document.getElementById('fpSs') || document.getElementById('fpS').value) return;
+  var nome = document.getElementById('fpN').value, s = fpSettore(), cat = document.getElementById('fpK').value, subs = sottocategorie(s, cat); if(!nome || !cat || !subs.length) return;
+  try{
+    var j = jsonDaTesto(await chiamaClaude('Prodotto di un bar-pasticceria: "' + nome + '". Quale di queste sottocategorie è la sua? ' + JSON.stringify(subs) + '. Rispondi solo con JSON {"sub":"..."} usando una voce della lista, oppure {"sub":null} se nessuna va bene.', 100));
+    var el = document.getElementById('fpS'); if(j && subs.indexOf(j.sub) >= 0 && el && !el.value && document.getElementById('fpN').value === nome) fpMettiSotto({ sub: j.sub, perche: 'suggerita dall\'intelligenza artificiale, controllala', nuova: false });
+  }catch(e){}
 }
 function fpSettore(){ var r = document.querySelector('#fpR .seg-b.active'); return r ? r.textContent : 'Bar'; }
 function fpChipExtra(principale, extra){
@@ -3881,6 +4078,8 @@ function fpCategoria(){
   if(sel.value === '__altro__'){ inp.classList.remove('hidden'); inp.value = ''; inp.focus(); } else { inp.classList.add('hidden'); inp.value = sel.value; }
   var ss = document.getElementById('fpSs'), subs = sottocategorie(fpSettore(), inp.value);
   ss.innerHTML = '<option value="">Nessuna</option>' + opzioni(subs, '', '+ Altra…'); document.getElementById('fpS').value = ''; document.getElementById('fpS').classList.add('hidden');
+  var nota = document.getElementById('fpSp'); if(nota) nota.innerHTML = '';
+  if(document.getElementById('fpOk') && inp.value) fpMettiSotto(proponiSottocategoria(document.getElementById('fpN').value, fpSettore(), inp.value));
 }
 function fpSotto(){ var sel = document.getElementById('fpSs'), inp = document.getElementById('fpS'); if(sel.value === '__altro__'){ inp.classList.remove('hidden'); inp.value = ''; inp.focus(); } else { inp.classList.add('hidden'); inp.value = sel.value; } }
 function fpConf(){ var sel = document.getElementById('fpCs'), inp = document.getElementById('fpC'); if(sel.value === '__altro__'){ inp.classList.remove('hidden'); if(codiceFormato(inp.value)) inp.value = ''; inp.focus(); } else { inp.classList.add('hidden'); inp.value = sel.value; } }
@@ -3889,6 +4088,7 @@ function fpRiproponi(){
   var n = document.getElementById('fpN').value, pr = proponiDati(n, { forn: (document.getElementById('fpF') || {}).value });
   var ks = document.getElementById('fpKs'); if(ks && !ks.value && pr.cat){ if(pr.settore){ var b = Array.prototype.find.call(document.querySelectorAll('#fpR .seg-b'), function(x){ return x.textContent === pr.settore; }); if(b) fpReparto(b); } ks.value = pr.cat; if(ks.value === pr.cat) fpCategoria(); }
   var cs = document.getElementById('fpCs'); if(cs && !cs.value && pr.conf){ cs.value = pr.conf; fpConf(); }
+  var so = document.getElementById('fpS'), k = document.getElementById('fpK'); if(so && !so.value && k && k.value) fpMettiSotto(proponiSottocategoria(n, fpSettore(), k.value));
 }
 // fornitori del primo prezzo: solo quelli del reparto, più "nuovo fornitore"
 function fpFornitori(sel){
@@ -3924,15 +4124,30 @@ async function salvaDati(id){
     toast(rinominato ? 'Rinominato ✓ «' + nomeBreve(vecchioNome, 28) + '» resta tra i nomi in fattura' : 'Salvato ✓', { durata: rinominato ? 3500 : 1500 });
   }catch(e){ toast('⚠️ ' + e.message); }
 }
-function usaEsistenteNP(){ var p = window._npEsistente, cb = window._npOnCreato, n = document.getElementById('fpN'); if(n && n.value) salvaAlias(n.value, p.id); chiudiSheet('shNP'); if(!p) return; if(cb) cb(p); else apriProdotto(p.id); }
+function chiudiNP(){ var el = document.getElementById('shNP'); if(el) el._onChiudi = null; chiudiSheet('shNP'); }
+async function usaEsistenteNP(){ var p = window._npEsistente, cb = window._npOnCreato, fine = window._npFine, n = document.getElementById('fpN'); if(n && n.value) salvaAlias(n.value, p.id); chiudiNP(); if(!p) return; try{ if(cb) await cb(p); else apriProdotto(p.id); }catch(e){ toast('⚠️ ' + e.message); } if(fine) fine(p); }
+// "10 kg a 9,06 al chilo → 1 CT da 10 kg = 90,65"
+function fpCalcolo(){
+  var out = document.getElementById('fpCalc'), k = document.getElementById('fpKg'); if(!out || !k) return;
+  var kg = num(k.value), pr = num(document.getElementById('fpP').value), alk = document.getElementById('fpPU').value === 'kg', t = document.getElementById('fpC').value;
+  out.innerHTML = kg > 0 && pr > 0 ? 'Si ordina <b>' + esc(confTesto({ conf: t, kg_conf: kg })) + '</b> = <b>' + eur(alk ? r2x(pr * kg) : pr) + '</b>' + (alk ? ' (' + numTesto(kg) + ' kg × ' + eur(pr) + ' al kg)' : '') : 'Lascia vuoto se si ordina a chili.';
+}
 function apriNuovoProdotto(nome, opz){
   opz = opz || {};
-  var fo = opz.forn ? fornDi(opz.forn) : null;
-  apriSheet('shNP', { titolo: 'Nuovo prodotto', corpo: formProdotto({ name: maiusc(nome || ''), settore: fo && (fo.settori || []).length === 1 ? fo.settori[0] : (VIEW.settore !== 'Tutti' && !String(nome || '').trim() ? VIEW.settore : null), conf: opz.conf || '', barcode: opz.barcode || '' }, { forn: opz.forn, iva: opz.iva }) +
-    '<div class="sec-title">Primo prezzo</div><div class="btn-row"><div class="field" style="flex:1.3"><label>Fornitore</label><select class="inp" id="fpF" onchange="fpFornitoreScelto()"></select></div><div class="field" style="flex:1"><label>Prezzo €</label><input class="inp" id="fpP" inputmode="decimal" value="' + (opz.prezzo ? String(opz.prezzo).replace('.', ',') : '') + '"></div></div>' +
-    '<div id="fpSimili"></div>', piede: '<button class="btn btn-p" id="fpOk">Crea prodotto</button>' });
+  var fo = opz.forn ? fornDi(opz.forn) : null, cz = opz.confezione, aPeso = !!(cz && cz.kg), seq = opz.seq;
+  var confProposta = aPeso ? cz.tipo : cz && cz.esito === 'chili' ? 'KG' : opz.conf || '';
+  apriSheet('shNP', { titolo: seq ? 'Prodotto ' + seq.i + ' di ' + seq.n : 'Nuovo prodotto', bloccato: !!seq, onChiudi: seq ? function(){ seq.fine('stop'); } : null,
+    corpo: formProdotto({ name: maiusc(nome || ''), settore: fo && (fo.settori || []).length === 1 ? fo.settori[0] : (VIEW.settore !== 'Tutti' && !String(nome || '').trim() ? VIEW.settore : null), conf: confProposta, barcode: opz.barcode || '' }, { forn: opz.forn, iva: opz.iva, nomeFattura: opz.nomeFattura }) +
+    '<div class="sec-title">Primo prezzo</div><div class="btn-row"><div class="field" style="flex:1.3"><label>Fornitore</label><select class="inp" id="fpF" onchange="fpFornitoreScelto()"></select></div><div class="field" style="flex:1"><label>Prezzo €</label><input class="inp" id="fpP" inputmode="decimal" value="' + (opz.prezzo ? String(opz.prezzo).replace('.', ',') : '') + '" oninput="fpCalcolo()"></div></div>' +
+    (aPeso ? (cz.motivi.length ? '<div class="banner o"><span>⚠️</span><div>' + cz.motivi.map(esc).join('<br>') + '</div></div>' : '') +
+      '<div class="btn-row"><div class="field" style="flex:1"><label>Chili per confezione</label><input class="inp" id="fpKg" inputmode="decimal" value="' + numTesto(cz.kg) + '" oninput="fpCalcolo()"></div><div class="field" style="flex:1"><label>Il prezzo è</label><select class="inp" id="fpPU" onchange="fpCalcolo()"><option value="kg"' + (cz.alKg.length ? ' selected' : '') + '>al chilo</option><option value="cf"' + (cz.alKg.length ? '' : ' selected') + '>a confezione</option></select></div></div><div class="hint" id="fpCalc" style="margin:-4px 4px 10px"></div>' : '') +
+    '<div id="fpSimili"></div>', piede: seq ? '<div class="btn-row"><button class="btn btn-s" id="fpSalta">Salta</button><button class="btn btn-p" id="fpOk">Salva e avanti</button></div>' : '<button class="btn btn-p" id="fpOk">Crea prodotto</button>' });
   fpFornitori(opz.forn || '');
-  var u = trovaUguale(nome || '', { prezzi: opz.forn && opz.prezzo ? (function(){ var m = {}; m[opz.forn] = opz.prezzo; return m; })() : null });
+  if(aPeso){ fpCalcolo(); document.getElementById('fpCs').addEventListener('change', fpCalcolo); }
+  window._npFine = seq ? seq.fine : null;
+  if(seq) document.getElementById('fpSalta').onclick = function(){ chiudiNP(); seq.fine('salta'); };
+  fpChiediIA();
+  var u = trovaUguale(opz.nomeFattura || nome || '', { prezzi: opz.forn && opz.prezzo ? (function(){ var m = {}; m[opz.forn] = opz.prezzo; return m; })() : null });
   var forza = false;
   if(u.sicuro){
     window._npEsistente = u.sicuro;
@@ -3946,10 +4161,20 @@ function apriNuovoProdotto(nome, opz){
     if(!c.cat){ toast('Scegli la categoria'); return; }
     if(!c.conf){ toast('Scegli la confezione'); return; }
     c.prices = {}; if(f && pr) c.prices[f] = pr;
+    var kg = document.getElementById('fpKg') ? num(document.getElementById('fpKg').value) : null;
+    if(kg > 0){ c.kg_conf = kg; c.al_kg = f && document.getElementById('fpPU').value === 'kg' ? [f] : null; }
     if(forza && !(await conferma('Creare un doppione?', 'In catalogo c\'è già <b>' + esc(u.sicuro.name) + '</b>. Crea un secondo prodotto solo se è davvero diverso.', 'Crea comunque', true))) return;
     this.disabled = true;
-    try{ var p = await nuovoProdotto(c, { forza: forza }); chiudiSheet('shNP'); toast(p._esistente ? 'Era già in catalogo: ' + nomeBreve(p.name, 30) + ' (aggiornato quello)' : 'Creato ' + nomeBreve(p.name, 30) + ' ✓'); if(opz.onCreato) opz.onCreato(p); else { renderOrdina(); apriProdotto(p.id); } }
-    catch(e){ this.disabled = false; toast('⚠️ ' + e.message); }
+    var p;
+    try{ p = await nuovoProdotto(c, { forza: forza, confronta: opz.nomeFattura }); }
+    catch(e){ this.disabled = false; toast('⚠️ ' + e.message); return; }
+    chiudiNP(); toast(p._esistente ? 'Era già in catalogo: ' + nomeBreve(p.name, 30) + ' (aggiornato quello)' : 'Creato ' + nomeBreve(p.name, 30) + ' ✓');
+    try{
+      // il nome della fattura resta sul prodotto: si vede sotto il tuo, si cerca e va al fornitore
+      if(opz.nomeFattura && !p._esistente && norm(opz.nomeFattura) !== norm(p.name)) await ricordaNomeOriginale(p.id, opz.nomeFattura, p.name);
+      if(opz.onCreato) await opz.onCreato(p); else { renderOrdina(); apriProdotto(p.id); }
+    }catch(e){ _registraErrore('nuovo prodotto', e.message); toast('⚠️ Prodotto creato, ma un passaggio non è riuscito: ' + e.message); }
+    if(seq) seq.fine(p);
   };
 }
 async function chiediElimina(id){
@@ -3983,7 +4208,7 @@ function renderCarrello(){
       if(r.nota) bd += '<span class="bdg n">📝 ' + esc(nomeBreve(r.nota, 26)) + '</span>';
       if(r.sost) bd += '<span class="bdg b">🔄 al posto di ' + esc(nomeBreve(r.sost, 26)) + '</span>';
       else if(r.orig && r.id != null && norm(r.orig) !== norm(r.nome)) bd += '<span class="bdg n">scritto «' + esc(nomeBreve(r.orig, 24)) + '»</span>';
-      h += '<div class="cr"><div class="row-main" onclick="' + (r.id != null ? 'apriProdotto(' + r.id + ')' : '') + '"><div class="cr-t">' + esc(r.nome) + '</div>' + (r.id != null ? origHtml(CATMAP[r.id]) : '') + '<div class="cr-s">' + esc(r.conf || '') + (x.prezzo != null ? ' · ' + eur(x.prezzo) + ' cad.' : '') + '</div>' + (bd ? '<div class="pr-res">' + bd + '</div>' : '') + '</div>' +
+      h += '<div class="cr"><div class="row-main" onclick="' + (r.id != null ? 'apriProdotto(' + r.id + ')' : '') + '"><div class="cr-t">' + esc(r.nome) + '</div>' + (r.id != null ? origHtml(CATMAP[r.id]) : '') + '<div class="cr-s">' + esc(confRiga(r)) + (x.prezzo != null ? ' · ' + eur(x.prezzo) + ' cad.' : '') + '</div>' + (bd ? '<div class="pr-res">' + bd + '</div>' : '') + '</div>' +
         '<div class="cr-r"><b class="tnum">' + (x.prezzo != null ? eur(x.sub) : '—') + '</b><div style="display:flex;gap:6px;align-items:center"><span class="stp"><button onclick="cambiaQ(\'' + x.k + '\',-1)">−</button><b class="tq" data-q="' + x.k + '" onclick="chiediQuantita(\'' + x.k + '\')">' + r.qty + '</b><button onclick="cambiaQ(\'' + x.k + '\',1)">+</button></span><button class="more-b" onclick="menuRiga(\'' + x.k + '\')">⋯</button></div></div></div>';
     });
     h += '</div>';
@@ -3996,7 +4221,7 @@ function renderCarrello(){
 function menuRiga(k){
   var r = carr().righe[k]; if(!r) return;
   var p = r.id != null ? CATMAP[r.id] : null, att = fornRiga(r);
-  var opz = FORN.filter(function(f){ return !p || fornCompatibileProdotto(f, p) || prezzoDi(p, f.nome) != null; }).map(function(f){ var pr = p ? prezzoDi(p, f.nome) : null; return { f: f.nome, pr: pr }; }).sort(function(a, b){ if((a.pr == null) !== (b.pr == null)) return a.pr == null ? 1 : -1; return (a.pr || 0) - (b.pr || 0); });
+  var opz = FORN.filter(function(f){ return !p || fornCompatibileProdotto(f, p) || prezzoDi(p, f.nome) != null; }).map(function(f){ var pr = p ? prezzoConf(p, f.nome) : null; return { f: f.nome, pr: pr }; }).sort(function(a, b){ if((a.pr == null) !== (b.pr == null)) return a.pr == null ? 1 : -1; return (a.pr || 0) - (b.pr || 0); });
   apriSheet('shMR', { titolo: nomeBreve(r.nome, 38), corpo:
     '<div class="sec-title">Ordina da</div><div class="grp">' + opz.slice(0, p ? 30 : 30).map(function(o){ return '<button class="row" data-f="' + esc(o.f) + '" onclick="cambiaFornRiga(\'' + k + '\',this.dataset.f)"><div class="row-main"><div class="row-t" style="font-size:14.5px">' + esc(o.f) + '</div>' + (o.pr == null && p ? '<div class="row-s">prezzo non disponibile</div>' : '') + '</div><div class="row-r">' + (o.pr != null ? '<b style="color:var(--ink)">' + eur(o.pr) + '</b>' : '') + (o.f === att ? ' <span style="color:var(--blue)">✓</span>' : '') + '</div></button>'; }).join('') + '</div>' +
     '<div class="grp"><button class="row" onclick="notaRiga(\'' + k + '\')"><div class="row-ico">📝</div><div class="row-main"><div class="row-t">Nota per questo prodotto</div><div class="row-s">' + esc(r.nota || 'nessuna') + '</div></div></button>' +
@@ -4098,7 +4323,8 @@ function testoOrdine(forn, items, nota, totale, conPrezzi, idOrdine){
 function snapshotOrdine(forn){
   var rr = righeDiForn(forn), nota = ((carr().note || {})[forn] || '').trim();
   var items = rr.map(function(x){
-    var it = { id: x.r.id, name: x.r.nome, conf: x.r.conf || '', qty: x.r.qty, price: x.prezzo != null ? x.prezzo : 0, note: x.r.nota || '' };
+    var it = { id: x.r.id, name: x.r.nome, conf: confRiga(x.r), qty: x.r.qty, price: x.prezzo != null ? x.prezzo : 0, note: x.r.nota || '' };
+    if(x.p && kgConf(x.p)) it.kg = kgConf(x.p);   // chili di una confezione: serve a confrontare la fattura
     var rf = x.r.id != null ? rifFornitore(CATMAP[x.r.id], forn) : ''; if(rf) it.rif = rf;
     var rich = (x.r.da || []).map(function(d){ return d.r; }).filter(Boolean); if(rich.length) it.rich = rich;
     if(x.r.sost) it.sost = x.r.sost;
@@ -4556,16 +4782,24 @@ function forzaProdotto(it, riga){
   var s = typeof somiglianza === 'function' ? somiglianza(it.name, riga.descrizione) : 0;
   return s >= 75 ? 2 : (s >= 55 ? 1 : 0);
 }
-// Quantità della fattura riportata nell'unità dell'ordine (pezzi ↔ cartoni)
+// Ordini fatti prima delle confezioni a peso: se il prezzo salvato era al chilo lo porto a confezione (solo per il confronto)
+function prezzoAConfezione(p, forn, prezzo){
+  var k = kgConf(p), rif = k ? prezzoConf(p, forn) || migliore(p).prezzo : 0;
+  return k && prezzo > 0 && rif > 0 && prezzo < rif * 0.6 && prezzo * k < rif * 1.6 ? r2x(prezzo * k) : prezzo;
+}
+// Quantità della fattura riportata nell'unità dell'ordine (pezzi ↔ cartoni, chili ↔ confezioni)
 function qtaInUnitaOrdine(it, riga){
   var q = Number(riga.qta) || 0, o = Number(it.qty) || 0; if(!q || !o) return q;
+  // merce a peso: la fattura conta i chili, l'ordine le confezioni
+  var kg = Number(it.kg) || 0;
+  if(kg > 0 && (riga.um ? unitaAlKg(riga.um) : riga.alKg)) return q / kg;
   if(Math.abs(q - o) < 0.01) return q;
   var pk = DUP.analizza(it.name).pack || DUP.analizza(riga.descrizione).pack;
   if(pk && pk > 1 && Math.abs(q / pk - Math.round(q / pk)) < 0.01 && q >= pk) return q / pk;   // fatturati a pezzi, ordinati a cartoni
   return q;
 }
-/* ordini: [{id, data (ms), items:[{id,name,qty,price}]}]
-   fatture: [{id, numero, data (ms), importo, rifOrdine, ddtData, righe:[{id, descrizione, qta, prezzo, product_id}]}]
+/* ordini: [{id, data (ms), items:[{id,name,qty,price,kg}]}]
+   fatture: [{id, numero, data (ms), importo, rifOrdine, ddtData, righe:[{id, descrizione, qta, prezzo, product_id, um, alKg}]}]
    manuali: { idOrdine: [idFattura, ...] | [] (= nessuna fattura) }
    → { perOrdine: { idOrdine: { fatture:[{id, quota}], righe:[...], certezza } }, extra: {idFattura: [righe non ordinate]} } */
 function abbinaFattureOrdini(ordini, fatture, manuali){
@@ -4647,6 +4881,29 @@ function abbinaFattureOrdini(ordini, fatture, manuali){
 }
 
 /* ── Dati: righe delle fatture (da Ceraldi Fatture) e loro testata ── */
+// L'unità di misura (e il totale di riga) stanno sulla riga originale di Fatture: la ritrovo per fattura, quantità e descrizione o prezzo
+var RIGHEF = {};   // fattura_id -> righe originali
+function rigaOriginale(r, lista){
+  var q = (lista || []).filter(function(x){ return Math.abs(Number(x.quantita) - Number(r.qta)) < 0.001; });
+  return q.find(function(x){ return descrPulita(x.descrizione) === descrPulita(r.descrizione); }) || q.find(function(x){ return r.prezzo_unit != null && Math.abs(Number(x.prezzo_unitario) - Number(r.prezzo_unit)) < 0.0001; }) || null;
+}
+// tutte = serve anche il totale di riga; altrimenti leggo solo per le righe senza unità
+async function completaUnita(righe, tutte){
+  var l = (righe || []).filter(function(r){ return (tutte || !String(r.unita_misura || '').trim()) && /^\d+$/.test(String(r.fattura_id)); });
+  var ids = l.map(function(r){ return String(r.fattura_id); }).filter(function(x, i, a){ return a.indexOf(x) === i && !RIGHEF[x]; });
+  for(var i = 0; i < ids.length; i += 100){
+    var g = ids.slice(i, i + 100), trovate;
+    try{ trovate = await apiTutte('fatture_righe?select=id,fattura_id,descrizione,quantita,unita,prezzo_unitario,prezzo_totale,sconto_pct&fattura_id=in.(' + g.join(',') + ')&order=id'); }
+    catch(e){ _registraErrore('righe fatture', e.message); break; }   // senza permesso di Fatture resta com'è
+    if(!trovate || !trovate.length) continue;
+    g.forEach(function(x){ RIGHEF[x] = []; }); trovate.forEach(function(x){ (RIGHEF[String(x.fattura_id)] = RIGHEF[String(x.fattura_id)] || []).push(x); });
+  }
+  l.forEach(function(r){ var x = rigaOriginale(r, RIGHEF[String(r.fattura_id)]); if(!x) return; if(!String(r.unita_misura || '').trim() && x.unita) r.unita_misura = x.unita; r.tot = x.prezzo_totale; r.sc = x.sconto_pct; });
+  return righe;
+}
+// Prezzo di questa riga di fattura: al chilo (true), a confezione (false), non si sa (null)
+function alKgDaRiga(r){ var u = String((r && r.unita_misura) || '').trim(); return u ? unitaAlKg(u) : null; }
+function opzUnita(p, forn, r){ var a = {}; if(kgConf(p)) a[forn] = alKgDaRiga(r); return a; }
 var FATT = { righe: [], testate: {}, at: 0 }, _fattInCorso = null;
 function codiceOrdine(id){ var d = new Date(Number(id)); if(isNaN(d)) return String(id); var p = function(n){ return String(n).padStart(2, '0'); }; return 'ORD ' + String(d.getFullYear()).slice(2) + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()); }
 async function caricaFattureRecenti(forza){
@@ -4657,6 +4914,7 @@ async function caricaFattureRecenti(forza){
     var r;
     try{ r = await apiTutte(base + ',rif_ordine,ddt_numero,ddt_data,piva,unita_misura&data_fattura=gte.' + da + '&order=id'); }
     catch(e){ if(!erroreColonna(e)) throw e; try{ r = await apiTutte(base + ',rif_ordine,ddt_numero,ddt_data&data_fattura=gte.' + da + '&order=id'); }catch(e2){ if(!erroreColonna(e2)) throw e2; r = await apiTutte(base + '&data_fattura=gte.' + da + '&order=id'); } }   // colonne DDT non ancora aggiunte
+    try{ await completaUnita(r || []); }catch(e){ _registraErrore('unità fatture', e.message); }
     var ids = (r || []).map(function(x){ return x.fattura_id; }).filter(function(x, i, l){ return x && l.indexOf(x) === i && /^\d+$/.test(x); }), test = {};
     for(var i = 0; i < ids.length; i += 100){
       try{ (await api('fatture?select=id,numero,data,importo,num_ddt&id=in.(' + ids.slice(i, i + 100).join(',') + ')') || []).forEach(function(f){ test[String(f.id)] = f; }); }catch(e){ break; }   // senza permesso di Fatture: niente numero/totale
@@ -4676,20 +4934,20 @@ function fattureDelFornitore(forn){
     var k = x.fattura_id + (x.ddt_numero ? '#' + x.ddt_numero : '');
     if(!per[k]){ var t = FATT.testate[String(x.fattura_id)] || {}; per[k] = { id: k, fattura: String(x.fattura_id), numero: (t.numero || '') + (x.ddt_numero ? ' · DDT ' + x.ddt_numero : ''), data: _giorno(x.data_fattura || t.data), importo: x.ddt_numero ? null : (t.importo != null ? Number(t.importo) : null), rifOrdine: x.rif_ordine || null, ddtData: _giorno(x.ddt_data), codici: [], tutteConCodice: true, righe: [] }; }
     var cod = /ORD\s*(\d{6})-?(\d{4})/i.exec(x.rif_ordine || ''); if(cod){ cod = cod[1] + cod[2]; if(per[k].codici.indexOf(cod) < 0) per[k].codici.push(cod); } else per[k].tutteConCodice = false;
-    per[k].righe.push({ id: x.id, descrizione: x.descrizione, qta: Number(x.qta) || 1, prezzo: num(x.prezzo_ivato) > 0 ? num(x.prezzo_ivato) : num(x.prezzo_unit), product_id: x.product_id });
+    per[k].righe.push({ id: x.id, descrizione: x.descrizione, qta: Number(x.qta) || 1, prezzo: num(x.prezzo_ivato) > 0 ? num(x.prezzo_ivato) : num(x.prezzo_unit), product_id: x.product_id, um: String(x.unita_misura || '').trim(), alKg: alKg(CATMAP[x.product_id], forn) });
   });
   return Object.keys(per).map(function(k){ return per[k]; });
 }
 function linkManuali(){ return docDati('or8_stati').fatture || {}; }
 var ABB = { firma: '', per: {}, extra: {}, fornConFatture: {} };
 function abbinamenti(){
-  var firma = FATT.at + '|' + STORICO.length + '|' + JSON.stringify(linkManuali());
+  var firma = FATT.at + '|' + STORICO.length + '|' + JSON.stringify(linkManuali()) + '|' + CAT.filter(kgConf).map(function(p){ return p.id + ':' + p.kg_conf; }).join();
   if(ABB.firma === firma) return ABB;
   var per = {}, extra = {}, conF = {}, limite = Date.now() - 150 * GIORNO;
   var gruppi = {}; STORICO.forEach(function(o){ var d = Date.parse(dataOrdine(o) || 0); if(d < limite) return; var f = fornOrdine(o); (gruppi[f] = gruppi[f] || []).push(o); });
   Object.keys(gruppi).forEach(function(forn){
     var ff = fattureDelFornitore(forn); if(!ff.length) return; conF[forn] = 1;
-    var oo = gruppi[forn].map(function(o){ return { id: o.id, numero: codiceOrdine(o.id).replace(/\D/g, ''), data: Date.parse(dataOrdine(o)), total: Number(o.total) || 0, items: (o.items || []).map(function(i){ return { id: i.id != null ? i.id : null, name: i.name, qty: Number(i.qty) || 1, price: Number(i.price) || 0 }; }) }; });
+    var oo = gruppi[forn].map(function(o){ return { id: o.id, numero: codiceOrdine(o.id).replace(/\D/g, ''), data: Date.parse(dataOrdine(o)), total: Number(o.total) || 0, items: (o.items || []).map(function(i){ var p = i.id != null ? CATMAP[i.id] : null, kg = num(i.kg) || kgConf(p), pr = Number(i.price) || 0; if(kg && !i.kg) pr = prezzoAConfezione(p, forn, pr); return { id: i.id != null ? i.id : null, name: i.name, qty: Number(i.qty) || 1, price: pr, kg: kg || null }; }) }; });
     var man = {}; oo.forEach(function(o){ if(linkManuali()[o.id]) man[o.id] = linkManuali()[o.id]; });
     var r = abbinaFattureOrdini(oo, ff, man);
     Object.keys(r.perOrdine).forEach(function(k){ per[k] = r.perOrdine[k]; per[k].fattureForn = ff; });
@@ -4785,7 +5043,7 @@ function contaDaFare(){
   // il conto per il badge usa l'ultimo calcolo; quello nuovo parte quando l'app è libera
   if(CAT.length && DOPPI.firma !== firmaCatalogo()){ clearTimeout(contaDaFare._t); contaDaFare._t = setTimeout(function(){ calcolaDoppioni(); aggiornaBadge(); }, 1200); }
   var dop = DOPPI.gruppi.length;
-  return { rich: RICH.filter(function(r){ return r.stato === 'pending'; }).length, var: g.variazioni.length, nuovi: g.nuovi.length, forn: Object.keys(g.fornitori).length + (CAT.length ? fornitoriOrfani().length : 0) + (U.lettura ? 0 : fornIncompleti().length), pd: PD.length, dop: dop, cod: (typeof MEMF !== 'undefined' ? MEMF.conflitti.length + MEMF.sospetti.length : 0) + BC.l.filter(function(x){ return /^proposto/.test(x.stato); }).length };
+  return { rich: RICH.filter(function(r){ return r.stato === 'pending'; }).length, var: g.variazioni.length, nuovi: g.nuovi.length, forn: Object.keys(g.fornitori).length + (CAT.length ? fornitoriOrfani().length : 0) + (U.lettura ? 0 : fornIncompleti().length), pd: PD.length, dop: dop, conf: typeof confezioniDaVedere === 'function' ? confezioniDaVedere().length : 0, cod: (typeof MEMF !== 'undefined' ? MEMF.conflitti.length + MEMF.sospetti.length : 0) + BC.l.filter(function(x){ return /^proposto/.test(x.stato); }).length };
 }
 
 /* ── Elaborazione automatica delle righe nuove arrivate da Fatture ── */
@@ -4814,7 +5072,7 @@ async function processaPending(){
           if(vecchia) c = { stato: 'review', product_id: p.id, match_score: m.v.s, prezzo_attuale: att, variazione_pct: v, note: perche.slice(0, 250) };   // ci pensa la regola delle date
           else if(att == null) c = { stato: 'new_price', product_id: p.id, match_score: m.v.s, prezzo_attuale: null, variazione_pct: null, note: perche.slice(0, 250) };
           else if(Math.abs(v) <= 1){
-            if(Math.abs(prezzo - att) > 0.005) await impostaPrezzo(p.id, x.forn, prezzo, { fonte: { fattura_id: x.r.fattura_id, riga: x.r.id, data: x.r.data_fattura } });
+            if(Math.abs(prezzo - att) > 0.005) await impostaPrezzo(p.id, x.forn, prezzo, { alKg: opzUnita(p, x.forn, x.r), fonte: { fattura_id: x.r.fattura_id, riga: x.r.id, data: x.r.data_fattura } });
             c = { stato: 'matched_auto', product_id: p.id, match_score: m.v.s, prezzo_attuale: att, variazione_pct: v, resolved_at: new Date().toISOString(), note: perche.slice(0, 250) }; auto++;
           } else c = { stato: 'review', product_id: p.id, match_score: m.v.s, prezzo_attuale: att, variazione_pct: v, note: perche.slice(0, 250) };
         } else if(m.tipo === 'probabile' && CATMAP[m.id] && prezzo > 0){
@@ -4825,6 +5083,7 @@ async function processaPending(){
         await patchPF([x.r.id], c);
       }catch(e){ _registraErrore('fatture', x.r.id + ': ' + e.message); }
     }
+    CONFA.at = 0;   // righe nuove: ricontrollo le confezioni al prossimo giro
     return auto;
   } finally { _procInCorso = false; }
 }
@@ -4847,7 +5106,7 @@ function renderDaFare(){
     var ora = new Date(), hh = String(ora.getHours()).padStart(2, '0') + ':' + String(ora.getMinutes()).padStart(2, '0');
     if(hh >= (pm.ora || '00:00')) h += '<div class="banner b"><span>⏰</span><div style="flex:1"><b>Oggi è giorno d\'ordine</b><br>Controlla magazzino e richieste, poi invia gli ordini.</div><button class="btn-sm p" onclick="lsSet(\'or8_prom_\'+oggiISO(),true);renderDaFare()">Fatto</button></div>';
   }
-  var tot = n.rich + n.var + n.forn + n.dop + n.cod;
+  var tot = n.rich + n.var + n.forn + n.dop + n.cod + n.conf;
   if(!tot && !uniteDiRecente().length && !n.nuovi && !n.pd && !(vediScorta() && CAT.filter(function(p){ return sottoScorta(p) && !inCarrello(p.id); }).length)) h += '<div class="empty"><div class="ei">✅</div><b>Tutto in ordine</b><p>Nessuna richiesta, nessun prezzo da controllare, nessun prodotto sotto scorta.</p></div>';
   var sez = '';
   sez += sezioneRichieste();
@@ -4859,6 +5118,7 @@ function renderDaFare(){
   sez += sezioneVariazioni(g.variazioni);
   sez += sezioneFornitori(g.fornitori);
   sez += sezioneSchedeFornitori();
+  sez += sezioneConfezioni();
   sez += sezioneNuovi(g.nuovi);
   sez += sezioneScorta();
   sez += sezioneSuggerimenti();
@@ -4869,6 +5129,104 @@ function renderDaFare(){
   el.innerHTML = h;
   preparaRichieste();
 }
+/* ══════════════════════════════════════════════════════════════════
+   CONFEZIONI VENDUTE A PESO: l'app propone, tu confermi.
+   Il calcolo è in analizzaConfezione(); qui si leggono le fatture
+   (al massimo ogni 12 ore) e si salva la scelta.
+   ══════════════════════════════════════════════════════════════════ */
+var CONFA = lsGet('or8_confa', null) || { at: 0, l: [] };
+async function analizzaCatalogo(forza){
+  if(U.lettura || !CAT.length || (!forza && Date.now() - CONFA.at < 12 * 3600000)) return 0;
+  var r = await apiTutte('prezzi_da_fatture?select=id,fattura_id,fornitore,piva,data_fattura,descrizione,qta,prezzo_unit,unita_misura,product_id&product_id=not.is.null&order=data_fattura.desc.nullslast,id.desc') || [];
+  await completaUnita(r, true);
+  var per = {}; r.forEach(function(x){ var p = CATMAP[x.product_id]; if(!p || kgConf(p)) return; (per[p.id] = per[p.id] || []).push({ forn: pfForn(x) || x.fornitore, descr: descrPulita(x.descrizione), qta: num(x.qta), pu: num(x.prezzo_unit), um: String(x.unita_misura || '').trim(), tot: x.tot, sc: x.sc }); });
+  var l = [];
+  Object.keys(per).forEach(function(id){ var e = analizzaConfezione(CATMAP[id], per[id]); if(e && e.esito !== 'chili') l.push({ id: Number(id), e: e }); });
+  CONFA = { at: Date.now(), l: l }; lsSet('or8_confa', CONFA);
+  return confezioniDaVedere().length;
+}
+function confezioniDaVedere(){
+  if(U.lettura) return [];
+  var no = conf().confNo || {};
+  return (CONFA.l || []).filter(function(x){ var p = CATMAP[x.id]; return p && !kgConf(p) && !no[x.id]; });
+}
+function rigaConfezione(p, e){
+  var conf2 = { conf: e.tipo, kg_conf: e.kg, al_kg: e.alKg, prices: p.prices };
+  return confTesto(conf2) + ' · ' + prezziOrdinati(conf2).map(function(x){ return x.forn + ' ' + (x.alKg ? eur(x.base) + ' al kg = ' : '') + eur(x.prezzo); }).join(' · ');
+}
+function sezioneConfezioni(){
+  var l = confezioniDaVedere(); if(!l.length) return '';
+  var dubbi = l.filter(function(x){ return x.e.esito === 'dubbia'; }), sicuri = l.filter(function(x){ return x.e.esito === 'ok'; });
+  var h = '<div class="sec-title">⚖️ Confezioni da controllare · ' + l.length + '</div><div class="grp">' +
+    '<div class="row"><div class="row-main row-s" style="font-size:12.5px">Questi prodotti in fattura sono al chilo ma arrivano a confezione. Controllati due volte: quantità × prezzo = totale, e chili = confezioni intere.</div></div>';
+  h += dubbi.concat(sicuri).slice(0, DF.mostra.confa ? 200 : 8).map(function(x){ var p = CATMAP[x.id], d = x.e.esito === 'dubbia';
+    return '<button class="row" onclick="apriConfezione(' + p.id + ')"><div class="row-ico ' + (d ? 'ic-o' : 'ic-b') + '">' + (d ? '⚠️' : '✓') + '</div><div class="row-main"><div class="row-t" style="font-size:14px">' + esc(p.name) + '</div><div class="row-s">' + esc(rigaConfezione(p, x.e)) + '</div>' + (d ? '<div class="row-s" style="color:var(--orange-ink)">' + esc(x.e.motivi[0]) + '</div>' : '') + '</div><span class="chev">›</span></button>'; }).join('');
+  if(l.length > 8 && !DF.mostra.confa) h += '<button class="row" onclick="DF.mostra.confa=1;renderDaFare()"><div class="row-main row-t" style="color:var(--blue);font-size:14px">Mostra tutti i ' + l.length + '</div></button>';
+  h += '</div>';
+  if(sicuri.length) h += '<button class="btn btn-p" style="margin:-2px 0 12px" onclick="applicaConfezioniSicure()">Conferma i ' + sicuri.length + ' sicuri</button>';
+  return h;
+}
+function campiConfezione(p, kg, tipo, alk){
+  var al = alk && alk.length ? alk : null;
+  return { kg_conf: kg, al_kg: al, conf: tipo, best: migliorNome(p.prices, { kg_conf: kg, al_kg: al }) };
+}
+async function applicaConfezioniSicure(){
+  var l = confezioniDaVedere().filter(function(x){ return x.e.esito === 'ok'; }); if(!l.length) return;
+  if(!(await conferma('Confermare ' + l.length + ' confezioni?', 'I prezzi salvati non cambiano: da ora l\'app li mostra e li ordina <b>a confezione</b>. Ogni prodotto si può correggere dalla sua scheda.', 'Conferma'))) return;
+  var fatti = [], errori = 0;
+  for(var i = 0; i < l.length; i++){
+    var p = CATMAP[l[i].id], e = l[i].e, prima = { id: p.id, campi: { kg_conf: null, al_kg: null, conf: p.conf || '', best: p.best || '' } };
+    try{ await aggiornaProdotto(p.id, campiConfezione(p, e.kg, e.tipo, e.alKg)); fatti.push(prima); }catch(x){ errori++; _registraErrore('confezioni', p.id + ': ' + x.message); }
+  }
+  renderTutto();
+  toast(errori ? '⚠️ ' + fatti.length + ' fatte, ' + errori + ' non riuscite: riprova' : fatti.length + ' confezioni impostate ✓', { durata: 6000, azione: 'Annulla', onAzione: async function(){ for(var j = 0; j < fatti.length; j++){ try{ await aggiornaProdotto(fatti[j].id, fatti[j].campi); }catch(x){ _registraErrore('confezioni', x.message); } } renderTutto(); } });
+}
+function apriConfezione(id){
+  var p = CATMAP[id]; if(!p || U.lettura) return;
+  var x = (CONFA.l || []).find(function(y){ return y.id === id; }), e = !kgConf(p) && x ? x.e : null;
+  var kg = kgConf(p) || (e ? e.kg : pesiDa(p.name)[0]) || '', tipo = kgConf(p) ? p.conf : e ? e.tipo : tipoConfezione([p.name], p.conf).tipo;
+  var scelte = e ? e.scelte : pesiDa(p.name).slice(0, 3);
+  var forn = prezziOrdinati(p), predef = String(p.conf || '').toUpperCase() === 'KG';
+  var corpo = (e && e.motivi.length ? '<div class="banner o"><span>⚠️</span><div>' + e.motivi.map(esc).join('<br>') + '</div></div>' : '') +
+    (e && e.descr ? '<p class="hint" style="margin:0 4px 10px">Ultima fattura: «' + esc(e.descr) + '»</p>' : '') +
+    '<div class="field"><label>Quanti chili ha una confezione?</label><input class="inp" id="cfK" inputmode="decimal" value="' + (kg ? numTesto(kg) : '') + '" placeholder="Es. 25" oninput="anteprimaConfezione(' + id + ')">' +
+    (scelte.length > 1 ? '<div style="display:flex;gap:6px;margin-top:6px">' + scelte.map(function(k){ return '<button class="btn-sm" onclick="document.getElementById(\'cfK\').value=\'' + numTesto(k) + '\';anteprimaConfezione(' + id + ')">' + numTesto(k) + ' kg</button>'; }).join('') + '</div>' : '') + '</div>' +
+    '<div class="field"><label>Che confezione è?</label><select class="inp" id="cfT">' + opzioni(FORMATI.filter(function(f){ return f[0] !== 'KG' && f[0] !== 'GR'; }), codiceFormato(tipo) || 'CF') + '</select></div>' +
+    forn.map(function(y, i){ var al = kgConf(p) ? y.alKg : e ? e.alKg.indexOf(y.chiave) >= 0 : predef;
+      return '<div class="field"><label>' + esc(y.forn) + ': il prezzo ' + eur(y.base) + ' è…</label><select class="inp cfU" data-f="' + esc(y.chiave) + '" onchange="anteprimaConfezione(' + id + ')"><option value="kg"' + (al ? ' selected' : '') + '>al chilo</option><option value="cf"' + (al ? '' : ' selected') + '>di tutta la confezione</option></select><div class="row-s cfP" style="margin:4px 4px 0"></div></div>'; }).join('');
+  apriSheet('shCfz', { titolo: 'Come si ordina?', sotto: esc(p.name), corpo: corpo, alto: true,
+    piede: '<div class="btn-row"><button class="btn btn-s" onclick="siOrdinaAChili(' + id + ')">Si ordina a chili</button><button class="btn btn-p" onclick="salvaConfezione(' + id + ')">Salva</button></div>' });
+  anteprimaConfezione(id);
+}
+function leggiConfezione(){
+  var el = document.getElementById('shCfz'); if(!el) return null;
+  return { kg: num(document.getElementById('cfK').value), tipo: document.getElementById('cfT').value, alKg: [].slice.call(el.querySelectorAll('.cfU')).filter(function(s){ return s.value === 'kg'; }).map(function(s){ return s.dataset.f; }) };
+}
+function anteprimaConfezione(id){
+  var p = CATMAP[id], d = leggiConfezione(); if(!p || !d) return;
+  [].slice.call(document.querySelectorAll('#shCfz .cfU')).forEach(function(s){
+    var v = num(p.prices[s.dataset.f]), out = s.parentNode.querySelector('.cfP');
+    out.textContent = d.kg > 0 && v > 0 ? 'Una confezione costa ' + eur(s.value === 'kg' ? v * d.kg : v) + (s.value === 'kg' ? '' : ' (' + eur(v / d.kg) + ' al kg)') : '';
+  });
+}
+async function salvaConfezione(id){
+  var p = CATMAP[id], d = leggiConfezione(); if(!p || !d) return;
+  if(!(d.kg > 0) || d.kg > 1000){ toast('Scrivi i chili di una confezione'); return; }
+  try{
+    await aggiornaProdotto(id, campiConfezione(p, d.kg, d.tipo, d.alKg));
+    if((conf().confNo || {})[id]) await docModifica('or8_conf', function(c){ if(c.confNo) delete c.confNo[id]; });
+    chiudiSheet('shCfz'); toast('Salvato: si ordina ' + confTesto(CATMAP[id]) + ' ✓'); renderTutto(); if(document.getElementById('shProd')) renderScheda();
+  }catch(e){ toast('⚠️ ' + e.message); }
+}
+async function siOrdinaAChili(id){
+  var p = CATMAP[id]; if(!p) return;
+  try{
+    if(kgConf(p)) await aggiornaProdotto(id, { kg_conf: null, al_kg: null, conf: 'KG', best: migliorNome(p.prices) });
+    await docModifica('or8_conf', function(c){ c.confNo = c.confNo || {}; c.confNo[id] = 1; });
+    chiudiSheet('shCfz'); toast('Ok, si ordina a chili'); renderTutto(); if(document.getElementById('shProd')) renderScheda();
+  }catch(e){ toast('⚠️ ' + e.message); }
+}
+
 /* ══════════════════════════════════════════════════════════════════
    DA FARE: SEZIONI RICHIUDIBILI, FILTRI E DECISIONI IN BLOCCO (07/10/2026)
    - Ogni sezione si apre e si chiude toccando il titolo; l'app si
@@ -4963,13 +5321,7 @@ async function massaNuovi(tipo){
   // in blocco solo le righe senza nessun possibile prodotto già in catalogo
   var dubbie = l.filter(function(r){ var f = pfForn(r); return candidatiDaOrdine(r, f).length || candidati(r.descrizione, CAT, 6, f).some(function(x){ return x.s >= 30 && !formatoDiverso(nomeTecnico(x.c), r.descrizione); }); });
   if(dubbie.length){ l = l.filter(function(r){ return dubbie.indexOf(r) < 0; }); toast(dubbie.length + (dubbie.length === 1 ? ' riga ha' : ' righe hanno') + ' un possibile prodotto già in catalogo: restano da guardare una per una', { durata: 4000 }); if(!l.length) return; }
-  if(!(await conferma('Aggiungere ' + l.length + ' prodotti al catalogo?', 'Ognuno viene creato con il nome della fattura, il prezzo del fornitore e categoria, confezione e IVA proposte dai prodotti simili (o dal fornitore). Potrai correggerli dopo dalla scheda. Le righe con un prodotto simile già a catalogo conviene collegarle una per una.', 'Aggiungi'))) return;
-  await inBlocco(l, async function(r){
-    var f = pfForn(r), nome = descrPulita(r.descrizione), d = proponiDati(nome, { forn: f, iva: r.iva }), pr = {}; if(f) pr[f] = pfPrezzo(r);
-    var p = await nuovoProdotto({ name: nome, conf: d.conf || '', cat: d.cat || '', subcat: d.subcat || '', iva: d.iva || null, settore: d.settore || (fornDi(f) && fornDi(f).settori[0]) || 'Bar', prices: pr });
-    salvaAlias(nome, p.id); imparaRiga(r, p.id, 3);
-    await patchPF([r.id], { stato: 'approved', product_id: p.id, resolved_at: new Date().toISOString(), note: 'Creato in blocco' });
-  }, 'Aggiungo al catalogo');
+  await sequenzaNuovi(l);
 }
 /* ── Collegamenti vecchi da ricontrollare ── */
 function sospettiFiltrati(){ return filtrata('sos', (typeof MEMF !== 'undefined' ? MEMF.sospetti : []), function(x){ return nomeFornitore(x.forn); }); }
@@ -5305,9 +5657,9 @@ function rigaVariazione(r){
 async function applicaPF(id, muto){
   var r = PF.find(function(x){ return x.id === id; }); if(!r) return;
   var p = CATMAP[r.product_id], f = pfForn(r); if(!p || !f) return;
-  var prima = prezzoDi(p, f), nuovo = pfPrezzo(r);
+  var prima = prezzoDi(p, f), nuovo = pfPrezzo(r), eraAlKg = {}; if(kgConf(p)) eraAlKg[f] = alKg(p, f);
   try{
-    await impostaPrezzo(p.id, f, nuovo, { fonte: { fattura_id: r.fattura_id, riga: r.id, data: r.data_fattura } });
+    await impostaPrezzo(p.id, f, nuovo, { alKg: opzUnita(p, f, r), fonte: { fattura_id: r.fattura_id, riga: r.id, data: r.data_fattura } });
     var ora = new Date().toISOString();
     await patchPF([id], { stato: 'approved', resolved_at: ora });
     if(DF.pd[id]){ delete DF.pd[id]; await aggiungiDifforme(r, p, f, prima); }
@@ -5315,7 +5667,7 @@ async function applicaPF(id, muto){
     // le righe più vecchie dello stesso prodotto/fornitore non servono più
     var vecchie = PF.filter(function(x){ return x.id !== id && x.product_id === p.id && pfForn(x) === f && (!x.data_fattura || !r.data_fattura || x.data_fattura <= r.data_fattura); }).map(function(x){ return x.id; });
     if(vecchie.length) await patchPF(vecchie, { stato: 'approved', resolved_at: ora, note: 'Superata da una fattura più recente' });
-    if(!muto){ renderDaFare(); aggiornaBadge(); toast(nomeBreve(p.name, 28) + ': ' + eur(nuovo) + ' ✓', { azione: 'Annulla', onAzione: async function(){ await impostaPrezzo(p.id, f, prima); await patchPF([id], { stato: prima == null ? 'new_price' : 'review', resolved_at: null }); await caricaPF(); renderDaFare(); aggiornaBadge(); } }); }
+    if(!muto){ renderDaFare(); aggiornaBadge(); toast(nomeBreve(p.name, 28) + ': ' + eur(nuovo) + ' ✓', { azione: 'Annulla', onAzione: async function(){ await impostaPrezzo(p.id, f, prima, { alKg: eraAlKg }); await patchPF([id], { stato: prima == null ? 'new_price' : 'review', resolved_at: null }); await caricaPF(); renderDaFare(); aggiornaBadge(); } }); }
     return true;
   }catch(e){ toast('⚠️ ' + e.message); return false; }
 }
@@ -5451,7 +5803,30 @@ function creaDaPF(id, forza){
       piede: '<button class="btn btn-s" onclick="chiudiSheet(\'shPrima\');creaDaPF(' + id + ',true)">Nessuno di questi: è un prodotto nuovo</button>' });
     return;
   }
-  apriNuovoProdotto(descrPulita(r.descrizione), { forn: f, prezzo: pfPrezzo(r), iva: r.iva, onCreato: async function(p){ if(r.product_id != null && r.product_id !== p.id) salvaNo(r, f, r.product_id); salvaAlias(descrPulita(r.descrizione), p.id); imparaRiga(r, p.id, 3); await patchPF([id], { stato: 'approved', product_id: p.id, resolved_at: new Date().toISOString(), note: 'Creato nuovo prodotto' }); renderDaFare(); aggiornaBadge(); } });
+  nuovoDaRiga(r);
+}
+// Modulo "Nuovo prodotto" compilato da una riga di fattura: stesso percorso per uno solo o per la sequenza guidata
+function nuovoDaRiga(r, seq){
+  var f = pfForn(r), nome = descrPulita(r.descrizione), cz = confezioneDaRiga(r, f);
+  apriNuovoProdotto(nomePulito(nome, !!(cz && cz.kg)), { nomeFattura: nome, confezione: cz, seq: seq, forn: f, prezzo: pfPrezzo(r), iva: r.iva, onCreato: async function(p){
+    if(r.product_id != null && r.product_id !== p.id) salvaNo(r, f, r.product_id);
+    salvaAlias(nome, p.id); imparaRiga(r, p.id, 3);
+    await patchPF([r.id], { stato: 'approved', product_id: p.id, resolved_at: new Date().toISOString(), note: 'Creato nuovo prodotto' });
+    renderDaFare(); aggiornaBadge();
+  } });
+}
+async function sequenzaNuovi(righe){
+  var fatti = [], saltati = 0, fermata = false;
+  for(var i = 0; i < righe.length && !fermata; i++){
+    var r = PF.find(function(x){ return x.id === righe[i].id; }); if(!r) continue;
+    var esito = await new Promise(function(ok){ nuovoDaRiga(r, { i: i + 1, n: righe.length, fine: ok }); });
+    if(esito === 'stop') fermata = true; else if(esito === 'salta') saltati++; else fatti.push(esito);
+  }
+  renderDaFare(); aggiornaBadge(); renderOrdina();
+  if(!fatti.length){ if(fermata || saltati) toast('Nessun prodotto aggiunto'); return; }
+  apriSheet('shSeq', { titolo: fatti.length === 1 ? '1 prodotto aggiunto' : fatti.length + ' prodotti aggiunti', sotto: [saltati ? saltati + (saltati === 1 ? ' saltato' : ' saltati') : '', fermata ? 'sequenza interrotta' : ''].filter(Boolean).join(' · '),
+    corpo: '<div class="grp">' + fatti.map(function(x){ var p = CATMAP[x.id] || x, m = migliore(p); return '<button class="row" onclick="chiudiSheet(\'shSeq\');apriProdotto(' + p.id + ')"><div class="row-main"><div class="row-t" style="font-size:14px">' + esc(p.name) + '</div>' + origHtml(p) + '<div class="row-s">' + esc([confTesto(p), settoreDi(p), catDi(p), p.subcat && p.subcat !== catDi(p) ? p.subcat : '', m.forn ? eur(m.prezzo) + ' da ' + m.forn : ''].filter(Boolean).join(' · ')) + '</div></div><span class="chev">›</span></button>'; }).join('') + '</div>',
+    piede: '<button class="btn btn-p" onclick="chiudiSheet(\'shSeq\')">Fatto</button>' });
 }
 
 /* ── Righe di fattura non riconosciute ───────────────────────────── */
@@ -5461,7 +5836,7 @@ function sezioneNuovi(l){
   var lim = DF.mostra.nuovi ? Math.min(l.length, 200) : 5;
   var h = titoloSez('In fattura ma non nel catalogo', tutte.length);
   h += filtroSez('nuovi', valoriFiltro(tutte, function(r){ return pfForn(r); }));
-  if(l.length > 1) h += barraMassa([['Aggiungi tutti al catalogo (' + l.length + ')', 'massaNuovi(\'aggiungi\')', 'p'], ['Ignora tutti (' + l.length + ')', 'massaNuovi(\'ignora\')', 'r']], DF.filtro.nuovi ? 'solo ' + esc(DF.filtro.nuovi) : '');
+  if(l.length > 1) h += barraMassa([['Aggiungi uno per uno, guidato (' + l.length + ')', 'massaNuovi(\'aggiungi\')', 'p'], ['Ignora tutti (' + l.length + ')', 'massaNuovi(\'ignora\')', 'r']], DF.filtro.nuovi ? 'solo ' + esc(DF.filtro.nuovi) : '');
   if(!U.lettura) h += '<p class="hint" style="font-size:12.5px;margin:-2px 4px 8px">Non ho trovato questi prodotti nel catalogo. Se lo hai già con un altro nome, tocca <b>«È …»</b> o <b>Cerca</b>. Se è nuovo, <b>Aggiungi</b>. Se non lo ordini con l\'app (trasporto, cose una tantum), <b>Ignora</b>.</p>';
   h += '<div class="todo">' + l.slice(0, lim).map(function(r){
     var f = pfForn(r), eo = candidatiDaOrdine(r, f), c = candidati(r.descrizione, CAT, 8, f).filter(function(x){ return x.s >= 30 && !formatoDiverso(nomeTecnico(x.c), r.descrizione) && !eo.some(function(y){ return y.p.id === x.c.id; }); }).slice(0, 3);
@@ -6070,7 +6445,7 @@ async function caricaStoriaAcquisti(id){
       var pf = prezzoMedio(x), nums = e.fatture.map(function(z){ return z.numero || ''; }).filter(Boolean).join(', ');
       x.prezzi.forEach(function(q){ usateF[q.riga.id] = 1; });
       blocco += riga('🧾', 'Fattura' + (nums ? ' ' + esc(nums) : ''), 'fatturati ' + r2(x.fatturata) + ' a ' + eur(pf) + (x.prezzi[0] ? linkFattura({ fattura_id: String(x.prezzi[0].fattura || '').split('#')[0], id: x.prezzi[0].riga.id }) : ''));
-      if(it.price > 0 && pf != null && Math.abs(pf - it.price) / it.price > 0.01) avv.push({ liv: 'att', t: 'Prezzo fatturato ' + eur(pf) + ' invece di ' + eur(it.price) + ' (' + (pf > it.price ? '+' : '') + ((pf - it.price) / it.price * 100).toFixed(1) + '%)' });
+      var atteso = x.it.price; if(atteso > 0 && pf != null && Math.abs(pf - atteso) / atteso > 0.01) avv.push({ liv: 'att', t: 'Prezzo fatturato ' + eur(pf) + ' invece di ' + eur(atteso) + ' (' + (pf > atteso ? '+' : '') + ((pf - atteso) / atteso * 100).toFixed(1) + '%)' });
       if(Math.abs(x.fatturata - (Number(it.qty) || 0)) > 0.001) avv.push({ liv: 'att', t: 'Quantità fatturata ' + r2(x.fatturata) + ' invece di ' + it.qty + ' ordinati' });
     } else if(e && e.fatture && e.fatture.length) {
       blocco += riga('🧾', 'Fattura trovata', 'questo prodotto non c\'è');
@@ -6379,7 +6754,7 @@ async function eliminaFornitore(id){
   var cond = CAT.filter(function(p){ return chiavePrezzo(p, f.nome) != null && escl.indexOf(p) < 0; });
   if(!(await conferma('Eliminare ' + esc(f.nome) + '?', escl.length + ' prodotti venduti solo da lui vanno nel cestino con lui; da altri ' + cond.length + ' tolgo solo il suo prezzo. Tutto recuperabile per 30 giorni da "Fornitori eliminati".', 'Elimina', true))) return;
   try{
-    await api('fornitori_cestino', { method: 'POST', prefer: 'return=minimal', body: { fornitore: f.nome, fornitore_meta: { name: f.nome, whatsapp: f.whatsapp || '', email: f.email || '', settori: f.settori, extra: extraForn(f.nome) }, prodotti_eliminati: escl, prodotti_modificati: cond.map(function(p){ return { id: p.id, prices: p.prices, best: p.best }; }) } });
+    await api('fornitori_cestino', { method: 'POST', prefer: 'return=minimal', body: { fornitore: f.nome, fornitore_meta: { name: f.nome, whatsapp: f.whatsapp || '', email: f.email || '', settori: f.settori, extra: extraForn(f.nome) }, prodotti_eliminati: escl, prodotti_modificati: cond.map(function(p){ return { id: p.id, prices: p.prices, best: p.best, al_kg: p.al_kg || null }; }) } });
   }catch(e){ toast('⚠️ Copia di recupero non salvata, non elimino nulla: ' + e.message); return; }
   toast('Elimino…', { durata: 60000 });
   var err = 0;
@@ -6405,7 +6780,7 @@ async function ripristinaFornitore(i){
     if(!fornDi(x.fornitore)){ var f = await nuovoFornitore(x.fornitore); await salvaFornitore(f.id, { whatsapp: m.whatsapp || '', email: m.email || '', settori: m.settori || [] }); }
     if(m.extra) docModifica('or8_conf', function(d){ d.fornExtra = d.fornExtra || {}; d.fornExtra[x.fornitore] = m.extra; });
     for(var a = 0; a < (x.prodotti_eliminati || []).length; a++){ var p = Object.assign({}, x.prodotti_eliminati[a]); delete p.updated_at; try{ var es = await api('catalogo_ceraldi?select=id&id=eq.' + p.id); if(es && es.length){ delete p.id; await nuovoProdotto(p, { forza: true }); } else { var ins = await api('catalogo_ceraldi?select=' + COLS, { method: 'POST', prefer: 'return=representation', body: p }); sostituisciProdotto(ins[0]); sincronizzaPrezziCeraldi(ins[0].id, Object.keys(ins[0].prices || {}).map(function(k){ return { forn: k, v: num(ins[0].prices[k]) }; })); } }catch(e){} }
-    for(var b = 0; b < (x.prodotti_modificati || []).length; b++){ var pm = x.prodotti_modificati[b], k = Object.keys(pm.prices || {}).find(function(z){ return z.toLowerCase() === x.fornitore.toLowerCase(); }); if(k && CATMAP[pm.id]) try{ await impostaPrezzo(pm.id, x.fornitore, num(pm.prices[k])); }catch(e){} }
+    for(var b = 0; b < (x.prodotti_modificati || []).length; b++){ var pm = x.prodotti_modificati[b], k = Object.keys(pm.prices || {}).find(function(z){ return z.toLowerCase() === x.fornitore.toLowerCase(); }); if(k && CATMAP[pm.id]) try{ var ak = {}; ak[x.fornitore] = (pm.al_kg || []).some(function(z){ return z.toLowerCase() === x.fornitore.toLowerCase(); }); await impostaPrezzo(pm.id, x.fornitore, num(pm.prices[k]), { alKg: ak }); }catch(e){} }
     await api('fornitori_cestino?id=eq.' + x.id, { method: 'DELETE' });
     toast(x.fornitore + ' ripristinato ✓'); renderOrdina(); apriFornitori();
   }catch(e){ toast('⚠️ ' + e.message); }
@@ -6517,7 +6892,7 @@ async function esportaCatalogo(lista, settSel, fornSel, suffisso){
       avviso: 'TUTTI I PREZZI SONO IVA INCLUSA (in euro)',
       nota: 'Aggiornato al ' + oggiISO().split('-').reverse().join('/') + ' · Casella vuota = prodotto non a listino',
       fornitori: nomi,
-      righe: prodotti.map(function(p){ var c = String(p.conf || '').trim(); return { sezione: sezione(p), nome: p.name, conf: CONF_ESTESA[c.toLowerCase()] || c, prezzi: nomi.map(function(f){ return prezzoDi(p, f); }), id: p.id }; })
+      righe: prodotti.map(function(p){ var c = String(p.conf || '').trim(); return { sezione: sezione(p), nome: p.name, conf: kgConf(p) ? confTesto(p) : (CONF_ESTESA[c.toLowerCase()] || c), prezzi: nomi.map(function(f){ return prezzoConf(p, f); }), id: p.id }; })
     });
     scaricaFile('Catalogo' + (suffisso || '') + '_prezzi_IVA_inclusa_' + oggiISO() + '.xlsx', new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
   }catch(e){ toast('⚠️ ' + e.message); }
@@ -6630,7 +7005,7 @@ async function faiModello(f, l, nomeFile){
   if(!l.length){ toast('Nessun prodotto da mettere nel modello'); return; }
   try{
     var X = await libXLSX(), Z = await libZIP();
-    var aoa = [['ID', 'Prodotto', 'Confezione', 'Categoria', 'Prezzo attuale (IVA inclusa)', 'Nuovo prezzo (IVA inclusa)']].concat(l.map(function(p){ var v = f ? prezzoDi(p, f) : null; return [p.id, p.name, p.conf || '', catDi(p), v == null ? '' : v, '']; }));
+    var aoa = [['ID', 'Prodotto', 'Confezione', 'Categoria', 'Prezzo attuale (IVA inclusa)', 'Nuovo prezzo (IVA inclusa)']].concat(l.map(function(p){ var v = f ? prezzoDi(p, f) : null; return [p.id, p.name, f && alKg(p, f) ? 'prezzo al kg' : (p.conf || ''), catDi(p), v == null ? '' : v, '']; }));
     var ws = X.utils.aoa_to_sheet(aoa); ws['!cols'] = [{ wch: 7 }, { wch: 48 }, { wch: 11 }, { wch: 18 }, { wch: 28 }, { wch: 28 }];
     for(var r = 2; r <= aoa.length; r++) ws['F' + r] = { t: 's', v: '' };
     var wb = X.utils.book_new(); X.utils.book_append_sheet(wb, ws, 'Prezzi');
@@ -6945,6 +7320,7 @@ async function sincronizza(manuale, completo){
       renderTuttoSicuro();
     } else if(!U.lettura) risolviPrezziUguali().then(applicaRegolaDate).then(renderTuttoSicuro);
     if(!U.lettura) caricaScartate().then(renderTuttoSicuro);
+    if(!U.lettura) analizzaCatalogo().then(function(n){ if(n) renderTuttoSicuro(); }).catch(function(e){ if(!e.rete) _registraErrore('confezioni', e.message); });
     try{ await caricaContesto(true); }catch(e){}
     if(!U.lettura && await escludiServizi()) renderTuttoSicuro();
     if(!U.lettura) collegaStorico().then(function(n){ if(n) caricaContesto(true); }).catch(function(){});
@@ -7023,7 +7399,7 @@ function vaiTab(t){
   if(t === 'dafare' && location.hash !== '#da-fare') try{ history.replaceState(null, '', location.pathname); }catch(e){}
 }
 function aggiornaBadge(){
-  var n = contaDaFare(), dafare = n.rich + n.var + n.forn + n.cod + (conf().doppioniAuto ? 0 : n.dop), aperti = STORICO.filter(ordineAperto).length, sotto = vediScorta() ? CAT.filter(sottoScorta).length : 0;
+  var n = contaDaFare(), dafare = n.rich + n.var + n.forn + n.cod + n.conf + (conf().doppioniAuto ? 0 : n.dop), aperti = STORICO.filter(ordineAperto).length, sotto = vediScorta() ? CAT.filter(sottoScorta).length : 0;
   var tm = document.querySelector('.tab-item[data-tab="magazzino"]'); if(tm) tm.style.display = vediMagazzino() ? '' : 'none';
   setBadge('badgeDaFare', dafare); setBadge('badgeOrdini', aperti); setBadge('badgeMag', sotto);
   try{ if(navigator.setAppBadge){ if(dafare) navigator.setAppBadge(dafare); else navigator.clearAppBadge(); } }catch(e){}
