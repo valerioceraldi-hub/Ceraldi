@@ -6254,7 +6254,7 @@ function apriImpostazioni(){
       voce('🚚', 'Fornitori', FORN.length + ' fornitori · contatti, reparti, minimo d\'ordine, giorni', 'apriFornitori()', 'ic-b') +
       voce('📚', 'Listini dei fornitori', 'Cerca negli articoli dei listini caricati, anche non a catalogo', 'apriListini()', 'ic-o') +
       voce('📥', 'Importa listino o preventivo', 'Excel, CSV, PDF o foto: aggiorna i prezzi in blocco', 'apriImport()', 'ic-g') +
-      ((!U.lettura && puoVedereFatture()) ? voce('📷', 'Prezzi da foto di una fattura', 'Per le fatture senza XML: leggo le righe e controllo i prezzi', 'chiudiSheet(\'shImp\');apriFotoFattura()', 'ic-g') : '') +
+      ((!U.lettura && puoVedereFatture()) ? voce('📷', 'Prezzi da foto di una fattura', 'Controllo subito i prezzi di una fattura, prima che arrivi l\'XML', 'chiudiSheet(\'shImp\');apriFotoFattura()', 'ic-g') : '') +
       voce('📤', 'Esporta', 'Catalogo in Excel, modello prezzi per i fornitori, backup', 'apriEsporta()', 'ic-p') +
       voce('⭐', 'Modelli d\'ordine', ((conf().ricorrenti || []).length) + ' salvati · gli ordini che fai sempre uguali', 'apriModelli()', 'ic-o') +
       voce('📈', 'Soglia aumenti di prezzo', 'Evidenzia in rosso oltre il ' + sogliaAumento() + '%', 'impostaSogliaAumento()', 'ic-r') +
@@ -6662,20 +6662,21 @@ function esportaBackup(){
 }
 
 /* ═══════════════════════════════════════
-   PREZZI DA FOTO DI UNA FATTURA (v8.18.0) — per le fatture senza XML
+   PREZZI DA FOTO DI UNA FATTURA (v8.18.0) — controllo immediato, per fatture senza XML
    1. scegli la fattura già registrata in Fatture  2. foto o PDF
    3. l'IA legge SOLO le righe  4. controllo: la somma deve tornare al centesimo col totale in Fatture
-   5. le righe vanno in prezzi_da_fatture (stato pending, con l'id della fattura): da lì il percorso è quello di sempre
+   5. confronto a schermo con il catalogo (solo righe riconosciute con certezza). NON salva niente:
+      il prezzo vero è sempre quello dell'XML. Si può solo mettere una riga in "Prezzi da contestare".
    ═══════════════════════════════════════ */
-var FF = { lista: [], f: null, righe: [], ok: false, tot: 0, diff: 0, ivaDom: null };
+var FF = { lista: [], f: null, righe: [], ok: false, tot: 0, diff: 0, ivaDom: null, conf: null };
 function ffData(s){ var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? m[3] + '/' + m[2] + '/' + m[1] : ''; }
 function ffR2(x){ return Math.round((Number(x) + 1e-9) * 100) / 100; }
 function ffR4(x){ return Math.round((Number(x) + 1e-9) * 10000) / 10000; }
 function ffIntest(f){ return '<div class="row" style="margin-bottom:10px"><div class="row-main"><div class="row-t">' + esc(f.fornitore) + '</div><div class="row-s">Fattura n. ' + esc(f.numero || '—') + ' · ' + ffData(f.data) + ' · ' + eur(f.importo) + '</div></div></div>'; }
 async function apriFotoFattura(){
   if(U.lettura || !puoVedereFatture()){ toast('Serve il permesso di Fatture'); return; }
-  FF = { lista: [], f: null, righe: [], ok: false, tot: 0, diff: 0, ivaDom: null };
-  apriSheet('shFF', { titolo: 'Prezzi da foto', sotto: 'Per fatture senza XML', alto: true, indietro: 'Impostazioni', onIndietro: apriImpostazioni,
+  FF = { lista: [], f: null, righe: [], ok: false, tot: 0, diff: 0, ivaDom: null, conf: null };
+  apriSheet('shFF', { titolo: 'Prezzi da foto', sotto: 'Controllo immediato, non salva niente', alto: true, indietro: 'Impostazioni', onIndietro: apriImpostazioni,
     corpo: '<div id="ffBox"><div class="loading"><span class="spinner"></span>Carico le fatture…</div></div>' });
   try{
     var da = new Date(Date.now() - 120 * GIORNO).toISOString().slice(0, 10);
@@ -6705,7 +6706,7 @@ async function ffScegli(id){
   var indietro = '<button class="btn btn-s" style="margin-top:10px" onclick="ffImpianta()">Scegli un\'altra fattura</button>';
   try{
     var gia = await api('prezzi_da_fatture?select=id&fattura_id=eq.' + encodeURIComponent(String(f.id)) + '&limit=1');
-    if(gia && gia.length){ box.innerHTML = ffIntest(f) + '<div class="banner o"><span>ℹ️</span><div>Questa fattura ha già i suoi prezzi in Ordini (arrivati da XML o da una foto precedente). Non li duplico.</div></div>' + indietro; return; }
+    if(gia && gia.length){ box.innerHTML = ffIntest(f) + '<div class="banner o"><span>ℹ️</span><div>Di questa fattura è già arrivato l\'XML: i prezzi sono già in Ordini, in "Da fare".</div></div>' + indietro; return; }
   }catch(e){ box.innerHTML = ffIntest(f) + '<div class="banner r">' + esc(e.message) + '</div>' + indietro; return; }
   box.innerHTML = ffIntest(f) +
     '<div class="field"><label>Foto o PDF della fattura</label><input class="inp" type="file" id="ffFile" accept="image/*,.pdf"><div class="hint">Inquadra tutta la pagina, dritta e ben illuminata. Se la fattura ha più pagine, usa un PDF unico.</div></div>' +
@@ -6776,36 +6777,70 @@ function ffMostra(){
   var f = FF.f, n = FF.righe.length, dubbie = FF.righe.filter(function(r){ return r.dubbia; }).length;
   var banner = FF.ok
     ? '<div class="banner g"><span>✓</span><div><b>Il totale torna:</b> le ' + n + ' righe sommano ' + eur(FF.tot) + ', come la fattura in Fatture.</div></div>'
-    : '<div class="banner r"><span>⚠️</span><div><b>Il totale non torna.</b> ' + (FF.senza ? FF.senza + ' righe senza importo o IVA leggibile. ' : '') + 'Le righe sommano ' + eur(FF.tot) + ', la fattura in Fatture è ' + eur(f.importo) + ' (differenza ' + eur(FF.diff) + '). Probabile riga non letta o numero sbagliato: rifai la foto più nitida. Se sai che il resto è giusto, puoi usare comunque le righe lette' + (dubbie ? ' (le righe con ⚠️ le escludo)' : '') + '.</div></div>';
+    : '<div class="banner r"><span>⚠️</span><div><b>Il totale non torna.</b> ' + (FF.senza ? FF.senza + ' righe senza importo o IVA leggibile. ' : '') + 'Le righe sommano ' + eur(FF.tot) + ', la fattura in Fatture è ' + eur(f.importo) + ' (differenza ' + eur(FF.diff) + '). Probabile riga non letta o numero sbagliato: rifai la foto più nitida. Se sai che il resto è giusto, puoi confrontare comunque le righe lette' + (dubbie ? ' (le righe con ⚠️ le escludo)' : '') + '.</div></div>';
   var elenco = '<div class="grp">' + FF.righe.map(function(r){
     var al = r.iva != null ? r.iva : FF.ivaDom;
     return '<div class="row"><div class="row-main"><div class="row-t">' + esc(r.nome) + '</div><div class="row-s">' + (r.dubbia ? '⚠️ controlla · ' : '') + (r.qta != null ? r.qta : '?') + (r.um ? ' ' + esc(r.um) : '') + ' × ' + (r.pNetto != null ? eur(r.pNetto) : '?') + ' netto · IVA ' + (al != null ? al : '?') + '%</div></div></div>'; }).join('') + '</div>';
   box.innerHTML = ffIntest(f) + banner +
     '<div class="btn-row" style="margin:10px 0">' +
-      (FF.ok ? '<button class="btn btn-p" onclick="ffSalva()">Salva le ' + n + ' righe</button><button class="btn btn-s" onclick="ffScegli(' + jsq(String(f.id)) + ')">Rifai la lettura</button>'
-             : '<button class="btn btn-p" onclick="ffScegli(' + jsq(String(f.id)) + ')">Rifai la foto</button><button class="btn btn-s" onclick="ffSalva()">Usa comunque</button>') +
+      (FF.ok ? '<button class="btn btn-p" onclick="ffConfronta()">Confronta con il catalogo</button><button class="btn btn-s" onclick="ffScegli(' + jsq(String(f.id)) + ')">Rifai la lettura</button>'
+             : '<button class="btn btn-p" onclick="ffScegli(' + jsq(String(f.id)) + ')">Rifai la foto</button><button class="btn btn-s" onclick="ffConfronta()">Confronta comunque</button>') +
     '</div>' + elenco + '<div id="ffStato" style="margin-top:12px"></div>';
 }
-async function ffSalva(){
-  if(U.lettura) return;
+/* Il confronto è solo a schermo: non salva nulla. Il prezzo vero resta quello dell'XML, quando arriva.
+   Si confrontano solo le righe riconosciute con certezza dal motore di sempre (riconosciRiga, tipo "esatto"). */
+async function ffConfronta(){
   var f = FF.f, st = document.getElementById('ffStato'); if(!f) return;
-  var righe = [], scartate = 0;
+  var forn = (risolviFornitore(f.fornitore, f.piva) || {}).nome;
+  if(!forn){ if(st) st.innerHTML = '<div class="banner r">Questo fornitore non è collegato a Ordini.</div>'; return; }
+  if(st) st.innerHTML = '<div class="loading"><span class="spinner"></span>Confronto con il catalogo…</div>';
+  try{ await caricaMemoriaFatture(); }catch(e){}
+  var C = { forn: forn, uguali: 0, diff: [], nonRic: [], saltate: 0 };
   FF.righe.forEach(function(r){
     var al = r.iva != null ? r.iva : FF.ivaDom;
-    if(!(r.pNetto > 0) || (!FF.ok && r.dubbia)){ scartate++; return; }
-    righe.push({ fattura_id: String(f.id), fornitore: f.fornitore, data_fattura: f.data || null, cod_articolo: r.codice || null, descrizione: r.nome, qta: r.qta || 1,
-      prezzo_unit: ffR4(r.pNetto), iva: al || null, prezzo_ivato: ffR4(r.pNetto * (1 + (al || 0) / 100)), stato: 'pending', unita_misura: r.um || null,
-      piva: pivaNorm(f.piva) || null, note: FF.ok ? 'Da foto' : 'Da foto: totale non verificato' });
+    if(!(r.pNetto > 0) || (!FF.ok && r.dubbia) || al == null){ C.saltate++; return; }
+    if(rigaServizio(r.nome)) return;
+    var riga = { descrizione: r.nome, cod_articolo: r.codice || null, qta: r.qta || 1, prezzo_unit: ffR4(r.pNetto), prezzo_ivato: ffR4(r.pNetto * (1 + al / 100)),
+      fornitore: f.fornitore, piva: pivaNorm(f.piva) || null, data_fattura: f.data || null, unita_misura: r.um || null };
+    var m; try{ m = riconosciRiga(riga, forn); }catch(e){ m = null; }
+    var p = m && m.tipo === 'esatto' ? CATMAP[m.id] : null;
+    if(!p){ C.nonRic.push(r.nome); return; }
+    var att = prezzoDi(p, forn), nuovo = pfPrezzo(riga);
+    if(att == null){ C.nonRic.push(r.nome + ' (a catalogo manca il prezzo di ' + forn + ')'); return; }
+    if(Math.abs(nuovo - att) < 0.01){ C.uguali++; return; }
+    C.diff.push({ p: p, nome: r.nome, att: att, nuovo: nuovo, pct: Math.round((nuovo - att) / att * 10000) / 100, qta: r.qta, contestato: false });
   });
-  if(!righe.length){ if(st) st.innerHTML = '<div class="banner r">Nessuna riga utilizzabile.</div>'; return; }
-  if(st) st.innerHTML = '<div class="loading"><span class="spinner"></span>Salvo le righe…</div>';
+  C.diff.sort(function(a, b){ return Math.abs(b.pct) - Math.abs(a.pct); });
+  FF.conf = C; ffMostraConfronto();
+}
+function ffMostraConfronto(){
+  var box = document.getElementById('ffBox'), C = FF.conf, f = FF.f; if(!box || !C) return;
+  var aum = C.diff.filter(function(x){ return x.nuovo > x.att && !x.contestato; }).length, soglia = sogliaAumento();
+  var h = ffIntest(f) + '<div class="banner b"><span>ℹ️</span><div>Controllo immediato: non salvo niente. I prezzi veri sono quelli dell\'XML, quando arriva.</div></div>';
+  h += titoloSez('Prezzi diversi dal catalogo', C.diff.length, aum > 1 && !U.lettura ? '<button class="lnk" onclick="ffContesta(\'aumenti\')">Contesta i ' + aum + ' aumenti</button>' : '');
+  h += C.diff.length ? '<div class="grp">' + C.diff.map(function(x, i){
+    var su = x.nuovo > x.att, colore = su ? (x.pct > soglia ? 'var(--red)' : 'var(--orange-ink)') : 'var(--green-ink)';
+    return '<div class="row"><div class="row-main"><div class="row-t">' + esc(x.p.name) + '</div><div class="row-s">In fattura ' + eur(x.nuovo) + ' · a catalogo ' + eur(x.att) + ' · <b style="color:' + colore + '">' + (su ? '+' : '') + String(x.pct).replace('.', ',') + '%</b></div></div>' +
+      (U.lettura ? '' : (x.contestato ? '<span class="row-s">✓ in contestazione</span>' : '<button class="lnk" onclick="ffContesta(' + i + ')">Contesta</button>')) + '</div>'; }).join('') + '</div>'
+    : '<div class="empty"><div class="ei">✅</div>Nessuna differenza nelle righe riconosciute</div>';
+  h += '<div class="row-s" style="margin:10px 4px">' + C.uguali + ' prezzi uguali al catalogo</div>';
+  if(C.nonRic.length) h += titoloSez('Non riconosciute con certezza', C.nonRic.length) + '<div class="grp">' + C.nonRic.map(function(nm){ return '<div class="row"><div class="row-main"><div class="row-s">' + esc(nm) + '</div></div></div>'; }).join('') + '</div>' +
+    '<p class="hint" style="margin:6px 4px">Non le confronto per somiglianza del nome: le abbinerai quando arriva l\'XML.</p>';
+  if(C.saltate) h += '<p class="hint" style="margin:6px 4px">' + C.saltate + ' righe escluse perché dubbie.</p>';
+  h += '<div class="btn-row" style="margin-top:12px"><button class="btn btn-s" onclick="ffImpianta()">Un\'altra fattura</button><button class="btn btn-p" onclick="chiudiSheet(\'shFF\')">Fatto</button></div>';
+  box.innerHTML = h;
+}
+async function ffContesta(i){
+  var C = FF.conf, f = FF.f; if(!C || !f || U.lettura) return;
+  var sel = i === 'aumenti' ? C.diff.filter(function(x){ return x.nuovo > x.att && !x.contestato; }) : [C.diff[i]];
+  if(!sel.length || !sel[0]) return;
   try{
-    await api('prezzi_da_fatture?on_conflict=fattura_id,fornitore,descrizione,prezzo_unit', { method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal', body: righe });
-    await caricaPF(); await processaPending(); renderDaFare(); aggiornaBadge();
-    var aperte = PF.filter(function(r){ return String(r.fattura_id) === String(f.id); }).length, box = document.getElementById('ffBox');
-    if(box) box.innerHTML = ffIntest(f) + '<div class="banner g"><span>✓</span><div><b>' + righe.length + ' righe inviate.</b>' + (aperte ? ' Da controllare: ' + aperte + ' (le trovi in "Da fare", sotto "Prezzi diversi in fattura").' : ' Nessuna da controllare: i prezzi sono già uguali al catalogo.') + (scartate ? ' ' + scartate + ' righe escluse perché dubbie.' : '') + '</div></div>' +
-      '<button class="btn btn-p" onclick="chiudiSheet(\'shFF\')">Fatto</button>';
-  }catch(e){ if(st) st.innerHTML = '<div class="banner r">' + esc(e.message) + '</div>'; }
+    await salvaDifformi(sel.map(function(x){ return { fornitore: C.forn, nome_prodotto: x.p.name, id_prodotto_catalogo: x.p.id, prezzo_catalogo: x.att, prezzo_nuovo: x.nuovo,
+      fonte: 'foto fattura n. ' + (f.numero || '') + ' del ' + ffData(f.data), riga_fattura_id: null, qta: x.qta || null }; }));
+    sel.forEach(function(x){ x.contestato = true; });
+    await caricaPD(); aggiornaBadge(); ffMostraConfronto();
+    toast(sel.length + (sel.length === 1 ? ' prodotto messo' : ' prodotti messi') + ' in "Prezzi da contestare"');
+  }catch(e){ toast('⚠️ ' + e.message); }
 }
 
 /* ══════════════════════════════════════════════════════════════════
