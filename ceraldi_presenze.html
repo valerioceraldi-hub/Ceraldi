@@ -3426,7 +3426,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v80</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v81</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -26115,6 +26115,183 @@ async function confermaEsportaExcel() {
   }
 }
 
+/* ══════════════ CERTIFICATI DI MALATTIA NEGLI EXPORT EXCEL ══════════════
+   Un'unica implementazione per il foglio completo (generaExcelConsulente) e
+   per quello sintetico (generaExcelPresenzeSintetico): stessa lettura, stesso
+   confronto, stesso testo. Regole di Valerio (02/12/2026):
+   • gli allegati di malattia escono INSIEME all'Excel, in un unico file .zip;
+   • si leggono solo i PDF con testo, in modo deterministico (nessuna IA):
+     date dal certificato + identità verificata col codice fiscale (o, se
+     manca, con nome e cognome presenti nel testo);
+   • una foto (o PDF scansionato) NON si legge: si scrive che i dati del
+     certificato non sono confermati;
+   • le date del certificato si SCRIVONO accanto alla malattia, non toccano
+     mai le presenze registrate; se il periodo è diverso da quello registrato
+     si avvisa soltanto ("Attenzione dati malattia diversi").
+   Il contenuto del certificato non viene salvato da nessuna parte. */
+const CERT_NOTA_FOTO = 'Certificato in foto: dati del certificato non confermati, confrontarli con le timbrature';
+const CERT_NOTA_SCANSIONE = 'Certificato PDF scansionato (senza testo): dati del certificato non confermati, confrontarli con le timbrature';
+const CERT_NOTA_ILLEGGIBILE = 'Certificato PDF: date non individuate con certezza, dati non confermati, confrontarli con le timbrature';
+const CERT_NOTA_NON_SCARICATO = '⚠ Certificato allegato non scaricabile (non incluso nello ZIP): verificarlo a mano';
+const _CERT_MESI = { gennaio:1, febbraio:2, marzo:3, aprile:4, maggio:5, giugno:6, luglio:7, agosto:8, settembre:9, ottobre:10, novembre:11, dicembre:12 };
+
+function _certDmy(iso) { return iso ? iso.slice(8, 10) + '/' + iso.slice(5, 7) + '/' + iso.slice(0, 4) : ''; }
+function _certSenzaAccenti(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+
+// Porta tutte le date del testo alla forma gg/mm/aaaa e le valida (31/02 non esiste).
+function _certNormalizzaDate(testo) {
+  const ok = (g, m, a) => { g = +g; m = +m; a = +a; const d = new Date(Date.UTC(a, m - 1, g)); return a >= 2000 && a <= 2100 && d.getUTCFullYear() === a && d.getUTCMonth() === m - 1 && d.getUTCDate() === g; };
+  const p2 = n => String(n).padStart(2, '0');
+  let t = String(testo || '').replace(/\s+/g, ' ');
+  t = t.replace(/\b(\d{1,2})\s*[\/.\-]\s*(\d{1,2})\s*[\/.\-]\s*(\d{4})\b/g, (x, g, m, a) => ok(g, m, a) ? p2(g) + '/' + p2(m) + '/' + a : x);
+  t = t.replace(/\b(\d{1,2})\s+(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\s+(\d{4})\b/gi,
+    (x, g, mm, a) => { const m = _CERT_MESI[mm.toLowerCase()]; return ok(g, m, a) ? p2(g) + '/' + p2(m) + '/' + a : x; });
+  return t;
+}
+
+// Cerca il periodo di malattia nel testo di un certificato PDF.
+// Prende il periodo solo se è UNICO e chiaro; altrimenti dice "non individuato"
+// (mai una data scelta a caso: nel certificato ci sono anche nascita, rilascio…).
+function certEstraiPeriodo(testo) {
+  const t = _certNormalizzaDate(testo);
+  const D = '(\\d{2}\\/\\d{2}\\/\\d{4})';
+  const iso = s => s.slice(6, 10) + '-' + s.slice(3, 5) + '-' + s.slice(0, 2);
+  const uniq = a => [...new Set(a)];
+  const coppie = [];
+  const reDalAl = new RegExp('\\bdal\\s*(?:giorno\\s*)?' + D + '\\s*,?\\s*(?:al|fino\\s+al|a\\s+tutto\\s+il)\\s*(?:giorno\\s*)?' + D, 'gi');
+  let m;
+  while ((m = reDalAl.exec(t))) coppie.push(iso(m[1]) + '|' + iso(m[2]));
+  const cu = uniq(coppie);
+  let inizio = null, fine = null, metodo = '';
+  if (cu.length === 1) { [inizio, fine] = cu[0].split('|'); metodo = 'dal-al'; }
+  else if (cu.length === 0) {
+    const ini = [], fi = [];
+    const reIni = new RegExp('\\binizio\\b[^0-9]{0,60}' + D, 'gi');
+    const reFine = new RegExp('\\b(?:fine|termine)\\b[^0-9]{0,60}' + D, 'gi');
+    while ((m = reIni.exec(t))) ini.push(iso(m[1]));
+    while ((m = reFine.exec(t))) fi.push(iso(m[1]));
+    if (uniq(ini).length === 1 && uniq(fi).length === 1) { inizio = ini[0]; fine = fi[0]; metodo = 'etichette'; }
+  }
+  if (!inizio || !fine || inizio > fine) return { errore: 'periodo non individuato' };
+  return { inizio, fine, metodo };
+}
+
+// Il certificato è della persona giusta? Prima prova: codice fiscale (riferimento
+// verificabile). Se il profilo non ce l'ha, nome e cognome tutti presenti nel testo.
+function certVerificaIdentita(testo, prof) {
+  const solo = _certSenzaAccenti(testo).toUpperCase();
+  const cf = String((prof && prof.codice_fiscale) || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cf.length === 16) {
+    if (solo.replace(/[^A-Z0-9]/g, '').includes(cf)) return 'cf';
+    // Il certificato riporta un ALTRO codice fiscale: è di un'altra persona.
+    if (/\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b/.test(solo)) return 'no';
+  }
+  const parole = new Set(solo.split(/[^A-Z]+/).filter(Boolean));
+  const tok = _certSenzaAccenti(((prof && prof.nome) || '') + ' ' + ((prof && prof.cognome) || '')).toUpperCase().split(/[^A-Z]+/).filter(w => w.length > 1);
+  if (!tok.length) return 'nd';
+  return tok.every(w => parole.has(w)) ? 'nome' : 'no';
+}
+
+// Mette insieme le letture dei certificati di UNA malattia e le confronta con
+// il periodo registrato. Restituisce righe di testo per la cella e se ci sono avvisi.
+function certValuta(assenza, letture) {
+  const righe = [], avvisi = [];
+  const pdfOk = [];
+  let foto = false, scansione = false, illeggibile = false, nonScaricato = false, identitaKo = false;
+  (letture || []).forEach(l => {
+    if (l.tipo === 'errore') nonScaricato = true;
+    else if (l.tipo === 'foto') foto = true;
+    else if (l.tipo === 'scansione') scansione = true;
+    else if (l.tipo === 'pdf') {
+      if (l.identita === 'no') identitaKo = true;
+      if (l.periodo && !l.periodo.errore) pdfOk.push(l); else illeggibile = true;
+    }
+  });
+  if (pdfOk.length) {
+    const ini = pdfOk.map(l => l.periodo.inizio).sort()[0];
+    const fin = pdfOk.map(l => l.periodo.fine).sort().slice(-1)[0];
+    const regIni = assenza.data_inizio, regFin = assenza.data_fine;
+    const verif = pdfOk.some(l => l.identita === 'cf') ? 'codice fiscale verificato' : (pdfOk.some(l => l.identita === 'nome') ? 'nome verificato' : '');
+    if (ini === regIni && fin === regFin) righe.push('Certificato (PDF) letto: dal ' + _certDmy(ini) + ' al ' + _certDmy(fin) + ' — coincide con la malattia registrata' + (verif ? ' (' + verif + ')' : ''));
+    else avvisi.push('⚠ Attenzione: dati malattia diversi — certificato dal ' + _certDmy(ini) + ' al ' + _certDmy(fin) + ', registrata dal ' + _certDmy(regIni) + ' al ' + _certDmy(regFin));
+  }
+  if (identitaKo) avvisi.push('⚠ Attenzione: nel certificato non risultano il codice fiscale/nome del dipendente');
+  if (illeggibile) righe.push(CERT_NOTA_ILLEGGIBILE);
+  if (scansione) righe.push(CERT_NOTA_SCANSIONE);
+  if (foto) righe.push(CERT_NOTA_FOTO);
+  if (nonScaricato) avvisi.push(CERT_NOTA_NON_SCARICATO);
+  return { righe, avvisi, testo: righe.concat(avvisi).join('\n'), haAvvisi: avvisi.length > 0 };
+}
+
+async function _certTestoPdf(blob) {
+  if (!window.pdfjsLib) throw new Error('Lettore PDF non caricato');
+  const pdf = await pdfjsLib.getDocument({ data: await blob.arrayBuffer() }).promise;
+  let t = '';
+  for (let p = 1; p <= Math.min(pdf.numPages, 5); p++) {
+    const pag = await pdf.getPage(p);
+    const c = await pag.getTextContent();
+    t += c.items.map(i => i.str).join(' ') + ' ';
+  }
+  return t;
+}
+async function _certEPdf(blob) {
+  try { return String.fromCharCode.apply(null, new Uint8Array(await blob.slice(0, 5).arrayBuffer())).indexOf('%PDF') === 0; } catch (e) { return false; }
+}
+function _certNomeSicuro(s) { return _certSenzaAccenti(s).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'file'; }
+
+// Scarica (solo) gli allegati delle malattie del periodo esportato, legge i PDF,
+// e restituisce per ogni malattia il testo da scrivere + i file da mettere nello ZIP.
+async function certPreparaExport(assenze, dipendenti) {
+  const out = { perAssenza: {}, files: [] };
+  const mal = (assenze || []).filter(a => a.tipo === 'malattia' && a.id);
+  if (!mal.length) return out;
+  const { data: alg } = await sb.from('presenze_assenze_allegati').select('assenza_id,nome_file,url').in('assenza_id', mal.map(a => a.id));
+  const perAss = {};
+  (alg || []).forEach(x => { (perAss[x.assenza_id] = perAss[x.assenza_id] || []).push(x); });
+  const usati = new Set();
+  for (const a of mal) {
+    const lista = perAss[a.id] || [];
+    if (!lista.length) continue;
+    toast('Leggo i certificati di malattia…');
+    const prof = (dipendenti || []).find(d => d.id === a.dipendente_id) || {};
+    const letture = [];
+    let n = 0;
+    for (const al of lista) {
+      n++;
+      let blob = null;
+      try { const r = await sb.storage.from('presenze-allegati').download(al.url); blob = r && r.data; } catch (e) { blob = null; }
+      if (!blob) { letture.push({ tipo: 'errore' }); continue; }
+      const estMatch = String(al.nome_file || al.url || '').match(/\.([A-Za-z0-9]{2,5})$/);
+      const isPdf = await _certEPdf(blob);
+      const ext = isPdf ? 'pdf' : (estMatch ? estMatch[1].toLowerCase() : (blob.type && blob.type.split('/')[1]) || 'bin');
+      let nomeBase = _certNomeSicuro((prof.cognome || '') + '_' + (prof.nome || a.nome_dipendente || 'dipendente')) + '_malattia_dal_' + _certDmy(a.data_inizio).replace(/\//g, '-') + (lista.length > 1 ? '_' + n : '');
+      let nomeFile = nomeBase + '.' + ext, k = 2;
+      while (usati.has(nomeFile)) nomeFile = nomeBase + '_' + (k++) + '.' + ext;
+      usati.add(nomeFile);
+      out.files.push({ nome: nomeFile, blob });
+      if (!isPdf) { letture.push({ tipo: 'foto' }); continue; }
+      let testo = '';
+      try { testo = await _certTestoPdf(blob); } catch (e) { testo = ''; }
+      if (testo.replace(/\s+/g, '').length < 30) { letture.push({ tipo: 'scansione' }); continue; }
+      letture.push({ tipo: 'pdf', periodo: certEstraiPeriodo(testo), identita: certVerificaIdentita(testo, prof) });
+    }
+    out.perAssenza[a.id] = certValuta(a, letture);
+  }
+  return out;
+}
+
+// Salva l'Excel; se ci sono certificati lo mette in un unico .zip insieme a loro.
+async function certSalvaExcel(wb, nomeFile, files) {
+  if (!files || !files.length) { XLSX.writeFile(wb, nomeFile); return false; }
+  const JSZip = await _caricaJSZip();
+  const zip = new JSZip();
+  zip.file(nomeFile, XLSX.write(wb, { type: 'array', bookType: 'xlsx' }));
+  files.forEach(f => zip.file('Certificati_malattia/' + f.nome, f.blob));
+  const blob = await zip.generateAsync({ type: 'blob' });
+  _scaricaFile(nomeFile.replace(/\.xlsx$/i, '') + '_con_certificati.zip', blob, 'application/zip');
+  return true;
+}
+
 // ── EXPORT SINTETICO: UNA RIGA PER DIPENDENTE, non per giorno — la prima
 // versione (una riga per ogni singola data) su un mese intero produceva
 // centinaia di righe, tutt'altro che "sintetico" (segnalato da Valerio: "
@@ -26171,11 +26348,13 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
   const dalDati = (cicloIso && cicloIso < dal) ? cicloIso : dal;
   const alDati  = (oggiIso > al) ? oggiIso : al;
 
-  let qProfili  = sb.from('presenze_profili').select('id,nome,cognome,turni_riposo_fisso,ferie_annuali,data_assunzione,ferie_godute_extra').eq('ruolo','dipendente').eq('attivo',true).order('nome');
+  let qProfili  = sb.from('presenze_profili').select('id,nome,cognome,codice_fiscale,turni_riposo_fisso,ferie_annuali,data_assunzione,ferie_godute_extra').eq('ruolo','dipendente').eq('attivo',true).order('nome');
   let qPresenze = sb.from('presenze').select('dipendente_id,data').gte('data',dalDati).lte('data',alDati).order('data');
-  let qAssenze  = sb.from('presenze_assenze').select('dipendente_id,tipo,data_inizio,data_fine,note,rientro_il,rettifica_il,rettifica_protocollo').in('stato',['approvata','confermata']).or(`and(data_inizio.lte.${alDati},data_fine.gte.${dalDati})`);
+  let qAssenze  = sb.from('presenze_assenze').select('id,dipendente_id,tipo,data_inizio,data_fine,note,rientro_il,rettifica_il,rettifica_protocollo').in('stato',['approvata','confermata']).or(`and(data_inizio.lte.${alDati},data_fine.gte.${dalDati})`);
   if (dipIdFiltro) { qProfili = qProfili.in('id', [].concat(dipIdFiltro)); qPresenze = qPresenze.in('dipendente_id', [].concat(dipIdFiltro)); qAssenze = qAssenze.in('dipendente_id', [].concat(dipIdFiltro)); }
   const [{ data: dipendenti }, { data: presenze }, { data: assenze }] = await Promise.all([qProfili, _tuttePagineQ(qPresenze), qAssenze]);
+  // Certificati di malattia (allegati + lettura PDF): stessa funzione del foglio completo.
+  const certPrep = await certPreparaExport(assenze, dipendenti);
 
   let fest = {};
   for (let a2 = parseInt(dalDati.slice(0,4)); a2 <= parseInt(alDati.slice(0,4)); a2++) Object.assign(fest, festivitaItaliane(a2));
@@ -26198,7 +26377,8 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
     const fine = new Date((_fineA < al ? _fineA : al)+'T12:00:00');
     while (c <= fine) { e[bucket].push(_isoDate(c)); c.setDate(c.getDate()+1); }
     if (a.note) e.note.add(a.note);
-    if (a.tipo === 'malattia') { const nt = malNotaUfficiale(a, (e.presInMal || []).filter(g => g >= a.data_inizio && g <= a.data_fine)); if (nt) e.note.add('🤒 ' + nt); }
+    if (a.tipo === 'malattia') { const nt = malNotaUfficiale(a, (e.presInMal || []).filter(g => g >= a.data_inizio && g <= a.data_fine)); if (nt) e.note.add('🤒 ' + nt);
+      const cert = certPrep.perAssenza[a.id]; if (cert && cert.testo) { (e.certMal = e.certMal || []).push(cert.testo); if (cert.haAvvisi) e.note.add(cert.avvisi.join(' ')); } }
   });
   const cellaCategoria = arr => { const u = [...new Set(arr)]; return u.length ? (u.length+' gg: '+_formattaDateCompatte(u)) : '—'; };
 
@@ -26232,7 +26412,7 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
     return {
       dip: d.nome+(d.cognome?' '+d.cognome:''),
       lavorato: cellaCategoria(e.lavorato), ferie: ferieCella,
-      malattia: cellaCategoria(e.malattia), altro: cellaCategoria(e.altro),
+      malattia: cellaCategoria(e.malattia) + (e.certMal && e.certMal.length ? '\n' + e.certMal.join('\n') : ''), altro: cellaCategoria(e.altro),
       note: [...e.note].join('; '),
     };
   }).sort((a,b) => a.dip < b.dip ? -1 : 1);
@@ -26246,7 +26426,7 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
   if (!righe.length) F.push(['Nessun dato nel periodo','','','','','']);
 
   const ws = XLSX.utils.aoa_to_sheet(F);
-  ws['!cols'] = [{wch:22},{wch:30},{wch:52},{wch:20},{wch:20},{wch:34}];
+  ws['!cols'] = [{wch:22},{wch:30},{wch:52},{wch:44},{wch:20},{wch:34}];
   ws['!merges'] = [{s:{r:0,c:0},e:{r:0,c:5}},{s:{r:1,c:0},e:{r:1,c:5}}];
   ws['!freeze'] = { xSplit:1, ySplit:4 };
   // Margini stretti: aiutano a stare su una pagina quando si stampa (vedi
@@ -26274,8 +26454,8 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Presenze sintetiche');
   const nomeFile = 'Presenze_sintetiche_'+(dipIdFiltro ? _expNomeFiltro(dipIdFiltro, nomeDi, true)+'_' : '')+dal+'_'+al+'.xlsx';
-  XLSX.writeFile(wb, nomeFile);
-  toast('✓ File generato');
+  const conCert = await certSalvaExcel(wb, nomeFile, certPrep.files);
+  toast(conCert ? '✓ File generato con i certificati di malattia (.zip)' : '✓ File generato');
 }
 
 async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
@@ -26381,6 +26561,8 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     const { data: alg } = await sb.from('presenze_assenze_allegati').select('assenza_id,nome_file').in('assenza_id', assIds);
     (alg||[]).forEach(a => { allegatiMap[a.assenza_id] = (allegatiMap[a.assenza_id]||0)+1; });
   }
+  // Certificati di malattia (allegati + lettura PDF): stessa funzione del foglio sintetico.
+  const certPrep = await certPreparaExport(assenze, dipendenti);
 
   const nomeDi = (id) => {
     const d = (dipendenti||[]).find(x => x.id === id);
@@ -26570,6 +26752,7 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
       const conCert = malDip.filter(a=>allegatiMap[a.id]).length;
       if (conCert) note.push(conCert+' certificato/i allegato/i');
       else note.push('⚠ certificato mancante');
+      malDip.forEach(a => { const c = certPrep.perAssenza[a.id]; if (c && c.testo) note.push('🤒 ' + c.testo.replace(/\n/g, ' · ')); });
     }
     F1.push([
       nomeDi(d.id), d.codice_fiscale||'', ibanLeggibile(d.iban), giorniOrdinari, festiviLav, festNonLav, ggFerie, ggMal, ggAltro,
@@ -26661,13 +26844,13 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
       giorniRiga,
       a.protocollo_inps||'',
       a.tipo==='malattia' ? (allegatiMap[a.id] ? 'Sì ('+allegatiMap[a.id]+')' : 'NO ⚠') : '—',
-      [a.note, a.tipo==='malattia' ? malNotaUfficiale(a, [...new Set((presenze||[]).filter(p => p.dipendente_id === a.dipendente_id && malUfficialeCopre(a, p.data)).map(p => p.data))].sort()) : ''].filter(Boolean).join(' · ')
+      [a.note, a.tipo==='malattia' ? malNotaUfficiale(a, [...new Set((presenze||[]).filter(p => p.dipendente_id === a.dipendente_id && malUfficialeCopre(a, p.data)).map(p => p.data))].sort()) : '', (a.tipo==='malattia' && certPrep.perAssenza[a.id]) ? certPrep.perAssenza[a.id].testo.replace(/\n/g, ' · ') : ''].filter(Boolean).join(' · ')
     ]);
     nRigheF3++;
   });
   if (!nRigheF3) F3.push(['Nessuna assenza registrata nel periodo','','','','','','','']);
   const ws3 = XLSX.utils.aoa_to_sheet(F3);
-  ws3['!cols'] = [{wch:26},{wch:14},{wch:13},{wch:13},{wch:15},{wch:19},{wch:19},{wch:36}];
+  ws3['!cols'] = [{wch:26},{wch:14},{wch:13},{wch:13},{wch:15},{wch:19},{wch:19},{wch:70}];
   ws3['!merges'] = [{s:{r:0,c:0},e:{r:0,c:7}},{s:{r:1,c:0},e:{r:1,c:7}}];
   ws3['!freeze'] = { xSplit: 1, ySplit: 4 };
   ws3['!autofilter'] = { ref: XLSX.utils.encode_range({s:{r:3,c:0}, e:{r:3+(assenze||[]).length, c:7}}) };
@@ -26820,8 +27003,9 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   const nomeFileEsp = dipIdFiltro
     ? 'Ceraldi_'+_expNomeFiltro(dipIdFiltro, nomeDi, true)+'_'+periodoFile+'.xlsx'
     : 'Ceraldi_Presenze_'+periodoFile+'_Consulente.xlsx';
-  XLSX.writeFile(wb, nomeFileEsp);
+  const conCertEsp = await certSalvaExcel(wb, nomeFileEsp, certPrep.files);
   toast(dipIdFiltro ? ([].concat(dipIdFiltro).length > 1 ? '✓ Scheda di '+[].concat(dipIdFiltro).length+' dipendenti scaricata' : '✓ Scheda di '+_expNomeFiltro(dipIdFiltro, nomeDi)+' scaricata') : '✓ File Excel scaricato');
+  if (conCertEsp) toast('✓ File scaricato insieme ai certificati di malattia (.zip)');
 }
 
 
