@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.55.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.56.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -3178,6 +3178,8 @@ async function sbFetch(path, opts={}){
     if(typeof toast==='function') toast('👁️ Accesso in sola lettura: modifica non salvata');
     const e0 = new Error('Sola lettura'); e0.status = 403; throw e0;
   }
+  // v10.56.0: ogni scrittura fatta da te viene registrata per poterla annullare (vedi «UN PASSO INDIETRO PER OGNI AZIONE»)
+  if(method!=='GET' && !opts._az && typeof _azScrivi==='function'){ const _azP = _azScrivi(path, opts, method); if(_azP) return _azP; }
   // GET non ha bisogno di Prefer — lo usiamo solo su scritture
   const headers = method==='GET'
     ? {...SB_H}
@@ -4953,6 +4955,7 @@ function _impRenderHome(){
       <div class="imp-group-label">Dati</div>
       <div class="imp-group">
         ${_impRow('💾','Backup e ripristino', 'Esporta o importa un backup JSON', "_impRenderSub('backup')")}
+        ${_impRow('↶','Ultime azioni', 'Tutto quello che hai fatto: annulla qualunque passo', "chiudiImpostazioni();azApriElenco()")}
         ${_impRow('🗂️','Cestino', 'Fatture eliminate', "chiudiImpostazioni();apriCestino()")}
       </div>
 
@@ -35137,6 +35140,352 @@ async function pnPagManSalva(fid, i, elimina, btn){
   }catch(e){ Object.assign(f, prima); ricInvalida(); btn.disabled = false; btn.textContent = tb; toast('⚠️ Non salvato: riprova'); }
 }
 
+/* ══ UN PASSO INDIETRO PER OGNI AZIONE (v10.56.0, 04/12/2026) ══
+   Regola di Valerio: per ogni passo avanti deve esistere un passo indietro.
+   Le azioni che scrivono dati sono centinaia; invece di un «annulla» diverso
+   per ognuna, il passo indietro sta nell'unico punto da cui passano tutte le
+   scritture sul database (sbFetch). Così vale anche per le azioni future.
+   • Ogni tocco apre un'«azione». Ogni scrittura fatta nei 30 secondi dopo il
+     tocco viene registrata: solo le colonne toccate, con il valore di PRIMA
+     (letto dal database un attimo prima) e quello di DOPO.
+   • L'azione si salva in azioni_registro: la vede solo chi l'ha fatta (RLS).
+   • Annullare = rimettere i valori di prima, ma solo se nel frattempo nessuno
+     li ha cambiati di nuovo; altrimenti dice cosa è cambiato e non tocca nulla.
+     Mai mezzo annullamento.
+   • Anche l'annullamento è un'azione: si può annullare a sua volta (rifare).
+   • Fuori, di proposito: tabelle tecniche (errori, notifiche, backup, storici),
+     funzioni rpc, scritture automatiche in sottofondo (sincronizzazione,
+     pulizia del cestino, prezzi letti dall'XML), chiavi e segreti.
+   Dove: barra «↶ Annulla» subito dopo l'azione; Impostazioni › Ultime azioni;
+   nella scheda fattura › Altre azioni › Ultime azioni. */
+var AZ = {
+  cur: null, bg: 0, FINESTRA: 30000, annullando: false,
+  ESCLUSE: /^(app_errori|notifiche|push_|registro_|fatture_storico|automazioni|backup|ai_correzioni|scioperi_|assistente|azioni_registro|ceraldi_accessi|ceraldi_inviti)/,
+  PK: { carta_estratti_riepilogo: 'mese', fatture_gmail_mittenti: 'dominio', impostazioni: 'chiave' },
+  SOFT: { fatture: 1, chiusure_giornaliere: 1, versamenti: 1 },          // un inserimento si annulla mandandolo nel cestino
+  IDENTITY: { presenze_bonifici_stipendio: 1, prima_nota_movimenti: 1 },   // id assegnato dal database: rimesse con un id nuovo
+  NO_CONFRONTO: { ts: 1, updated_at: 1 },
+  PESANTE: /^(foto|fattura_allegata|allegato|pdf|pdf_base64|file|contenuto|xml|xml_testo|testo_pdf|dati)$/,
+  SEGRETO: /secret|token|password|passwd|api_?key|apikey|client_?id|chiave_?api/i,
+  LOCALI: /^ceraldi_(recon_rifiutati|recon_appreso|anomalie_ignorate|paypal_ignorati|contanti_ignorate|categoria_manuale_mov)$/,
+  NOMI: { fatture: 'Fatture', movimenti_banca: 'Movimenti di banca', movimenti_carta: 'Movimenti di carta', chiusure_giornaliere: 'Chiusure di cassa', versamenti: 'Versamenti',
+    incassi: 'Incassi', fornitori: 'Fornitori', ric_collegamenti: 'Collegamenti della riconciliazione', paypal_transazioni: 'PayPal', fatture_gmail: 'Fatture da Gmail',
+    fatture_gmail_mittenti: 'Mittenti Gmail', ceraldi_stato_condiviso: 'Impostazioni', impostazioni: 'Impostazioni', presenze_bonifici_stipendio: 'Bonifici degli stipendi',
+    prima_nota_movimenti: 'Prima Nota', prezzi_da_fatture: 'Prezzi dalle fatture', banca_estratti_pdf: 'Estratti conto PDF', estratti_archivio: 'Archivio estratti',
+    carta_estratti_riepilogo: 'Estratti della carta', '@locale': 'Scelte salvate su questo telefono' },
+  SPECCHI: { fatture: 1, movimenti_banca: 1, movimenti_carta: 1, chiusure_giornaliere: 1, versamenti: 1 }
+};
+function _azUuid(){ try{ if(crypto && crypto.randomUUID) return crypto.randomUUID(); }catch(e){} return 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, function(){ return (Math.random() * 16 | 0).toString(16); }); }
+function _azTesto(el){ return String((el && (el.getAttribute('aria-label') || el.innerText || el.textContent || el.value)) || '').replace(/\s+/g, ' ').trim().slice(0, 70); }
+function _azContesto(el){
+  try{
+    var c = el.closest('.pn-sh, [role=dialog], .modal, .mo-box, .edit-sheet, #impBody');
+    if(!c) return '';
+    var t = c.querySelector('.pn-sh-t b, h3, h2');
+    return t ? _azTesto(t) : '';
+  }catch(e){ return ''; }
+}
+// Ogni tocco su un pulsante (o una scelta) apre una nuova azione
+function _azTocco(e){
+  try{
+    if(AZ.annullando) return;
+    var el = e.target && e.target.closest ? e.target.closest('button,a,[onclick],label,input,select,[role=button]') : null;
+    if(!el || el.closest('#azBarra')) return;
+    if(e.type === 'click' && /^(INPUT|SELECT)$/.test(el.tagName) && !/^(checkbox|radio|button|submit)$/.test(el.type || '')) return;
+    var t = _azTesto(el), c = _azContesto(el);
+    AZ.cur = { id: _azUuid(), nome: (c && c !== t ? c + ' › ' : '') + (t || 'Azione'), t0: Date.now(), ops: [], aperte: 0 };
+  }catch(_){}
+}
+if(typeof document !== 'undefined'){ document.addEventListener('click', _azTocco, true); document.addEventListener('change', _azTocco, true); }
+function _azAttiva(){ var A = AZ.cur; return (A && !AZ.bg && (A.senzaScadenza || Date.now() - A.t0 < AZ.FINESTRA)) ? A : null; }
+
+// valori confrontabili: oggetti con chiavi in ordine, testi enormi ridotti a un'impronta
+function _azOrd(v){ if(Array.isArray(v)) return v.map(_azOrd); if(v && typeof v === 'object'){ var o = {}; Object.keys(v).sort().forEach(function(k){ o[k] = _azOrd(v[k]); }); return o; } return v; }
+function _azImpronta(s){ var h = 0; for(var i = 0; i < s.length; i++){ h = (h * 31 + s.charCodeAt(i)) | 0; } return 'h' + s.length + ':' + h; }
+function _azV(v){ if(v === undefined || v === '') v = null; var s = JSON.stringify(_azOrd(v)); return s.length > 2000 ? _azImpronta(s) : s; }
+function _azQ(v){ return '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
+// tiene solo i filtri della richiesta (niente select, order, limit…)
+function _azFiltro(qs){ return String(qs || '').split('&').filter(function(p){ return p && !/^(select|order|limit|offset|on_conflict|columns)=/.test(p); }).join('&'); }
+function _azEtCol(tab){ return tab === 'fatture' ? ['fornitore', 'numero'] : tab === 'movimenti_banca' || tab === 'movimenti_carta' ? ['data', 'importo', 'descrizione'] : tab === 'chiusure_giornaliere' || tab === 'versamenti' ? ['data'] : []; }
+function _azEt(tab, r){
+  if(!r) return '';
+  if(tab === 'fatture') return (r.fornitore || '') + (r.numero ? ' n° ' + r.numero : '');
+  if(tab === 'movimenti_banca' || tab === 'movimenti_carta') return (r.data ? pnGg(r.data) + ' · ' : '') + (r.importo != null ? fmt(Math.abs(+r.importo)) : '') + (r.descrizione ? ' · ' + String(r.descrizione).slice(0, 40) : '');
+  if(r.data) return pnGg(r.data);
+  return '';
+}
+function _azUnici(a){ var o = []; a.forEach(function(x){ if(x && o.indexOf(x) < 0) o.push(x); }); return o; }
+async function _azLeggi(tab, filtro, cols){
+  if(!filtro) throw new Error('senza filtro');
+  return await sbFetch(tab + '?' + filtro + '&select=' + cols.join(',')) || [];
+}
+async function _azLeggiIn(tab, col, valori, cols){
+  var out = [], v = _azUnici(valori.map(String));
+  for(var i = 0; i < v.length; i += 80){
+    var r = await sbFetch(tab + '?' + col + '=in.(' + v.slice(i, i + 80).map(function(x){ return encodeURIComponent(_azQ(x)); }).join(',') + ')&select=' + cols.join(','));
+    out = out.concat(r || []);
+  }
+  return out;
+}
+function _azDiff(tab, primaRiga, dopoRiga, cols, corpoRiga){
+  var p = {}, d = {}, n = 0;
+  cols.forEach(function(c){
+    var pesante = AZ.PESANTE.test(c);
+    var dv = pesante ? _azV(corpoRiga ? corpoRiga[c] : undefined) : _azV(dopoRiga ? dopoRiga[c] : undefined);
+    if(_azV(primaRiga[c]) === dv) return;
+    p[c] = primaRiga[c] === undefined ? null : primaRiga[c]; d[c] = dv; if(!AZ.NO_CONFRONTO[c]) n++;
+  });
+  return n ? { prima: p, dopo: d } : null;
+}
+// Chiamata da sbFetch per ogni scrittura: null = scrittura non registrata (si esegue come sempre)
+function _azScrivi(path, opts, method){
+  var A = _azAttiva(); if(!A) return null;
+  var tab = String(path).split('?')[0];
+  if(!tab || tab.indexOf('/') >= 0 || AZ.ESCLUSE.test(tab)) return null;
+  var corpo = null;
+  if(opts.body != null){ try{ corpo = JSON.parse(opts.body); }catch(e){ return null; } }
+  var primo = Array.isArray(corpo) ? (corpo[0] || {}) : (corpo || {});
+  if(AZ.SEGRETO.test(Object.keys(primo).join(' ') + ' ' + (primo.chiave || '') + ' ' + (primo.id || ''))){ A.incompleta = true; return null; }
+  return _azEsegui(A, tab, path, opts, method, corpo);
+}
+async function _azEsegui(A, tab, path, opts, method, corpo){
+  A.aperte++;
+  try{
+    var pk = AZ.PK[tab] || 'id', qs = path.indexOf('?') >= 0 ? path.slice(path.indexOf('?') + 1) : '';
+    var righe = corpo == null ? [] : (Array.isArray(corpo) ? corpo : [corpo]);
+    var cols = []; righe.forEach(function(r){ Object.keys(r || {}).forEach(function(k){ if(k !== pk && cols.indexOf(k) < 0) cols.push(k); }); });
+    var et = _azEtCol(tab).filter(function(c){ return cols.indexOf(c) < 0; });
+    var op = { t: tab, m: method, pk: pk, r: [] }, prima = null;
+    // 1) com'era prima (se non si riesce a leggere, la scrittura va comunque: l'azione resta segnata incompleta)
+    try{
+      if(method === 'PATCH') prima = await _azLeggi(tab, _azFiltro(qs), _azUnici([pk].concat(cols, et)));
+      else if(method === 'DELETE') prima = await _azLeggi(tab, _azFiltro(qs), ['*']);
+      else if(method === 'POST'){
+        var m = /(?:^|&)on_conflict=([^&]+)/.exec(qs), kc = m ? decodeURIComponent(m[1]) : pk;
+        if(kc.indexOf(',') >= 0) throw new Error('chiave composta');
+        op.kc = kc;
+        var chiavi = righe.map(function(r){ return r && r[kc]; }).filter(function(v){ return v != null && v !== ''; });
+        prima = chiavi.length ? await _azLeggiIn(tab, kc, chiavi, _azUnici([pk, kc].concat(cols, et))) : [];
+      } else throw new Error('metodo');
+    }catch(e){ prima = null; }
+    if(prima === null){ A.incompleta = true; return await sbFetch(path, Object.assign({}, opts, { _az: 1 })); }
+    // 2) la scrittura vera (per un inserimento chiedo indietro le righe, per conoscerne la chiave)
+    var o2 = Object.assign({}, opts, { _az: 1 }), muto = false;
+    if(method === 'POST'){
+      var pref = String((opts.headers && opts.headers.Prefer) || '');
+      if(pref && pref.indexOf('return=representation') < 0){ muto = true; o2.headers = Object.assign({}, opts.headers || {}, { Prefer: (pref.replace(/,?\s*return=[a-z-]+/, '') + (pref.replace(/,?\s*return=[a-z-]+/, '') ? ',' : '') + 'return=representation') }); }
+    }
+    var ris = await sbFetch(path, o2);
+    // 3) cosa è cambiato davvero
+    try{
+      if(method === 'PATCH' && prima.length){
+        var dopo = await _azLeggiIn(tab, pk, prima.map(function(p){ return p[pk]; }), _azUnici([pk].concat(cols.filter(function(c){ return !AZ.PESANTE.test(c); }))));
+        var perK = {}; dopo.forEach(function(d){ perK[String(d[pk])] = d; });
+        prima.forEach(function(p){ var x = _azDiff(tab, p, perK[String(p[pk])], cols, righe[0]); if(x) op.r.push(Object.assign({ k: p[pk], et: _azEt(tab, p) }, x)); });
+      } else if(method === 'POST'){
+        var es = {}; prima.forEach(function(p){ es[String(p[op.kc])] = p; });
+        (Array.isArray(ris) ? ris : []).forEach(function(r){
+          var e = es[String(r[op.kc])], corpoR = righe.find(function(c){ return c && String(c[op.kc]) === String(r[op.kc]); }) || righe[0];
+          if(!e){ var dd = {}; cols.forEach(function(c){ dd[c] = _azV(AZ.PESANTE.test(c) ? (corpoR || {})[c] : r[c]); }); op.r.push({ k: r[pk], nuova: 1, dopo: dd, et: _azEt(tab, r) }); }
+          else { var x = _azDiff(tab, e, r, cols, corpoR); if(x) op.r.push(Object.assign({ k: r[pk], et: _azEt(tab, e) }, x)); }
+        });
+      } else if(method === 'DELETE'){
+        prima.forEach(function(p){ op.r.push({ k: p[pk], cancellata: 1, prima: p, et: _azEt(tab, p) }); });
+      }
+    }catch(e){ A.incompleta = true; }
+    if(op.r.length){ A.ops.push(op); _azSalvaPresto(A); }
+    return muto ? [] : ris;
+  } finally { A.aperte--; _azMostraPresto(A); }
+}
+// Scelte salvate solo sul telefono («non riproporre», «ignora»…): anche queste tornano indietro
+(function(){
+  try{
+    var S = Storage.prototype, set0 = S.setItem, rem0 = S.removeItem;
+    function reg(k, nuovo){ var A = _azAttiva(); if(!A || !AZ.LOCALI.test(String(k))) return; var p = localStorage.getItem(k); if(p === nuovo) return;
+      var op = A.ops.find(function(o){ return o.t === '@locale'; }); if(!op){ op = { t: '@locale', m: 'LOCALE', r: [] }; A.ops.push(op); }
+      var r = op.r.find(function(x){ return x.k === k; }); if(r) r.dopo = nuovo; else op.r.push({ k: k, prima: p, dopo: nuovo, et: '' });
+      _azSalvaPresto(A); _azMostraPresto(A); }
+    S.setItem = function(k, v){ if(this === window.localStorage) reg(k, String(v)); return set0.apply(this, arguments); };
+    S.removeItem = function(k){ if(this === window.localStorage) reg(k, null); return rem0.apply(this, arguments); };
+  }catch(e){}
+})();
+function _azRiassunto(A){
+  var g = {};
+  A.ops.forEach(function(o){ var x = g[o.t] = g[o.t] || { n: 0, et: [] }; o.r.forEach(function(r){ x.n++; if(r.et && x.et.length < 2 && x.et.indexOf(r.et) < 0) x.et.push(r.et); }); });
+  return Object.keys(g).map(function(t){ var x = g[t]; return (AZ.NOMI[t] || t) + ': ' + x.n + (x.et.length ? ' (' + x.et.join('; ') + (x.n > x.et.length ? '…' : '') + ')' : ''); }).join(' · ') + (A.incompleta ? ' · in parte non annullabile' : '');
+}
+var _azSalvaT = {};
+function _azSalvaPresto(A){ clearTimeout(_azSalvaT[A.id]); _azSalvaT[A.id] = setTimeout(function(){ _azSalva(A); }, 500); }
+async function _azSalva(A){
+  if(!A.ops.length) return;
+  var riga = { id: A.id, app: 'fatture', nome: A.nome, riassunto: _azRiassunto(A), operazioni: A.ops, incompleta: !!A.incompleta };
+  if(A.annulla) riga.annulla = A.annulla;
+  AZ_MEM[A.id] = Object.assign(AZ_MEM[A.id] || { quando: new Date().toISOString(), annullata_il: null }, { id: A.id, nome: A.nome, operazioni: A.ops, annulla: A.annulla || null });
+  if(AZ.senzaTabella) return;   // registro non ancora creato sul database: resta valido l'annulla di questa sessione
+  try{ await sbFetch('azioni_registro?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(riga) }); A.salvata = true; }
+  catch(e){ A.nonSalvata = true; if(e && (e.status === 404 || e.pgCode === 'PGRST205' || e.pgCode === '42P01')) AZ.senzaTabella = true; console.warn('azioni_registro:', e.message || e); }
+}
+var _azBarraT = null;
+function _azMostraPresto(A){
+  clearTimeout(_azBarraT);
+  _azBarraT = setTimeout(function(){ if(A.aperte || !A.ops.length || AZ.annullando || AZ.cur !== A && Date.now() - A.t0 > 3000) return; _azBarra(A); }, 400);
+}
+function _azBarra(A){
+  var b = document.getElementById('azBarra');
+  if(!b){ b = document.createElement('div'); b.id = 'azBarra'; document.body.appendChild(b); }
+  b.innerHTML = '<span class="az-t"><b>Fatto</b><small>' + esc(A.nome) + '</small></span><button class="az-ann" onclick="azAnnulla(\'' + A.id + '\')">↶ Annulla</button><button class="az-x" aria-label="Chiudi" onclick="this.parentNode.classList.remove(\'on\')">✕</button>';
+  b.classList.add('on');
+  clearTimeout(b._t); b._t = setTimeout(function(){ b.classList.remove('on'); }, 12000);
+}
+var AZ_MEM = {};
+// prima il database (sa se è già stata annullata); se non risponde, la copia in memoria di questa sessione
+async function _azCarica(id){
+  if(!AZ.senzaTabella){ try{ var r = await sbFetch('azioni_registro?id=eq.' + encodeURIComponent(id) + '&select=id,nome,operazioni,annulla,annullata_il,incompleta'); if(r && r[0]) return r[0]; }catch(e){} }
+  return AZ_MEM[id] || null;
+}
+// Controlla che dopo l'azione nessuno abbia cambiato di nuovo quei dati. Ritorna l'elenco dei conflitti.
+async function _azConflitti(R){
+  var out = [];
+  for(var i = 0; i < R.operazioni.length; i++){
+    var o = R.operazioni[i];
+    if(o.t === '@locale'){ o.r.forEach(function(r){ if(localStorage.getItem(r.k) !== r.dopo) out.push({ t: o.t, et: 'scelta salvata sul telefono' }); }); continue; }
+    var cols = [];
+    o.r.forEach(function(r){ Object.keys(r.dopo || {}).forEach(function(c){ if(!AZ.PESANTE.test(c) && !AZ.NO_CONFRONTO[c] && cols.indexOf(c) < 0) cols.push(c); }); });
+    var att = await _azLeggiIn(o.t, o.pk, o.r.map(function(r){ return r.k; }), _azUnici([o.pk].concat(cols, AZ.SOFT[o.t] ? ['deleted_at'] : [])));
+    var perK = {}; att.forEach(function(a){ perK[String(a[o.pk])] = a; });
+    o.r.forEach(function(r){
+      var a = perK[String(r.k)];
+      if(r.cancellata){ if(a) out.push({ t: o.t, et: r.et, perche: 'è stata creata di nuovo' }); return; }
+      if(!a){ out.push({ t: o.t, et: r.et, perche: 'non c\'è più' }); return; }
+      if(r.nuova && AZ.SOFT[o.t] && a.deleted_at){ out.push({ t: o.t, et: r.et, perche: 'è già nel cestino' }); return; }
+      var diversi = Object.keys(r.dopo || {}).filter(function(c){ return !AZ.PESANTE.test(c) && !AZ.NO_CONFRONTO[c] && _azV(a[c]) !== r.dopo[c]; });
+      if(diversi.length) out.push({ t: o.t, et: r.et, perche: 'è stato cambiato dopo (' + diversi.slice(0, 3).join(', ') + ')' });
+    });
+  }
+  return out;
+}
+async function azAnnulla(id){
+  if(AZ.annullando) return;
+  var b = document.getElementById('azBarra'); if(b) b.classList.remove('on');
+  var R;
+  try{ R = await _azCarica(id); }catch(e){ toast('⚠️ Non riesco a leggere l\'azione: riprova'); return; }
+  if(!R){ toast('⚠️ Azione non trovata'); return; }
+  if(R.annullata_il){ toast('⚠️ Questa azione è già stata annullata il ' + pnGg(R.annullata_il)); return; }
+  var conf;
+  try{ conf = await _azConflitti(R); }catch(e){ toast('⚠️ Non riesco a controllare i dati: riprova'); return; }
+  if(conf.length){ _azMostraConflitti(R, conf); return; }
+  if(!confirm('Annullare «' + R.nome + '»?\n\nTorna tutto com\'era prima di questa azione. Potrai rifarla da «Ultime azioni».')) return;
+  AZ.annullando = true;
+  var U = AZ.cur = { id: _azUuid(), nome: 'Annullata: ' + R.nome, t0: Date.now(), senzaScadenza: true, ops: [], aperte: 0, annulla: R.id };
+  var toccate = {}, fatte = 0, errore = null;
+  try{
+    for(var i = R.operazioni.length - 1; i >= 0; i--){
+      var o = R.operazioni[i]; toccate[o.t] = toccate[o.t] || [];
+      for(var j = o.r.length - 1; j >= 0; j--){
+        var r = o.r[j]; toccate[o.t].push(r.k);
+        if(o.t === '@locale'){ if(r.prima == null) localStorage.removeItem(r.k); else localStorage.setItem(r.k, r.prima); fatte++; continue; }
+        var dove = o.t + '?' + o.pk + '=eq.' + encodeURIComponent(r.k);
+        if(r.cancellata){
+          var riga = Object.assign({}, r.prima); if(AZ.IDENTITY[o.t]) delete riga[o.pk];
+          await sbFetch(o.t, { method: 'POST', body: JSON.stringify(riga) });
+        } else if(r.nuova){
+          if(AZ.SOFT[o.t]) await sbFetch(dove, { method: 'PATCH', body: JSON.stringify(Object.assign({ deleted_at: new Date().toISOString() }, o.t === 'fatture' ? { ts: Date.now() } : {})) });
+          else await sbFetch(dove, { method: 'DELETE' });
+        } else {
+          var patch = Object.assign({}, r.prima); if(o.t === 'fatture') patch.ts = Date.now();
+          if('updated_at' in patch) patch.updated_at = new Date().toISOString();   // mai una data vecchia: gli altri telefoni non vedrebbero il cambio
+          await sbFetch(dove, { method: 'PATCH', body: JSON.stringify(patch) });
+        }
+        fatte++;
+      }
+    }
+  }catch(e){ errore = e; }
+  AZ.annullando = false;
+  if(!AZ.senzaTabella) try{
+    await sbFetch('azioni_registro?id=eq.' + encodeURIComponent(R.id), { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ annullata_il: errore ? null : new Date().toISOString(), annullata_con: errore ? null : U.id }) });
+    if(R.annulla && !errore) await sbFetch('azioni_registro?id=eq.' + encodeURIComponent(R.annulla), { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ annullata_il: null, annullata_con: null }) });
+  }catch(e){}
+  if(AZ_MEM[R.id] && !errore) AZ_MEM[R.id].annullata_il = new Date().toISOString();
+  await _azAggiornaSpecchi(toccate);
+  if(errore){ toast('⚠️ Annullamento interrotto dopo ' + fatte + ' modifiche: ' + String(errore.message || errore).slice(0, 80) + '. Lo trovi in «Ultime azioni».'); }
+  else toast('↶ Annullato: torna com\'era prima', { forza: true });
+  if(document.getElementById('azElenco')) azApriElenco();
+  if(!errore && Object.keys(toccate).some(function(t){ return !AZ.SPECCHI[t] && t !== '@locale'; })) setTimeout(function(){ location.reload(); }, 900);
+}
+function _azMostraConflitti(R, conf){
+  var mo = pnFoglio('azConf', { titolo: 'Non si può annullare adesso', sotto: esc(R.nome), z: 960 });
+  mo.querySelector('.pn-sh-bd').innerHTML = '<div class="sk-nota" style="margin-top:0">Dopo questa azione alcuni dati sono stati cambiati di nuovo. Per non fare danni non tocco niente. Annulla prima le azioni più recenti (in «Ultime azioni» sono in alto), poi riprova.</div>' +
+    conf.slice(0, 12).map(function(c){ return '<div class="sk-riga"><div class="sk-riga-m"><b>' + esc(AZ.NOMI[c.t] || c.t) + (c.et ? ': ' + esc(c.et) : '') + '</b><small>' + esc(c.perche || '') + '</small></div></div>'; }).join('') +
+    '<div class="sk-btns" style="margin-top:12px"><button class="sk-btn prim big" style="width:100%" onclick="pnChiudi(\'azConf\');azApriElenco()">Apri le ultime azioni</button></div>';
+}
+// Dopo l'annullamento: rimette nella memoria dell'app le righe vere del database
+async function _azAggiornaSpecchi(toccate){
+  try{ if(typeof ricInvalida === 'function') ricInvalida(); }catch(e){}
+  for(var t in toccate){
+    var ids = toccate[t]; if(!ids.length || !AZ.SPECCHI[t]) continue;
+    try{
+      if(t === 'fatture'){
+        var rows = await _azLeggiIn('fatture', 'id', ids, [SLIM_COLS_FATTURE]);
+        ids.forEach(function(id){
+          var r = rows.find(function(x){ return String(x.id) === String(id); }), ix = fatture.findIndex(function(x){ return String(x.id) === String(id); });
+          if(r && !r.deleted_at){ var n = dbToApp(r); if(ix >= 0){ ['foto', 'fatturaAllegata', 'hasFoto', 'hasAllegata'].forEach(function(k){ if((n[k] === undefined || n[k] === null) && fatture[ix][k] !== undefined) n[k] = fatture[ix][k]; }); fatture[ix] = n; } else fatture.unshift(n); }
+          else if(ix >= 0) fatture.splice(ix, 1);
+        });
+        try{ save(fatture); }catch(e){}
+      } else {
+        var lista = t === 'movimenti_banca' ? _bancaMovimenti : t === 'movimenti_carta' ? _cartaMovimenti : t === 'chiusure_giornaliere' ? chiusure : versamenti;
+        var norm = t === 'movimenti_banca' ? _bancaNorm : t === 'movimenti_carta' ? _cartaNorm : function(x){ return x; };
+        var righe = await _azLeggiIn(t, 'id', ids, ['*']);
+        ids.forEach(function(id){
+          var r = righe.find(function(x){ return String(x.id) === String(id); }), ix = lista.findIndex(function(x){ return String(x.id) === String(id); });
+          if(r && !r.deleted_at){ if(ix >= 0) lista[ix] = norm(r); else lista.unshift(norm(r)); } else if(ix >= 0) lista.splice(ix, 1);
+        });
+        if(t === 'movimenti_banca') _salvaBancaLocale(); else if(t === 'movimenti_carta') _salvaCartaLocale(); else if(t === 'chiusure_giornaliere') salvaChiusureLocale(); else salvaVersamentiLocale();
+      }
+    }catch(e){ console.warn('azioni: aggiornamento ' + t, e); }
+  }
+  try{ if(typeof ricInvalida === 'function') ricInvalida(); renderLista(); }catch(e){}
+  try{ if(typeof aggiornaHeroCard === 'function') aggiornaHeroCard(); if(typeof aggiornaAlertBanner === 'function') aggiornaAlertBanner(); }catch(e){}
+  try{ if(typeof _schedaAggiorna === 'function') _schedaAggiorna(); }catch(e){}
+  try{ var rv = document.getElementById('view-riconciliazione') || document.getElementById('view-banca'); if(rv && rv.offsetParent && typeof renderRiconciliazione === 'function') renderRiconciliazione(); }catch(e){}
+}
+// Elenco delle ultime azioni, ognuna con il suo «Annulla»
+async function azApriElenco(){
+  var mo = pnFoglio('azElenco', { titolo: 'Ultime azioni', sotto: 'Quello che hai fatto tu. Tocca «Annulla» per tornare indietro.', z: 950, alto: true });
+  var bd = mo.querySelector('.pn-sh-bd'); bd.innerHTML = '<div class="sk-nota">Carico…</div>';
+  var r;
+  var soloQui = '';
+  try{ if(AZ.senzaTabella) throw { status: 404 }; r = await sbFetch('azioni_registro?select=id,quando,nome,riassunto,annullata_il,annulla,incompleta&app=eq.fatture&order=quando.desc&limit=40') || []; }
+  catch(e){
+    if(!(e && (e.status === 404 || e.pgCode === 'PGRST205' || e.pgCode === '42P01'))){ bd.innerHTML = '<div class="sk-nota">Non riesco a leggere le azioni: controlla la connessione e riprova.</div>'; return; }
+    AZ.senzaTabella = true; soloQui = '<div class="sk-nota" style="margin-top:0">Per ora vedi solo le azioni fatte da quando hai aperto l\'app.</div>';
+    r = Object.keys(AZ_MEM).map(function(k){ var a = AZ_MEM[k]; return { id: a.id, quando: a.quando, nome: a.nome, riassunto: _azRiassunto({ ops: a.operazioni }), annullata_il: a.annullata_il }; }).reverse();
+  }
+  if(!document.getElementById('azElenco')) return;
+  if(!r.length){ bd.innerHTML = soloQui + '<div class="sk-nota">Ancora nessuna azione registrata. Da adesso ogni modifica che fai compare qui e si può annullare.</div>'; return; }
+  bd.innerHTML = soloQui + r.map(function(a){
+    var d = new Date(a.quando), q = pnGg(a.quando) + ' · ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+    return '<div class="sk-riga az-riga' + (a.annullata_il ? ' az-annullata' : '') + '"><div class="sk-riga-m"><b>' + esc(a.nome || 'Azione') + '</b><small>' + esc(q) + (a.riassunto ? ' · ' + esc(a.riassunto) : '') + '</small>' +
+      (a.annullata_il ? '<small class="az-stato">Annullata il ' + pnGg(a.annullata_il) + ' (la trovi come «Annullata: …»: annullala per rifarla)</small>' : '') + '</div>' +
+      (a.annullata_il ? '' : '<button class="sk-btn sm" onclick="azAnnulla(\'' + a.id + '\')">↶ Annulla</button>') + '</div>';
+  }).join('') + '<div class="sk-nota">Si può annullare un\'azione solo se dopo nessuno ha cambiato di nuovo gli stessi dati: in quel caso annulla prima quelle più recenti. Restano fuori file e controlli automatici fatti dall\'app da sola.</div>';
+}
+// Le scritture automatiche in sottofondo non sono azioni tue: non finiscono in elenco
+(function(){
+  function sfondo(n, quando){
+    var f = window[n]; if(typeof f !== 'function') return;
+    window[n] = function(){
+      var si = !quando || quando.apply(this, arguments); if(!si) return f.apply(this, arguments);
+      AZ.bg++; var r;
+      try{ r = f.apply(this, arguments); }catch(e){ AZ.bg--; throw e; }
+      if(r && typeof r.then === 'function') return r.then(function(v){ AZ.bg--; return v; }, function(e){ AZ.bg--; throw e; });
+      AZ.bg--; return r;
+    };
+  }
+  sfondo('_eseguiSyncIncrementale'); sfondo('_purgaCestinoScaduto'); sfondo('autoEstraiPrezzi');
+  sfondo('ricalcolaIvaFattureXml', function(a, o){ return !!(o && (o.silent || o.showToast === false)); });
+})();
+
 /* ── Richiesta di conferma al fornitore ── */
 var PCF = { id: null, contatti: null };
 function _pcfMetodo(p){
@@ -35448,6 +35797,7 @@ function pnAltro(id){
   var C = scConti(f, fatture), voci = [];
   voci.push(['📤', 'Condividi la registrazione', 'condividiRegistrazione(' + pnIdJs(f.id) + ')']);
   voci.push(['🕘', 'Storico delle modifiche', 'pnStorico(' + pnIdJs(f.id) + ')']);
+  voci.push(['↶', 'Ultime azioni (annulla)', 'azApriElenco()']);
   if(f.tipo !== 'nota_credito' && f.tipo !== 'ddt' && C.stato !== 'pagata' && /assegno|bonifico/.test(f.pagamento || '')) voci.push(['🧮', 'Cerca in banca i pagamenti a rate', '_apriCercaRateFattura(\'' + f.id + '\')']);
   if(f.tipo === 'nota_credito' && scNcUsi(f).length) voci.push(['↩️', 'Sgancia da tutte le fatture', 'pnSganciaTutto(' + pnIdJs(f.id) + ')']);
   voci.push(['🗑', 'Elimina', 'askDel(' + pnIdJs(f.id) + ')', 1]);
@@ -43032,6 +43382,15 @@ html:not([data-theme="dark"]){--ink3:#6C6C70;--pn-ok:#1a7a3a;--pn-warn:#9a5300;-
 
 /* P0.8 — messaggio a comparsa: va a capo, mai fuori dallo schermo */
 .toast{white-space:normal!important;width:max-content;max-width:calc(100vw - 32px);box-sizing:border-box;text-align:center;line-height:1.35;border-radius:16px!important}
+/* v10.56.0: barra «↶ Annulla» dopo ogni azione e elenco «Ultime azioni» */
+#azBarra{position:fixed;left:50%;bottom:calc(150px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);z-index:99400;display:flex;align-items:center;gap:10px;width:max-content;max-width:calc(100vw - 24px);box-sizing:border-box;padding:8px 8px 8px 16px;border-radius:18px;background:rgba(28,28,30,.92);color:#fff;box-shadow:0 12px 30px -10px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .25s,transform .3s}
+#azBarra.on{opacity:1;pointer-events:auto;transform:translateX(-50%) translateY(0)}
+#azBarra .az-t{display:flex;flex-direction:column;min-width:0;font-size:13px;line-height:1.25}
+#azBarra .az-t small{opacity:.75;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52vw}
+#azBarra .az-ann{flex:none;border:none;border-radius:12px;padding:9px 14px;background:#fff;color:#111;font-weight:700;font-size:14px}
+#azBarra .az-x{flex:none;border:none;background:none;color:#fff;opacity:.6;font-size:15px;padding:6px}
+.az-riga.az-annullata{opacity:.6}
+.az-riga .az-stato{display:block;margin-top:3px;color:var(--ink3)}
 
 /* P0.5 — assistente: si toglie di mezzo mentre scorri verso il basso */
 #aiAssistBtn{transition:transform .3s var(--ease-ios,ease),opacity .2s!important}
