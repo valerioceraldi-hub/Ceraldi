@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.54.2</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.55.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -34905,7 +34905,7 @@ function _pnPagamentiBase(f){
   // movimenti diversi) e un assegno che pagava tre fatture valeva intero su ognuna.
   if(typeof ricConti === 'function'){
     var R = ricConti(f);
-    if(R && R.prove) return R.prove.map(function(p){ return { movId: p.movId, data: p.data || '', importo: p.importo, totale: p.totale, conto: p.conto, descr: p.descr || '', tipo: p.tipo, metodo: p.metodo, parziale: p.condiviso && p.totale != null && p.importo < p.totale - 0.009, condiviso: p.condiviso, entrata: p.entrata }; });
+    if(R && R.prove) return R.prove.map(function(p){ return { movId: p.movId, data: p.data || '', importo: p.importo, totale: p.totale, conto: p.conto, descr: p.descr || '', tipo: p.tipo, metodo: p.metodo, parziale: p.condiviso && p.totale != null && p.importo < p.totale - 0.009, condiviso: p.condiviso, entrata: p.entrata, pmIdx: p.pmIdx }; });
   }
   return [];
 }
@@ -34956,8 +34956,8 @@ function _pnAltreFatture(p){
 }
 function pnBoxPagamento(p){
   if(p.senzaDettaglio) return '<div class="rc-box man"><div class="rc-box-h"><div class="rc-ico man">' + PN_ICO.doc + '</div><div class="rc-box-t"><div class="rc-lbl">Registrato senza dettagli' + (p.conto ? ' · ' + esc(p.conto) : '') + '</div><b>Data non indicata</b></div><div class="rc-imp">' + fmt(p.importo) + '<small>pagato</small></div></div>' +
-    '<button class="rc-link" onclick="pnCompletaPagamento(' + pnIdJs(PNA.sch) + ')">Aggiungi data e modalità ›</button></div>';
-  if(p.tipo === 'manuale') return '<div class="rc-box man"><div class="rc-box-h"><div class="rc-ico man">' + PN_ICO.doc + '</div><div class="rc-box-t"><div class="rc-lbl">Registrato a mano · ' + esc(p.conto || '') + '</div><b>' + pnGg(p.data) + '</b></div><div class="rc-imp">' + fmt(p.importo) + '<small>' + (/^(bonifico|assegno|sdd|rid|carta)$/i.test(p.metodo || '') ? 'aspetta la banca' : 'pagato') + '</small></div></div>' + (p.descr ? '<dl class="rc-dl"><dt>Dettaglio</dt><dd>' + esc(p.descr) + '</dd></dl>' : '') + '</div>';
+    '<button class="rc-link" onclick="pnCompletaPagamento(' + pnIdJs(PNA.sch) + ')">Aggiungi data e modalità ›</button>' + _pnPagManBtn(-1) + '</div>';
+  if(p.tipo === 'manuale') return '<div class="rc-box man"><div class="rc-box-h"><div class="rc-ico man">' + PN_ICO.doc + '</div><div class="rc-box-t"><div class="rc-lbl">Registrato a mano · ' + esc(p.conto || '') + '</div><b>' + pnGg(p.data) + '</b></div><div class="rc-imp">' + fmt(p.importo) + '<small>' + (/^(bonifico|assegno|sdd|rid|carta)$/i.test(p.metodo || '') ? 'aspetta la banca' : 'pagato') + '</small></div></div>' + (p.descr ? '<dl class="rc-dl"><dt>Dettaglio</dt><dd>' + esc(p.descr) + '</dd></dl>' : '') + (p.pmIdx != null ? _pnPagManBtn(p.pmIdx) : '') + '</div>';
   var L = pnLeggiBanca(p.descr), fonte = p.tipo === 'contanti' ? 'Contanti' : p.tipo === 'carta' ? p.conto : (typeof _fonteMov === 'function' ? _fonteMov({ banca: p.conto }).et : p.conto);
   var righe = [];
   if(L.beneficiario) righe.push(['A favore di', esc(L.beneficiario)]);
@@ -35033,6 +35033,108 @@ async function pnCompletaSalva(id, btn){
   f.pagamentiManuali = prima.concat([{ data: d, importo: gap, metodo: m, assegno: '', il: new Date().toISOString(), origine: 'completato' }]);
   try{ var r = await dbUpdate(f); if(!r || !r[0]) throw new Error('non salvato'); pnChiudi('pnCompPag'); toast('✓ Dettaglio del pagamento salvato', { forza: true }); _schedaAggiorna(); }
   catch(e){ f.pagamentiManuali = prima; btn.disabled = false; btn.textContent = 'Salva il dettaglio'; toast('⚠️ Non salvato: riprova'); }
+}
+
+/* ══ UN PASSO INDIETRO SUI PAGAMENTI A MANO (v10.55.0, 04/12/2026) ══
+   Caso reale: GELINOVA n° 001852/2, cinque acconti in contanti registrati con
+   «Registra pagamento»: si potevano aggiungere ma non togliere né correggere
+   (l'unica strada era abbassare «Pagato fino ad ora» in Modifica, che toglieva
+   sempre dal più recente). Regola: ogni pagamento registrato a mano si apre dal
+   suo riquadro e si corregge o si elimina. È l'inverso esatto di pprpSalva:
+   cambia la voce in pagamentiManuali e il pagato di quanto valeva, poi lo stato
+   (pagata / parziale / da pagare) si ricava dal motore dei conti, come al
+   salvataggio. I pagamenti già uniti a un movimento di banca non passano di qui:
+   si scollega il movimento (e la voce torna «a mano»). Lo storico resta in
+   fatture_storico (trigger). */
+function _pnPagManBtn(i){
+  if(typeof _accSoloLettura === 'function' && _accSoloLettura()) return '';
+  return '<button class="rc-link" onclick="pnPagManApri(' + pnIdJs(PNA.sch) + ',' + (+i) + ')">' + (i < 0 ? 'Togli questo importo ›' : 'Correggi o elimina ›') + '</button>';
+}
+// Applica alla fattura (in memoria) una nuova lista di pagamenti a mano e la
+// variazione del pagato. Stessa convenzione di pprpSalva: parzPagato è il pagato
+// dichiarato, lo stato viene dal confronto con il dovuto del motore.
+function _pnApplicaPagMan(f, L, delta){
+  ricInvalida(); var C0 = scConti(f, fatture);
+  var base = scR2((+C0.pagato || 0) + ((C0.ric && C0.ric.eccedenza) || 0));
+  var target = scR2(Math.max(0, base + delta)), parz0 = scParz(f);
+  f.pagamentiManuali = L;
+  if(C0.dovuto > 0.009 && target >= C0.dovuto - 0.009){
+    f.stato = 'pagata'; f.parzPagato = parz0 > 0.009 ? scR2(Math.max(0, parz0 + delta)) : 0;
+  } else if(target > 0.009){
+    f.stato = 'parziale'; f.parzPagato = target; ricInvalida();
+    // con note di credito il pagato salvato le comprende: una correzione basta (relazione lineare)
+    var got = scConti(f, fatture).pagato;
+    if(Math.abs(got - target) > 0.009){ f.parzPagato = scR2(Math.max(0, target + (target - got))); ricInvalida(); }
+  } else {
+    f.stato = 'da_pagare'; f.parzPagato = 0; f.dataPagamento = '';
+  }
+  if(f.stato !== 'da_pagare'){
+    // data di pagamento = l'ultimo pagamento che resta (se ce n'è uno con la data)
+    var R = ricConti(f), ult = ((R && R.prove) || []).map(function(p){ return String(p.data || '').slice(0, 10); }).filter(Boolean).sort().pop();
+    if(ult) f.dataPagamento = ult;
+  }
+  ricInvalida();
+  return { prima: C0, dopo: scConti(f, fatture) };
+}
+function pnPagManApri(fid, i){
+  var f = pnF(fid); if(!f) return;
+  var L = Array.isArray(f.pagamentiManuali) ? f.pagamentiManuali : [];
+  var p = i >= 0 ? L[i] : null, gap = i < 0 ? pnSenzaDettaglio(f) : 0;
+  if((i >= 0 && (!p || p.mov)) || (i < 0 && !gap)){ toast('⚠️ Pagamento non trovato: chiudi e riapri la fattura'); return; }
+  var C = scConti(f, fatture);
+  var mo = pnFoglio('pnPagMan', { titolo: i < 0 ? 'Importo pagato senza dettagli' : 'Pagamento registrato a mano', sotto: esc(f.fornitore || '') + ' · n° ' + esc(f.numero || '—'), z: 340, piede: true });
+  var bd = mo.querySelector('.pn-sh-bd'), ft = mo.querySelector('.pn-sh-ft');
+  if(i < 0){
+    bd.innerHTML = '<div class="sk-nota" style="margin-top:0">Risultano pagati ' + fmt(gap) + ' senza data né modalità. Se non è vero (segnato per errore), toglilo: il pagato scende di ' + fmt(gap) + ' e restano da pagare ' + fmt(scR2(C.residuo + gap)) + '.</div>';
+    ft.innerHTML = '<button class="sk-btn big" style="width:100%;color:var(--red);border:1.5px solid var(--red);background:var(--surface)" onclick="pnPagManSalva(' + pnIdJs(f.id) + ',-1,true,this)">Togli ' + fmt(gap) + ' dal pagato</button>';
+    return;
+  }
+  var maxImp = scR2((+p.importo || 0) + C.residuo);
+  bd.innerHTML = '<div class="sk-nota" style="margin-top:0">Registrato nell\'app' + (p.il ? ' il ' + pnGg(p.il) : '') + '. Correggi i dati e salva, oppure eliminalo se l\'hai segnato per errore: la fattura torna a quanto resta da pagare.</div>' +
+    '<div class="pr-griglia" style="margin-top:12px">' +
+    '<label class="pr-campo"><span>Importo</span><input id="pmImp" inputmode="decimal" value="' + String(scR2(+p.importo || 0).toFixed(2)).replace('.', ',') + '" oninput="pnPagManAggiorna(' + maxImp + ')"></label>' +
+    '<label class="pr-campo"><span>Pagato il</span><input type="date" id="pmData" value="' + esc(String(p.data || '').slice(0, 10)) + '"></label>' +
+    '<label class="pr-campo"><span>Come</span><select id="pmMetodo">' + [['contanti', 'Contanti'], ['bonifico', 'Bonifico'], ['assegno', 'Assegno'], ['carta', 'Carta'], ['sdd', 'Addebito SDD']].map(function(o){ return '<option value="' + o[0] + '"' + (ricMetodoNorm(p.metodo || 'contanti') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select></label></div>' +
+    '<div class="sk-nota" id="pmAvviso"></div>';
+  ft.innerHTML = '<button class="sk-btn prim big" id="pmSalva" style="width:100%" onclick="pnPagManSalva(' + pnIdJs(f.id) + ',' + i + ',false,this)">Salva le modifiche</button>' +
+    '<button class="sk-btn big" style="width:100%;margin-top:8px;color:var(--red);border:1.5px solid var(--red);background:var(--surface)" onclick="pnPagManSalva(' + pnIdJs(f.id) + ',' + i + ',true,this)">Elimina questo pagamento</button>';
+}
+function _pnPagManImporto(){ return scR2(Math.abs(parseFloat(String((document.getElementById('pmImp') || {}).value || '').replace(/\./g, '').replace(',', '.')) || 0)); }
+function pnPagManAggiorna(maxImp){
+  var v = _pnPagManImporto(), b = document.getElementById('pmSalva'), a = document.getElementById('pmAvviso');
+  var ko = v < 0.01 ? 'Scrivi l\'importo (per toglierlo del tutto usa «Elimina questo pagamento»).' : (v > maxImp + 0.009 ? 'Più di quanto resta da pagare: al massimo ' + fmt(maxImp) + '.' : '');
+  if(a) a.textContent = ko; if(b) b.disabled = !!ko;
+}
+async function pnPagManSalva(fid, i, elimina, btn){
+  var f = pnF(fid); if(!f) return;
+  var L = (Array.isArray(f.pagamentiManuali) ? f.pagamentiManuali : []).slice(), vecchio, delta, testo;
+  if(i >= 0){
+    var p = L[i]; if(!p || p.mov){ toast('⚠️ Pagamento non trovato: chiudi e riapri la fattura'); return; }
+    vecchio = scR2(Math.abs(+p.importo || 0));
+    if(elimina){
+      if(!confirm('Eliminare il pagamento di ' + fmt(vecchio) + (p.data ? ' del ' + pnGg(p.data) : '') + '?\n\nLa fattura torna a quanto resta da pagare. Se serve, lo registri di nuovo con «Registra pagamento».')) return;
+      L.splice(i, 1); delta = -vecchio; testo = '✓ Pagamento di ' + fmt(vecchio) + ' eliminato';
+    } else {
+      var v = _pnPagManImporto(), d = gv('pmData'), m = gv('pmMetodo');
+      if(v < 0.01){ toast('⚠️ Scrivi l\'importo'); return; }
+      if(!d){ toast('⚠️ Scrivi la data del pagamento'); return; }
+      if(v > scR2(vecchio + scConti(f, fatture).residuo) + 0.009){ toast('⚠️ Importo più alto di quanto resta da pagare'); return; }
+      L[i] = Object.assign({}, p, { data: d, importo: v, metodo: m, assegno: m === 'assegno' ? (p.assegno || '') : '', corretto: new Date().toISOString() });
+      delta = scR2(v - vecchio); testo = '✓ Pagamento corretto';
+    }
+  } else {
+    var gap = pnSenzaDettaglio(f); if(!gap){ pnChiudi('pnPagMan'); return; }
+    if(!confirm('Togliere ' + fmt(gap) + ' dal pagato di questa fattura?')) return;
+    delta = -gap; testo = '✓ Tolti ' + fmt(gap) + ' dal pagato';
+  }
+  var prima = { stato: f.stato, parzPagato: f.parzPagato, dataPagamento: f.dataPagamento, pagamentiManuali: (f.pagamentiManuali || []).slice() };
+  btn.disabled = true; var tb = btn.textContent; btn.textContent = 'Salvo…';
+  try{
+    var E = _pnApplicaPagMan(f, L, delta);
+    var r = await dbUpdate(f); if(!r || !r[0]) throw new Error('non salvato');
+    pnChiudi('pnPagMan'); renderLista(); if(typeof aggiornaHeroCard === 'function') aggiornaHeroCard(); _schedaAggiorna();
+    toast(testo + (E.dopo.residuo > 0.009 ? ' · restano ' + fmt(E.dopo.residuo) : ''), { forza: true });
+  }catch(e){ Object.assign(f, prima); ricInvalida(); btn.disabled = false; btn.textContent = tb; toast('⚠️ Non salvato: riprova'); }
 }
 
 /* ── Richiesta di conferma al fornitore ── */
@@ -36146,7 +36248,7 @@ function ricIndice(){
     var attesa = ricPagInAttesa(f, c.prove[fid], c.mov, netto(fid));
     if(attesa.length) c.attesa[fid] = attesa;
     attesa.forEach(function(d){ var p = d.v;
-      (c.prove[fid] = c.prove[fid] || []).push({ tipo: 'manuale', movId: null, data: p.data, importo: ricR2(Math.abs(+p.importo || 0)), totale: null, conto: (typeof pnMetodo === 'function' ? pnMetodo(p.metodo) : p.metodo), descr: p.assegno ? 'assegno n° ' + p.assegno : '', metodo: p.metodo, condiviso: false });
+      (c.prove[fid] = c.prove[fid] || []).push({ tipo: 'manuale', movId: null, data: p.data, importo: ricR2(Math.abs(+p.importo || 0)), totale: null, conto: (typeof pnMetodo === 'function' ? pnMetodo(p.metodo) : p.metodo), descr: p.assegno ? 'assegno n° ' + p.assegno : '', metodo: p.metodo, condiviso: false, pmIdx: d.i });
     });
   });
 
