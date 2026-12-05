@@ -1,5 +1,5 @@
 /* ══════════════════════════════════════════════════════════════════
-   Service worker delle app Ceraldi — 20/09/2026 (aggiornato 05/10, 07/10 e 05/11/2026)
+   Service worker delle app Ceraldi — 20/09/2026 (aggiornato 05/10, 07/10, 05/11 e 01/12/2026)
    Serve SOLO alle notifiche push: non mette niente in cache, così
    l'app aggiornata su GitHub arriva sempre fresca senza sorprese.
    Vive nella cartella del sito, quindi vale per tutte e quattro le app.
@@ -28,7 +28,12 @@ self.addEventListener('push', function (e) {
     renotify: false,
     data: { link: d.link || '', app: app, id: d.id || null, ack: d.ack || null }
   });
-  e.waitUntil(Promise.all([mostra.catch(function () {}), conferma]));
+  // 01/12/2026 — sola misura: il telefono dice che la push è ARRIVATA e poi
+  // se è stata MOSTRATA. Non cambia niente di quello che succede sopra.
+  var arrivo = misuraConsegna(d.mis, 'arrivo', permesso);
+  var esito = mostra.then(function () { return misuraConsegna(d.mis, 'mostrata', permesso); },
+    function (err) { return misuraConsegna(d.mis, 'errore', permesso, String((err && (err.name + ': ' + err.message)) || err)); });
+  e.waitUntil(Promise.all([mostra.catch(function () {}), conferma, arrivo, esito]));
 });
 
 // 07/10/2026: appena la notifica è sul telefono lo dice al server, così il
@@ -46,6 +51,22 @@ function confermaMostrata(ack) {
       headers: { 'Content-Type': 'application/json', apikey: SB_ANON_SW, Authorization: 'Bearer ' + SB_ANON_SW },
       body: JSON.stringify({ azione: 'mostrata', ack: ack })
     }).then(function (r) { if (!r.ok) throw new Error('ack ' + r.status); }).catch(function () {
+      if (n >= 3) return;
+      return new Promise(function (ok) { setTimeout(ok, n * 2500); }).then(function () { return prova(n + 1); });
+    });
+  };
+  return prova(1);
+}
+
+var SW_VERSIONE = '01/12/2026';
+function misuraConsegna(mis, fase, permesso, errore) {
+  if (!mis) return Promise.resolve();
+  var prova = function (n) {
+    return fetch(SB_URL_SW + '/functions/v1/notifica', {
+      method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json', apikey: SB_ANON_SW, Authorization: 'Bearer ' + SB_ANON_SW },
+      body: JSON.stringify({ azione: 'ricevuta', mis: mis, fase: fase, permesso: permesso, errore: errore || null, sw: SW_VERSIONE })
+    }).then(function (r) { if (!r.ok) throw new Error('misura ' + r.status); }).catch(function () {
       if (n >= 3) return;
       return new Promise(function (ok) { setTimeout(ok, n * 2500); }).then(function () { return prova(n + 1); });
     });

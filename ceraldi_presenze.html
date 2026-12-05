@@ -3426,7 +3426,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v81</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v82</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -28228,7 +28228,14 @@ async function modificaCedolino(docId) {
 }
 
 // Invia (o re-invia) al dipendente UNA busta paga già caricata in bozza.
+// v82: un doppio tocco non la manda due volte (prima arrivavano due notifiche).
+const _cedInvioInCorso = new Set();
 async function inviaCedolinoDoc(docId) {
+  if (_cedInvioInCorso.has(docId)) return;
+  _cedInvioInCorso.add(docId);
+  try { await _inviaCedolinoDoc(docId); } finally { _cedInvioInCorso.delete(docId); }
+}
+async function _inviaCedolinoDoc(docId) {
   const { data: d, error } = await sb.from('presenze_documenti').select('*').eq('id',docId).single();
   if (error || !d) { toast('Documento non trovato'); return; }
   const problemi = await cedControlloPrimaInvio([d]);
@@ -28271,7 +28278,17 @@ async function cedControlloPrimaInvio(docs) {
 }
 
 // Invia in un colpo solo tutte le buste paga ancora in bozza (non inviate).
+// v82: il 25/11 un doppio tocco ha fatto partire l'invio due volte insieme e i
+// dipendenti hanno ricevuto due notifiche. Ora l'invio non riparte se è già in
+// corso, e la notifica parte solo da chi ha davvero segnato il cedolino come
+// inviato (se qualcun altro l'ha già fatto, non si avvisa di nuovo).
+let _cedInvioTuttiInCorso = false;
 async function inviaCedoliniInAttesa() {
+  if (_cedInvioTuttiInCorso) return;
+  _cedInvioTuttiInCorso = true;
+  try { await _inviaCedoliniInAttesa(); } finally { _cedInvioTuttiInCorso = false; }
+}
+async function _inviaCedoliniInAttesa() {
   const { data, error } = await sb.from('presenze_documenti').select('*')
     .eq('categoria','busta_paga').eq('inviato_dip', false);
   if (error) { toast('Errore: '+error.message); return; }
@@ -28281,10 +28298,11 @@ async function inviaCedoliniInAttesa() {
   let ok = 0, ko = 0;
   for (const d of data) {
     try {
-      const { error: upErr } = await sb.from('presenze_documenti').update({
+      const { data: segnato, error: upErr } = await sb.from('presenze_documenti').update({
         inviato_dip: true, inviato_il: new Date().toISOString()
-      }).eq('id', d.id);
+      }).eq('id', d.id).eq('inviato_dip', false).select('id');
       if (upErr) throw upErr;
+      if (!segnato || !segnato.length) continue; // già inviato da un altro invio
       const tgMsg = '<b>Ceraldi Presenze — Nuova busta paga disponibile</b>\n'
         + 'La tua busta paga di <b>'+MESI[d.mese]+' '+d.anno+'</b> è pronta.\n'
         + 'Tocca "Leggi busta" per aprirla e confermarne la ricezione.';
@@ -32304,10 +32322,55 @@ async function ceraldiSwMigra(appKey, vapid, A){
     fatta();
   }catch(e){ console.warn('[notifiche] migrazione:', e); }
 }
+/* ══ 05/12/2026 — RINNOVO AUTOMATICO DELL'ISCRIZIONE ALLE NOTIFICHE ══
+   Dal 29/11 al 02/12 l'iPhone di Valerio aveva un'iscrizione che Apple accettava
+   ma che il telefono scartava: nessun errore in nessun posto, avvisi persi per
+   giorni, risolto solo cancellando e reinstallando l'app. Il server segna come
+   «sospetta» l'iscrizione che riceve push senza mai confermarne una
+   (push_valuta_sospette, ogni ora); qui, all'apertura, l'app la rifà da sola.
+   Solo se le notifiche sono già consentite, al massimo una volta ogni 7 giorni
+   per app, e l'iscrizione vecchia si toglie solo dopo aver salvato la nuova. Se il rinnovo
+   si interrompe a metà, alla prossima apertura si completa. */
+async function ceraldiPushRinnova(appKey, vapid, A){
+  try{
+    if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return false;
+    if(Notification.permission !== 'granted') return false;
+    var chiave = 'ceraldi_push_rinnovo_' + appKey;
+    try{ var ultimo = Number(localStorage.getItem(chiave) || 0); if(ultimo && Date.now() - ultimo < 7 * 864e5) return false; }catch(e){}
+    var reg = await ceraldiSwPronto(await ceraldiSwRegistra());
+    if(!reg || !reg.pushManager) return false;
+    var sub = await reg.pushManager.getSubscription();
+    var corso = 'ceraldi_push_rinnovo_corso_' + appKey, vecchio = null;
+    if(sub){
+      vecchio = sub.endpoint;
+      if(!(await A.sospetta(vecchio))) return false;
+      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ await sub.unsubscribe(); }catch(e){}
+    }else{
+      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+    }
+    var nuova = null;
+    for(var n = 0; n < 2 && !nuova; n++){
+      try{ nuova = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapid }); }
+      catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
+    }
+    if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
+    try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
+    if(vecchio) await A.togli(vecchio);
+    return true;
+  }catch(e){ console.warn('[notifiche] rinnovo:', e); return false; }
+}
 function pushMigra(){ return ceraldiSwMigra('presenze', pushB64(PUSH_VAPID), {
   leggiApp: async function(e){ const { data, error } = await sb.from('push_iscrizioni').select('app').eq('endpoint', e).limit(1); if (error) throw error; return data && data[0] ? data[0].app : null; },
   salva: function(sub){ return pushSalva(sub); },
   togli: async function(e){ try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
+}); }
+function pushRinnova() { return ceraldiPushRinnova('presenze', pushB64(PUSH_VAPID), {
+  sospetta: async function (e) { const { data, error } = await sb.rpc('push_da_rinnovare', { p_endpoint: e }); return !error && data === true; },
+  salva: function (sub) { return pushSalva(sub); },
+  togli: async function (e) { try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
 }); }
 async function pushRegistra() {
   if (_pushReg) return _pushReg;
@@ -32344,6 +32407,7 @@ async function pushSalva(sub) {
     p_dispositivo: pushDispositivo(), p_app: 'presenze'
   });
   if (error) { console.warn('[push] salvataggio iscrizione:', error.message); return false; }
+  try { localStorage.setItem(pushChiaveEp(), sub.endpoint); } catch (e) {} // v82: per toglierla se si spengono
   return true;
 }
 
@@ -32356,11 +32420,13 @@ async function pushAllAvvio() {
     if (KIOSK) { await pushScollegaDispositivo(); return; }
     if (!pushSupportate()) { pushAggiornaUI(); return; }
     await pushMigra();
+    if (await pushRinnova()) toast('🔔 Notifiche ripristinate su questo telefono'); // v82
     let sub = null;
     if (pushPermesso() === 'granted') sub = await pushIscrizioneAttuale();
     _pushAttivaQui = !!(sub && await pushSalva(sub));
     pushAggiornaUI();
     if (!_pushAttivaQui) pushProponi();
+    await pushControllaStato(true); // v82: striscia "notifiche spente"
   } catch (e) { console.warn('[push] avvio:', e); }
 }
 async function pushAttiva() {
@@ -32399,6 +32465,7 @@ async function pushSpegni() {
   _pushAttivaQui = false;
   toast('Notifiche spente su questo telefono: gli avvisi tornano su Telegram');
   pushAggiornaUI(); pushRenderFoglio();
+  pushControllaStato(true);
 }
 // All'uscita: toglie SOLO la riga di questo telefono (l'iscrizione del
 // browser resta, così al prossimo accesso della stessa persona riparte da
@@ -32434,6 +32501,66 @@ function pushAggiornaUI() {
   b.style.display = '';
   if (d) d.style.display = _pushAttivaQui ? 'none' : '';
 }
+/* ══ v82 (30/11/2026): STRISCIA "NOTIFICHE SPENTE" ══
+   A ogni apertura e ogni volta che si torna nell'app si controlla se su questo
+   dispositivo le notifiche funzionano ancora (permesso del telefono e
+   iscrizione). Se sono state spente:
+   - si toglie la riga di questo dispositivo dal database, così il server sa
+     subito che qui non arrivano e usa un'altra via;
+   - se nessun altro dispositivo della persona riceve gli avvisi di Presenze,
+     compare in alto una striscia sottile con il pulsante per riattivarle
+     (o le istruzioni, se il telefono le ha bloccate). Non blocca l'app.
+   Appena tornano attive, la striscia sparisce e l'iscrizione si risalva. */
+let _pushControlloIl = 0;
+function pushChiaveEp() { return 'push_ep_' + (ME && ME.id ? ME.id : 'x'); }
+async function pushControllaStato(forza) {
+  try {
+    if (KIOSK || !ME) { pushStriscia(null); return; }
+    if (!forza && Date.now() - _pushControlloIl < 20000) return;
+    _pushControlloIl = Date.now();
+    const iosDaInstallare = pushIOS() && !pushInstallata();
+    if (!pushSupportate() && !iosDaInstallare) { pushStriscia(null); return; } // qui non si possono attivare
+    const sub = (pushSupportate() && pushPermesso() === 'granted') ? await pushIscrizioneAttuale() : null;
+    if (sub) {
+      if (!_pushAttivaQui) { _pushAttivaQui = await pushSalva(sub); pushAggiornaUI(); }
+      if (_pushAttivaQui) { pushStriscia(null); return; }
+    } else {
+      // spente qui: si toglie la riga di questo dispositivo
+      let ep = null; try { ep = localStorage.getItem(pushChiaveEp()); } catch (e) {}
+      if (ep) {
+        const { error } = await sb.from('push_iscrizioni').delete().eq('endpoint', ep).eq('utente', ME.id);
+        if (!error) { try { localStorage.removeItem(pushChiaveEp()); } catch (e) {} }
+      }
+      if (_pushAttivaQui) { _pushAttivaQui = false; pushAggiornaUI(); }
+    }
+    // striscia solo se nessun dispositivo della persona riceve gli avvisi di Presenze
+    const { count, error } = await sb.from('push_iscrizioni').select('id', { count: 'exact', head: true })
+      .eq('utente', ME.id).eq('app', 'presenze').eq('attiva', true);
+    if (error) return;
+    pushStriscia(count ? null : (iosDaInstallare ? 'ios' : (pushPermesso() === 'denied' ? 'bloccate' : 'spente')));
+  } catch (e) { console.warn('[push] controllo:', e); }
+}
+function pushStriscia(tipo) {
+  let el = document.getElementById('push-striscia');
+  if (!tipo) { if (el) el.remove(); return; }
+  const top = document.getElementById('topbar'); if (!top) return;
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'push-striscia'; el.setAttribute('role', 'status');
+    el.style.cssText = 'flex-shrink:0;display:flex;align-items:center;gap:10px;padding:7px 12px 7px 16px;background:rgba(230,162,0,.14);border-bottom:1px solid rgba(230,162,0,.35);font-size:13px;color:var(--text)';
+    top.insertAdjacentElement('afterend', el);
+  }
+  el.dataset.tipo = tipo;
+  el.innerHTML = '<span style="flex:1;line-height:1.3">🔕 Notifiche spente: non ricevi gli avvisi</span>'
+    + '<button class="btn-sm" style="flex:0 0 auto;padding:6px 12px;font-weight:700" onclick="pushStrisciaTocca()">' + (tipo === 'spente' ? 'Attiva' : 'Come fare') + '</button>';
+}
+async function pushStrisciaTocca() {
+  const el = document.getElementById('push-striscia');
+  if (el && el.dataset.tipo === 'spente') await pushAttiva(); else pushApriFoglio();
+  pushControllaStato(true);
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && ME) pushControllaStato(false); });
+
 function pushProponi() {
   if (KIOSK || !ME || document.getElementById('push-invito')) return;
   if (ME.ruolo === 'dipendente') return; // 2.3: per i dipendenti ci pensa la finestra delle attivazioni

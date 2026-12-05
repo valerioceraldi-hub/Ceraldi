@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.56.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.56.1</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -32898,11 +32898,56 @@ async function ceraldiSwMigra(appKey, vapid, A){
     fatta();
   }catch(e){ console.warn('[notifiche] migrazione:', e); }
 }
+/* ══ 05/12/2026 — RINNOVO AUTOMATICO DELL'ISCRIZIONE ALLE NOTIFICHE ══
+   Dal 29/11 al 02/12 l'iPhone di Valerio aveva un'iscrizione che Apple accettava
+   ma che il telefono scartava: nessun errore in nessun posto, avvisi persi per
+   giorni, risolto solo cancellando e reinstallando l'app. Il server segna come
+   «sospetta» l'iscrizione che riceve push senza mai confermarne una
+   (push_valuta_sospette, ogni ora); qui, all'apertura, l'app la rifà da sola.
+   Solo se le notifiche sono già consentite, al massimo una volta ogni 7 giorni
+   per app, e l'iscrizione vecchia si toglie solo dopo aver salvato la nuova. Se il rinnovo
+   si interrompe a metà, alla prossima apertura si completa. */
+async function ceraldiPushRinnova(appKey, vapid, A){
+  try{
+    if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return false;
+    if(Notification.permission !== 'granted') return false;
+    var chiave = 'ceraldi_push_rinnovo_' + appKey;
+    try{ var ultimo = Number(localStorage.getItem(chiave) || 0); if(ultimo && Date.now() - ultimo < 7 * 864e5) return false; }catch(e){}
+    var reg = await ceraldiSwPronto(await ceraldiSwRegistra());
+    if(!reg || !reg.pushManager) return false;
+    var sub = await reg.pushManager.getSubscription();
+    var corso = 'ceraldi_push_rinnovo_corso_' + appKey, vecchio = null;
+    if(sub){
+      vecchio = sub.endpoint;
+      if(!(await A.sospetta(vecchio))) return false;
+      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ await sub.unsubscribe(); }catch(e){}
+    }else{
+      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+    }
+    var nuova = null;
+    for(var n = 0; n < 2 && !nuova; n++){
+      try{ nuova = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapid }); }
+      catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
+    }
+    if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
+    try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
+    if(vecchio) await A.togli(vecchio);
+    return true;
+  }catch(e){ console.warn('[notifiche] rinnovo:', e); return false; }
+}
 function _ntfMigra(){ return ceraldiSwMigra('fatture', _ntfB64(_NTF_VAPID), {
   leggiApp: async function(e){ var r = await sbFetch('push_iscrizioni?select=app&endpoint=eq.' + encodeURIComponent(e)); return r && r[0] ? r[0].app : null; },
   salva: async function(sub){ try{ await sbFetch('rpc/push_iscrivi', { method: 'POST', body: JSON.stringify({ p_endpoint: sub.endpoint, p_p256dh: _ntfChiave(sub, 'p256dh'), p_auth: _ntfChiave(sub, 'auth'), p_dispositivo: _ntfDispositivo(), p_app: 'fatture' }) }); return true; }catch(e){ return false; } },
   togli: async function(e){ try{ await sbFetch('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
 }); }
+function _ntfRinnova(){ return ceraldiPushRinnova('fatture', _ntfB64(_NTF_VAPID), {
+  sospetta: async function(e){ try{ var r = await sbFetch('rpc/push_da_rinnovare', { method: 'POST', body: JSON.stringify({ p_endpoint: e }), _az: true }); return r === true || r === 'true'; }catch(x){ return false; } },
+  salva: async function(sub){ try{ await sbFetch('rpc/push_iscrivi', { method: 'POST', body: JSON.stringify({ p_endpoint: sub.endpoint, p_p256dh: _ntfChiave(sub, 'p256dh'), p_auth: _ntfChiave(sub, 'auth'), p_dispositivo: _ntfDispositivo(), p_app: 'fatture' }) }); return true; }catch(e){ return false; } },
+  togli: async function(e){ try{ await sbFetch('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
+}).then(function(fatto){ if(fatto && typeof toast === 'function') toast('🔔 Notifiche ripristinate su questo telefono'); }); }
 async function _ntfRegistra(){
   if(_ntfReg) return _ntfReg;
   if(!('serviceWorker'in navigator)) return null;
@@ -33065,6 +33110,7 @@ async function _ntfAvvio(){
     await _ntfRegistra();
     if(!_authSess || !_authSess.user) return;
     await _ntfMigra();
+    await _ntfRinnova();
     await _ntfCarica(true);
     if(_ntfTimer) clearInterval(_ntfTimer);
     _ntfTimer=setInterval(function(){ if(!document.hidden) _ntfCarica(true); }, 120000);
