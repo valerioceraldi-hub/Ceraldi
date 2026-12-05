@@ -1,6 +1,6 @@
 // @ts-nocheck
 // ══════════════════════════════════════════════════════════════════════
-// CENTRALINA NOTIFICHE — Ceraldi (20/09/2026, aggiornata 23/09, 26/09, 06/10, 07/10, 20/10, 05/11 e 30/11/2026)
+// CENTRALINA NOTIFICHE — Ceraldi (20/09/2026, aggiornata 23/09, 26/09, 06/10, 07/10, 20/10, 05/11, 30/11 e 05/12/2026)
 //
 // Un solo punto da cui esce OGNI avviso delle app Ceraldi. Scrive la
 // notifica nella tabella `notifiche` e prova a consegnarla con push web
@@ -89,6 +89,14 @@
 //     sapere se il telefono conferma.
 //  3) Prima di mandare un Telegram di riserva per una richiesta di Ordini si
 //     controlla che sia ancora da evadere: se annullata o già presa, non parte.
+// NOVITÀ 01/12 — SOLA MISURA, nessun cambio di comportamento: per ogni push
+// spedita a ogni iscrizione si annota in `notifiche_misure` quando è partita,
+// cosa ha risposto Apple/Google, quando il telefono l'ha ricevuta e se l'ha
+// mostrata (azione "ricevuta", chiamata da sw.js). Mai il testo del messaggio.
+// Se la misura non si può scrivere, la notifica parte comunque come prima.
+//     05/12: la stessa misura serve a riconoscere i telefoni che non ricevono più
+//     (iscrizione «morta» che Apple/Google accettano ma il telefono scarta): la
+//     funzione push_valuta_sospette() li segna e l'app li rinnova da sola.
 // ══════════════════════════════════════════════════════════════════════
 import { createClient } from 'jsr:@supabase/supabase-js@2';
 import webPush from 'npm:web-push@3.6.7';
@@ -164,22 +172,33 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
     scelte.push(...gruppo);
   });
   esito.senza_app = Object.keys(perUtente).length - new Set(scelte.map((s) => String(s.utente))).size;
-  for (const s of scelte) {
+  // 01/12: una riga di misura per iscrizione, scritta PRIMA di spedire (il
+  // telefono può rispondere prima che la spedizione finisca)
+  const misure: string[] = scelte.map(() => crypto.randomUUID());
+  await misuraPartenza(db, scelte.map((s, i) => {
+    const codice = ack ? (ack[String(s.utente)] || null) : null;
+    return { id: misure[i], utente: s.utente, iscrizione_id: s.id, app, app_iscrizione: s.app || 'fatture',
+             attesa_id: codice, validita_s: codice && riserva ? PUSH_TTL_RISERVA : PUSH_TTL_NORMALE };
+  }));
+  const risposte: Record<number, string[]> = {};
+  for (const [i, s] of scelte.entries()) {
     const altraApp = (s.app || 'fatture') !== app && NOMI_APP[app];
     const codiceAck = ack ? (ack[String(s.utente)] || null) : null;
-    const carico = JSON.stringify({ titolo: altraApp ? (NOMI_APP[app] + ' · ' + titolo).slice(0, 120) : titolo, testo, link, app, id, ack: codiceAck });
+    const carico = JSON.stringify({ titolo: altraApp ? (NOMI_APP[app] + ' · ' + titolo).slice(0, 120) : titolo, testo, link, app, id, ack: codiceAck, mis: misure[i] });
     try {
-      await webPush.sendNotification(
+      const spedita: any = await webPush.sendNotification(
         { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
         carico,
         // 05/11: priorità alta sempre; scadenza breve se c'è il Telegram di riserva
         { TTL: codiceAck && riserva ? PUSH_TTL_RISERVA : PUSH_TTL_NORMALE, urgency: 'high' },
       );
+      (risposte[spedita?.statusCode || 201] ||= []).push(misure[i]);
       esito.inviate++;
       raggiunti.add(String(s.utente));
       await db.from('push_iscrizioni').update({ ultimo_ok: new Date().toISOString(), errori: 0 }).eq('id', s.id);
     } catch (e: any) {
       const code = e?.statusCode || 0;
+      (risposte[code] ||= []).push(misure[i]);
       if (code === 404 || code === 410) {
         await db.from('push_iscrizioni').update({ attiva: false }).eq('id', s.id);
         esito.spente++;
@@ -189,7 +208,37 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
       }
     }
   }
+  await misuraRisposte(db, risposte);
   return esito;
+}
+// 01/12: la misura non deve MAI fermare o cambiare l'invio: ogni errore si ignora
+async function misuraPartenza(db: any, righe: any[]) {
+  if (!righe.length) return;
+  try { await db.from('notifiche_misure').insert(righe); } catch (_e) { /* solo misura */ }
+}
+async function misuraRisposte(db: any, risposte: Record<number, string[]>) {
+  for (const [codice, ids] of Object.entries(risposte)) {
+    try { await db.from('notifiche_misure').update({ risposta: Number(codice) }).in('id', ids); } catch (_e) { /* solo misura */ }
+  }
+}
+// 01/12: il telefono dice cosa è successo alla push. fase: arrivo | mostrata | errore.
+// Si scrive solo la prima volta; ora presa dal server (l'orologio del telefono non conta).
+async function misuraRicevuta(db: any, body: any) {
+  const id = String(body.mis || '');
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return { ok: true };
+  const fase = String(body.fase || '');
+  const ora = new Date().toISOString();
+  const corto = (v: unknown, n: number) => (v ? String(v).slice(0, n) : null);
+  const a = await db.from('notifiche_misure')
+    .update({ ricevuta_il: ora, permesso: corto(body.permesso, 20), sw: corto(body.sw, 20) })
+    .eq('id', id).is('ricevuta_il', null);
+  let b: any = null;
+  if (fase === 'mostrata' || fase === 'errore') {
+    b = await db.from('notifiche_misure')
+      .update({ mostrata: fase === 'mostrata', esito_il: ora, errore: corto(body.errore, 200) })
+      .eq('id', id).is('esito_il', null);
+  }
+  return { ok: !a?.error && !b?.error };
 }
 function tuttiRaggiunti(esito: any, persone: string[]) {
   const r: Set<string> = esito && esito.raggiunti;
@@ -346,6 +395,14 @@ Deno.serve(async (req) => {
       await db.from('notifiche_attesa').update({ confermata_il: new Date().toISOString() }).eq('id', ack).is('confermata_il', null);
     }
     return json({ ok: true });
+  }
+
+  // 01/12: misura della consegna (chiamata da sw.js, senza utente: vale il codice
+  // casuale arrivato con la push; non conferma nulla e non ferma Telegram)
+  if (body && body.azione === 'ricevuta') {
+    let r = { ok: false };
+    try { r = await misuraRicevuta(db, body); } catch (_e) { /* solo misura */ }
+    return json(r, r.ok ? 200 : 503);
   }
 
   const S0 = await segreti(db);

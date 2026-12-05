@@ -32322,10 +32322,55 @@ async function ceraldiSwMigra(appKey, vapid, A){
     fatta();
   }catch(e){ console.warn('[notifiche] migrazione:', e); }
 }
+/* ══ 05/12/2026 — RINNOVO AUTOMATICO DELL'ISCRIZIONE ALLE NOTIFICHE ══
+   Dal 29/11 al 02/12 l'iPhone di Valerio aveva un'iscrizione che Apple accettava
+   ma che il telefono scartava: nessun errore in nessun posto, avvisi persi per
+   giorni, risolto solo cancellando e reinstallando l'app. Il server segna come
+   «sospetta» l'iscrizione che riceve push senza mai confermarne una
+   (push_valuta_sospette, ogni ora); qui, all'apertura, l'app la rifà da sola.
+   Solo se le notifiche sono già consentite, al massimo una volta ogni 7 giorni
+   per app, e l'iscrizione vecchia si toglie solo dopo aver salvato la nuova. Se il rinnovo
+   si interrompe a metà, alla prossima apertura si completa. */
+async function ceraldiPushRinnova(appKey, vapid, A){
+  try{
+    if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return false;
+    if(Notification.permission !== 'granted') return false;
+    var chiave = 'ceraldi_push_rinnovo_' + appKey;
+    try{ var ultimo = Number(localStorage.getItem(chiave) || 0); if(ultimo && Date.now() - ultimo < 7 * 864e5) return false; }catch(e){}
+    var reg = await ceraldiSwPronto(await ceraldiSwRegistra());
+    if(!reg || !reg.pushManager) return false;
+    var sub = await reg.pushManager.getSubscription();
+    var corso = 'ceraldi_push_rinnovo_corso_' + appKey, vecchio = null;
+    if(sub){
+      vecchio = sub.endpoint;
+      if(!(await A.sospetta(vecchio))) return false;
+      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ await sub.unsubscribe(); }catch(e){}
+    }else{
+      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+    }
+    var nuova = null;
+    for(var n = 0; n < 2 && !nuova; n++){
+      try{ nuova = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapid }); }
+      catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
+    }
+    if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
+    try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
+    if(vecchio) await A.togli(vecchio);
+    return true;
+  }catch(e){ console.warn('[notifiche] rinnovo:', e); return false; }
+}
 function pushMigra(){ return ceraldiSwMigra('presenze', pushB64(PUSH_VAPID), {
   leggiApp: async function(e){ const { data, error } = await sb.from('push_iscrizioni').select('app').eq('endpoint', e).limit(1); if (error) throw error; return data && data[0] ? data[0].app : null; },
   salva: function(sub){ return pushSalva(sub); },
   togli: async function(e){ try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
+}); }
+function pushRinnova() { return ceraldiPushRinnova('presenze', pushB64(PUSH_VAPID), {
+  sospetta: async function (e) { const { data, error } = await sb.rpc('push_da_rinnovare', { p_endpoint: e }); return !error && data === true; },
+  salva: function (sub) { return pushSalva(sub); },
+  togli: async function (e) { try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
 }); }
 async function pushRegistra() {
   if (_pushReg) return _pushReg;
@@ -32375,6 +32420,7 @@ async function pushAllAvvio() {
     if (KIOSK) { await pushScollegaDispositivo(); return; }
     if (!pushSupportate()) { pushAggiornaUI(); return; }
     await pushMigra();
+    if (await pushRinnova()) toast('🔔 Notifiche ripristinate su questo telefono'); // v82
     let sub = null;
     if (pushPermesso() === 'granted') sub = await pushIscrizioneAttuale();
     _pushAttivaQui = !!(sub && await pushSalva(sub));
