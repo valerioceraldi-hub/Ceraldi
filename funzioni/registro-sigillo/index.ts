@@ -261,6 +261,8 @@ async function ancoraOraria() {
   for (const t of TSA) {
     try {
       const m = await marcaTemporale(t.url, digest);
+      // 08/12/2026: anche un rifiuto (risposta valida ma senza marca) passa alla seconda autorità
+      if (!m.ok) throw new Error(`marca rifiutata (stato ${m.stato})`);
       await carica(`${perc}.${t.nome.toLowerCase()}.tsr`, m.tsr, 'application/timestamp-reply');
       await rpc('registro_ancora_salva', { p: { anello: testa[0].anello, hash: testa[0].hash, tsa: t.nome, ok: m.ok, ora_marca: m.ora, percorso: `${perc}.${t.nome.toLowerCase()}.tsr` } });
       return { esito: 'ok', anello: testa[0].anello, tsa: t.nome, ora: m.ora };
