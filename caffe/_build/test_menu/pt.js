@@ -21,7 +21,7 @@ await pag('out',async p=>{
  ok('foto piede', await p.locator('.blk.f img').count()===1);
  ok('piede indirizzo', /Via Esempio 1/.test(await t('.piede')));
  ok('tema sfondo', (await p.evaluate(()=>getComputedStyle(document.querySelector('.vh')).backgroundColor))==='rgb(16, 24, 32)');
- await p.click('.tav[data-sez="1"]');
+ await p.click('.tav[data-sez="1"]');await p.waitForSelector('.sezv');await p.waitForTimeout(450);/* passaggio animato */
  ok('sezione 1 voci', await p.locator('.voce').count()>=1);
  ok('consiglio cat', await p.locator('.consiglio').count()===1);
  await p.click('.voce >> nth=0');

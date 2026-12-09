@@ -6,7 +6,7 @@ await p.goto('file://'+process.cwd()+'/out/index.html');
 await p.addStyleTag({content:'#app{padding-bottom:1800px}'});
 const y=()=>p.evaluate(()=>Math.round(window.scrollY));
 await p.evaluate(()=>window.scrollTo(0,250));await p.waitForTimeout(100);await p.locator('.tav').first().scrollIntoViewIfNeeded();await p.waitForTimeout(100);const y0=await y();ok('home scrollata '+y0,y0>100);
-await p.locator('.tav').first().click();await p.waitForTimeout(200);
+await p.locator('.tav').first().click();await p.waitForTimeout(500);/* passaggio animato */
 ok('sezione in cima',(await y())===0);
 await p.evaluate(()=>window.scrollTo(0,180));await p.waitForTimeout(100);const ys=await y();
 const bb=await p.locator('.ind').first().boundingBox();ok('tasto indietro grande '+Math.round(bb.height)+'px',bb.height>=44&&bb.width>=90);
@@ -23,7 +23,7 @@ ok('Chiudi resta visibile scorrendo la scheda',cb2.y>=fb.y-1&&cb2.y<fb.y+80);
 ok('Wi-Fi e lingua nascosti con finestra aperta',await p.evaluate(()=>[...document.querySelectorAll('.wf,.lng')].every(e=>getComputedStyle(e).display==='none')));
 await p.locator('.chiudi').first().click();await p.waitForTimeout(200);
 ok('dopo la chiusura stessa posizione '+await y(),Math.abs(await y()-ys)<=2);
-await p.locator('.ind').first().click();await p.waitForTimeout(300);
+await p.locator('.ind').first().click();await p.waitForTimeout(500);
 ok('indietro: home alla stessa posizione '+await y(),Math.abs(await y()-y0)<=2);
 await p.goBack().catch(()=>{});
 ok('senza errori JS '+err.join('|'),err.length===0);
