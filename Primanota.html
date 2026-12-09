@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.57.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.58.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -17380,7 +17380,8 @@ async function salvaMovimentoBanca(m){
   }catch(e){ console.warn('salvaMovimentoBanca:', e); throw e; }
 }
 
-async function upsertMovimentiBanca(nuovi){
+async function upsertMovimentiBanca(nuovi, opz){
+  opz = opz || {};
   if(!nuovi || !nuovi.length) return;
   // Nota: nessun try/catch qui — l'errore deve propagarsi a chi chiama
   // (onBancaPDFSelected), che lo mostra esplicitamente invece di inghiottirlo.
@@ -17391,7 +17392,7 @@ async function upsertMovimentiBanca(nuovi){
     // silenziosamente la lettura degli abbinamenti esistenti, rischiando
     // di sovrascrivere "abbinata:false" su movimenti oltre il 1000° già
     // riconciliati. sbFetchAll pagina davvero, nessun limite.
-    const esistenti = await sbFetchAll('movimenti_banca?select=id,abbinata,fattura_id,fattura_label,verificata_banca,ignorata,banca,note,data,importo,descrizione');
+    const esistenti = await sbFetchAll('movimenti_banca?select=id,abbinata,fattura_id,fattura_label,verificata_banca,ignorata,banca,note,data,importo,descrizione,importazioni,nato_da');
     var mapEsistenti = {};
     if(Array.isArray(esistenti)) esistenti.forEach(function(r){ mapEsistenti[r.id] = r; });
 
@@ -17441,6 +17442,11 @@ async function upsertMovimentiBanca(nuovi){
         ignorata: ex.ignorata || m.ignorata || false,
         banca: m.banca || ex.banca || 'BPM',
         note: (m.note!==undefined ? m.note : ex.note) || null,
+        // v10.58.0 — provenienza: da quali file arriva e quale l'ha creato
+        // (serve per poter togliere un'importazione sbagliata). Un movimento che
+        // c'era già non diventa mai "creato" da questo file.
+        importazioni: (function(){ var v = (ex.importazioni || []).slice(); if(opz.importa && v.indexOf(opz.importa) < 0) v.push(opz.importa); return v; })(),
+        nato_da: mapEsistenti[m.id] ? (ex.nato_da || null) : (opz.importa || null),
         updated_at: new Date().toISOString()
       };
     });
@@ -17552,17 +17558,12 @@ async function salvaMovimentoCarta(m){
   }catch(e){ console.warn('salvaMovimentoCarta:', e); throw e; }
 }
 
-async function upsertMovimentiCarta(nuovi){
-  if(!nuovi || !nuovi.length) return;
-  // Lettura paginata (limite 1000 righe di Supabase), colonne snelle.
-  const esistenti = await sbFetchAll('movimenti_carta?select=id,data,importo,carta_ultime4,estratto,abbinata,fattura_id,fattura_label,ignorata&order=id.asc');
-  var mapEsistenti = {};
-  if(Array.isArray(esistenti)) esistenti.forEach(function(r){ mapEsistenti[r.id] = r; });
-  // v10.57.0: reimportando un estratto, un movimento già salvato si riconosce
-  // anche se il lettore ne scrive la descrizione in modo diverso (l'id contiene
-  // la descrizione): stessa data, stesso importo al centesimo, stessa carta e
-  // stesso estratto (o estratto non ancora segnato). Si riusa l'id esistente,
-  // così non nascono doppioni e restano abbinamenti e "ignorata".
+// Riconosce, tra i movimenti già salvati, quelli che sono gli stessi dei nuovi
+// (stesso id, oppure stessa data, importo al centesimo, carta ed estratto) e
+// dà ai nuovi l'id di quelli esistenti. Restituisce gli id esistenti ritrovati.
+// Una sola regola per il salvataggio e per l'anteprima della sostituzione.
+function _cartaAbbinaEsistenti(nuovi, esistenti){
+  var mapEsistenti = {}; (esistenti||[]).forEach(function(r){ mapEsistenti[r.id] = r; });
   var idNuovi = {}; nuovi.forEach(function(m){ idNuovi[m.id] = 1; });
   var presi = {};
   nuovi.forEach(function(m){ if(mapEsistenti[m.id]) presi[m.id] = 1; });
@@ -17575,6 +17576,20 @@ async function upsertMovimentiCarta(nuovi){
     });
     if(gemello){ presi[gemello.id] = 1; m.id = gemello.id; }
   });
+  return presi;
+}
+async function upsertMovimentiCarta(nuovi){
+  if(!nuovi || !nuovi.length) return;
+  // Lettura paginata (limite 1000 righe di Supabase), colonne snelle.
+  const esistenti = await sbFetchAll('movimenti_carta?select=id,data,importo,carta_ultime4,estratto,abbinata,fattura_id,fattura_label,ignorata&order=id.asc');
+  var mapEsistenti = {};
+  if(Array.isArray(esistenti)) esistenti.forEach(function(r){ mapEsistenti[r.id] = r; });
+  // v10.57.0: reimportando un estratto, un movimento già salvato si riconosce
+  // anche se il lettore ne scrive la descrizione in modo diverso (l'id contiene
+  // la descrizione): stessa data, stesso importo al centesimo, stessa carta e
+  // stesso estratto (o estratto non ancora segnato). Si riusa l'id esistente,
+  // così non nascono doppioni e restano abbinamenti e "ignorata".
+  _cartaAbbinaEsistenti(nuovi, esistenti);
   var payload = nuovi.map(function(m){
     var ex = mapEsistenti[m.id] || {};
     return {
@@ -17907,6 +17922,23 @@ function _cartaControlliImport(res){
     testo: '⚠️ L\'estratto carta non quadra.\n\n' + problemi.join('\n') + '\n\n' + dettaglio.join('\n')
   };
 }
+// Anteprima della sostituzione di un estratto già caricato (v10.58.0)
+function _cartaChiediSostituzione(P, info){
+  return new Promise(function(res){
+    var o = document.createElement('div');
+    o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px';
+    var h = '<div style="background:var(--bg);border-radius:16px;max-width:460px;width:100%;max-height:85vh;overflow:auto;padding:18px">'
+      + '<div style="font-size:16px;font-weight:700;margin-bottom:6px">🔁 Sostituisco l\'estratto di ' + esc(_impNomeMese(info.mese)) + '?</div>'
+      + '<div style="font-size:13px;line-height:1.5;margin-bottom:10px">È già caricato. Con questo PDF:<br>• <b>' + info.restano + '</b> movimenti restano uguali, con i loro collegamenti<br>• <b>' + info.nuovi + '</b> movimenti nuovi si aggiungono<br>• <b>' + P.righe.length + '</b> movimenti che non ci sono più si tolgono</div>'
+      + _impAnteprimaHtml(P)
+      + '<div style="display:flex;gap:8px"><button id="cartaSoNo" style="flex:1;padding:12px;border-radius:12px;border:1px solid var(--sep);background:var(--surface2);color:var(--ink);font-family:inherit;font-weight:600;font-size:14px">Annulla</button>'
+      + '<button id="cartaSoSi" style="flex:1;padding:12px;border-radius:12px;border:none;background:var(--blue);color:#fff;font-family:inherit;font-weight:700;font-size:14px">Sostituisci</button></div></div>';
+    o.innerHTML = h; document.body.appendChild(o);
+    function fine(v){ try{ document.body.removeChild(o); }catch(e){} res(v); }
+    o.querySelector('#cartaSoNo').onclick = function(){ fine(false); };
+    o.querySelector('#cartaSoSi').onclick = function(){ fine(true); };
+  });
+}
 // Avviso che si risolve sulla stessa schermata: prima di salvare, scelta
 // esplicita tra "Annulla" (non salva niente) e "Salva comunque".
 function _cartaChiediSalvataggio(ctrl){
@@ -17958,8 +17990,42 @@ async function onCartaPDFSelected(input){
       }
     }
 
+    // v10.58.0 — SOSTITUZIONE. Se questo estratto era già caricato e nel PDF
+    // nuovo mancano dei movimenti di allora (estratto sbagliato, riga letta
+    // male), prima si mostra cosa cambia: i movimenti uguali restano con i loro
+    // collegamenti, quelli nuovi si aggiungono, quelli che non ci sono più si
+    // tolgono staccando le fatture (che tornano com'erano). Copia nel cestino:
+    // «Ripristina» rimette l'estratto di prima.
+    var _sost = null;
+    var _giaEstr = await sbFetchAll(_cartaFiltroEstratto(_meseImport)+'&select=*');
+    if(Array.isArray(_giaEstr) && _giaEstr.length){
+      var _presi = _cartaAbbinaEsistenti(res.transazioni, _giaEstr);
+      var _vecchi = _giaEstr.filter(function(r){ return !_presi[r.id]; });
+      if(_vecchi.length){
+        if(!_accSonoAdmin()){
+          if(info) info.textContent = 'Import annullato: non è stato salvato niente.';
+          alert('L\'estratto di ' + _impNomeMese(_meseImport) + ' è già caricato con movimenti diversi. Sostituirlo è riservato all\'amministratore.');
+          return;
+        }
+        if(info) info.textContent = '⏳ Preparo la sostituzione...';
+        var _PS = await _impPrepara('carta', _vecchi);
+        var _idGia = {}; _giaEstr.forEach(function(r){ _idGia[r.id] = 1; });
+        var _aggiunti = res.transazioni.filter(function(t){ return !_idGia[t.id]; }).map(function(t){ return t.id; });
+        var _okSost = await _cartaChiediSostituzione(_PS, { mese: _meseImport, restano: Object.keys(_presi).length, nuovi: _aggiunti.length });
+        if(!_okSost){
+          if(info) info.textContent = 'Import annullato: non è stato salvato niente.';
+          return;
+        }
+        _sost = { P: _PS, aggiunti: _aggiunti };
+      }
+    }
+
     if(info) info.textContent = '⏳ Salvataggio ' + res.transazioni.length + ' transazioni su Supabase...';
     try{
+      if(_sost){
+        var _rrS = null; try{ _rrS = await sbFetch('carta_estratti_riepilogo?mese=eq.'+encodeURIComponent(_meseImport)+'&select=*'); }catch(e){}
+        await _impEsegui(_sost.P, { chiave: _meseImport, descrizione: 'Sostituzione dell\'estratto carta di ' + _impNomeMese(_meseImport), riepilogo: (_rrS && _rrS[0]) || null, aggiunti: _sost.aggiunti });
+      }
       await upsertMovimentiCarta(res.transazioni);
       // Salva anche il riepilogo dichiarato dal PDF (08/08, richiesto da
       // Valerio: prima questi due numeri si vedevano solo una volta
@@ -18028,7 +18094,7 @@ async function onCartaPDFSelected(input){
     }catch(saveErr){
       var saveMsg = 'Lette ' + res.transazioni.length + ' transazioni dal PDF ma SALVATAGGIO SU SUPABASE FALLITO: ' + (saveErr.message||saveErr);
       if(info) info.textContent = '❌ ' + saveMsg;
-      alert('⚠️ ATTENZIONE — import NON salvato\n\n' + saveMsg + '\n\nSe l\'errore parla di tabella mancante, va creata una volta sola su Supabase (chiedi a Claude lo script SQL).');
+      alert('⚠️ ATTENZIONE — import NON salvato\n\n' + saveMsg + (_sost ? '\n\nL\'estratto di prima è nel cestino: lo rimetti da «Elimina un estratto Nexi» → «Eliminati di recente» → Ripristina.' : '') + '\n\nSe l\'errore parla di tabella mancante, va creata una volta sola su Supabase (chiedi a Claude lo script SQL).');
       console.error('upsertMovimentiCarta fallito:', saveErr);
     }
   }catch(err){
@@ -18385,24 +18451,19 @@ function _apriPickerAbbinamentoCarta(idx){
 }
 
 async function _abbinaCarta(movId, fattId){
+  // v10.58.0: passa dal motore della Riconciliazione (ricvCollega), come ogni
+  // altro collegamento: salva com'era la fattura PRIMA (così staccando o
+  // eliminando l'estratto torna esattamente così), controlla la quadratura al
+  // centesimo e offre «Annulla». Prima qui c'era una strada a parte che non
+  // ricordava lo stato precedente.
   var m = _cartaMovimenti.find(function(x){ return x.id===movId; });
   var f = fatture.find(function(x){ return String(x.id)===String(fattId); });
   if(!m || !f) return;
-  m.abbinata = true;
-  m.fatturaId = f.id;
-  m.fatturaLabel = (f.fornitore||'') + ' N°' + (f.numero||'');
-  _impostaDatiRiconciliazione(f, {id:'carta:'+m.id, data:m.data, importo:m.importo, descrizione:'Carta di credito: '+m.descrizione, banca:'Nexi'}, false);
-  f.riconciliata = true;
-  if(f.stato!=='pagata'){ f.stato = 'pagata'; f.dataPagamento = m.data; }
-  _impostaPagamentoDaRiconciliazione(f, 'carta');
-  try{
-    if(typeof dbUpdate==='function') await dbUpdate(f);
-    await salvaMovimentoCarta(m);
-    toast('✓ Abbinato: '+(f.fornitore||''), {forza:true});
-  }catch(e){
-    console.warn('_abbinaCarta:', e);
-    alert('⚠️ Errore nel salvare l\'abbinamento: '+(e.message||e));
-  }
+  var bis = (typeof ricvBisogno === 'function') ? ricvBisogno(f) : 0;
+  var dovuto = bis > 0.009 ? bis : Math.abs((typeof nettoFattura === 'function' ? nettoFattura(f) : 0) || f.importo || 0);
+  var quota = Math.round(Math.min(Math.abs(+m.importo || 0), dovuto) * 100) / 100;
+  try{ await ricvCollega(ricMovKey(m.id), [{ f: f, quota: quota }]); }
+  catch(e){ console.warn('_abbinaCarta:', e); alert('⚠️ Errore nel salvare l\'abbinamento: '+(e.message||e)); }
   renderRiconciliazioneCarta();
 }
 
@@ -18903,14 +18964,16 @@ async function _apriEliminaEstrattoCarta(){
   sheet.style.cssText = 'background:var(--bg);border-radius:20px 20px 0 0;width:100%;max-width:500px;max-height:85vh;overflow-y:auto;display:flex;flex-direction:column;animation:slideUp .3s cubic-bezier(.32,.72,0,1);padding:20px';
   sheet.innerHTML =
     '<div style="font-size:17px;font-weight:700;margin-bottom:4px">🗑️ Elimina un estratto carta</div>'
-    + '<div style="font-size:12px;color:var(--ink3);margin-bottom:14px">Scegli il mese dell\'estratto, cioè quello della data scritta in alto nel PDF (es. «30 Settembre 2026» → settembre). L\'operazione non si può annullare.</div>'
+    + '<div style="font-size:12px;color:var(--ink3);margin-bottom:14px">Scegli il mese dell\'estratto, cioè quello della data scritta in alto nel PDF (es. «30 Settembre 2026» → settembre). Prima di eliminare vedi cosa cambia; dopo puoi sempre ripristinarlo.</div>'
     + '<input type="month" id="cartaDelMese" value="'+esc(meseDefault)+'" style="width:100%;padding:10px;border:1.5px solid var(--sep);border-radius:10px;font-size:14px;font-family:inherit;background:var(--surface2);margin-bottom:12px;-webkit-appearance:none">'
     + '<button id="cartaDelVerifica" onclick="_verificaEliminaEstrattoCarta()" style="width:100%;padding:12px;border:none;border-radius:10px;background:var(--blue);color:#fff;font-family:inherit;font-size:14px;font-weight:600;cursor:pointer;margin-bottom:10px">Verifica cosa verrà eliminato</button>'
     + '<div id="cartaDelRiepilogo"></div>'
+    + '<div id="cartaDelCestino"></div>'
     + '<button onclick="document.getElementById(\'cartaDelMo\').remove()" style="width:100%;padding:10px;border:1px solid var(--sep);border-radius:10px;background:transparent;color:var(--ink2);font-family:inherit;font-size:13px;cursor:pointer;margin-top:10px">Annulla</button>';
   mo.appendChild(sheet);
   mo.onclick = function(e){ if(e.target===mo) mo.remove(); };
   document.body.appendChild(mo);
+  _impRenderCestino('carta', 'cartaDelCestino');
 }
 
 // v10.57.0: si elimina un ESTRATTO, non un mese di calendario (l'estratto di
@@ -18923,87 +18986,317 @@ function _cartaFiltroEstratto(mese){
   var dopo = a + '-' + String(m).padStart(2,'0') + '-01';
   return 'movimenti_carta?or=(estratto.eq.'+mese+',and(estratto.is.null,data.gte.'+mese+'-01,data.lt.'+dopo+'))';
 }
+// ══════════════════════════════════════════════════════════════════════════
+// ELIMINARE UN'IMPORTAZIONE E TORNARE INDIETRO (v10.58.0, 09/12 — Valerio:
+// "se faccio un passo avanti ne devo poter fare uno indietro"). Un solo
+// meccanismo per carta Nexi e banca BPM:
+//  1) anteprima: quali movimenti spariscono e come torna OGNI fattura collegata
+//     (stessa funzione dello scollegamento della Riconciliazione, ricvStaccaDoc);
+//  2) prima di toccare qualcosa, una copia completa nel cestino
+//     (estratti_eliminati: movimenti, fatture com'erano, PayPal, stipendi,
+//     collegamenti) — se la copia non si salva, non si fa niente;
+//  3) si staccano i collegamenti con ricvStacca (la fattura torna com'era PRIMA
+//     del collegamento), poi si tolgono i movimenti;
+//  4) «Ripristina» rimette tutto com'era, anche giorni dopo.
+// Per i collegamenti fatti prima della v10.46.0 lo stato "di prima" non era
+// salvato nel collegamento: si ricostruisce dallo storico della fattura
+// (fatture_storico, scritto dal database), campo per campo.
+// ══════════════════════════════════════════════════════════════════════════
+function _impChiave(impronta){
+  // Chiave corta e stabile di un file importato (stesso file → stessa chiave).
+  var s = String(impronta || ''), h1 = 0x811c9dc5, h2 = 0x01000193 ^ 0x5bd1e995;
+  for(var i = 0; i < s.length; i++){
+    var c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x5bd1e995) >>> 0;
+  }
+  return 'imp_' + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+var _IMP_CAMPI = { stato: 'stato', parzPagato: 'parz_pagato', dataPagamento: 'data_pagamento', pagamento: 'pagamento', pagamentoOrigine: 'pagamento_origine', contoPagamento: 'conto_pagamento', riconciliata: 'riconciliata' };
+function _impLinkHaMov(s, mid){ return s && (String(s.movId) === String(mid) || ricMovKey(s.movId) === ricMovKey(mid)); }
+// Stato della fattura nel momento in cui è stato fatto il collegamento a "mid",
+// ricostruito dallo storico. null se lo storico non lo mostra.
+async function _impPrimaDaStorico(f, mid){
+  var righe;
+  try{ righe = await sbFetchAll('fatture_storico?fattura_id=eq.' + encodeURIComponent(f.id) + '&select=quando,modifiche&order=quando.asc'); }catch(e){ return null; }
+  if(!Array.isArray(righe) || !righe.length) return null;
+  var contiene = function(v){ if(!v) return false; if(Array.isArray(v)) return v.some(function(s){ return _impLinkHaMov(s, mid); }); return _impLinkHaMov(v, mid); };
+  var idx = -1;
+  for(var i = 0; i < righe.length && idx < 0; i++){
+    var md = righe[i].modifiche || {};
+    ['riconciliazione', 'riconciliazione_storico'].forEach(function(k){
+      if(idx < 0 && md[k] && contiene(md[k].dopo) && !contiene(md[k].prima)) idx = i;
+    });
+  }
+  if(idx < 0) return null;
+  var prima = {};
+  Object.keys(_IMP_CAMPI).forEach(function(campo){
+    var col = _IMP_CAMPI[campo], md = righe[idx].modifiche || {}, trovato = false, v;
+    if(col in md){ v = md[col].prima; trovato = true; }
+    for(var j = idx - 1; j >= 0 && !trovato; j--){ var mj = righe[j].modifiche || {}; if(col in mj){ v = mj[col].dopo; trovato = true; } }
+    for(var k = idx + 1; k < righe.length && !trovato; k++){ var mk = righe[k].modifiche || {}; if(col in mk){ v = mk[col].prima; trovato = true; } }
+    if(!trovato) v = f[campo];
+    prima[campo] = (v === undefined) ? null : v;
+  });
+  prima.riconciliata = !!prima.riconciliata; prima.parzPagato = +prima.parzPagato || 0;
+  return { prima: prima, quando: righe[idx].quando };
+}
+// Mette lo stato "di prima" sui collegamenti a "mid" che non ce l'hanno.
+function _impMettiPrima(f, mid, P){
+  if(!P) return;
+  (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []).forEach(function(s){
+    if(_impLinkHaMov(s, mid) && !s.prima){ s.prima = JSON.parse(JSON.stringify(P.prima)); if(!s.quando) s.quando = P.quando; }
+  });
+}
+function _impStatoTesto(f){
+  var st = ({ pagata: 'pagata', da_pagare: 'da pagare', parziale: 'pagata in parte', scaduta: 'scaduta' })[f.stato] || (f.stato || '—');
+  if(f.stato === 'parziale') st += ' (' + fmt(f.parzPagato || 0) + ')';
+  var pag = f.pagamento ? (MP_LABEL[f.pagamento] || String(f.pagamento).replace(/_/g, ' ')) : '';
+  if(pag && f.stato !== 'da_pagare') st += ' · ' + pag;
+  if(f.riconciliata) st += ' · collegata';
+  return st;
+}
+function _impInLista(ids){ return '(' + ids.map(function(x){ return '"' + String(x).replace(/"/g, '') + '"'; }).map(encodeURIComponent).join(',') + ')'; }
+async function _impLeggiPerId(tab, col, ids, sel){
+  var out = [];
+  for(var i = 0; i < ids.length; i += 50){
+    var r = await sbFetch(tab + '?' + col + '=in.' + _impInLista(ids.slice(i, i + 50)) + '&select=' + (sel || '*'));
+    if(Array.isArray(r)) out = out.concat(r);
+  }
+  return out;
+}
+// Prepara l'eliminazione: legge tutto ciò che è collegato e calcola l'anteprima.
+// righe = righe complete del database (select=*) dei movimenti da togliere.
+async function _impPrepara(fonte, righe){
+  var P = { fonte: fonte, righe: righe || [], fatture: [], foto: [], anteprima: [], prime: [], paypal: [], pbs: [], ecc: [], coll: [], totale: 0 };
+  var loc = fonte === 'carta' ? _cartaMovimenti : _bancaMovimenti;
+  P.righe.forEach(function(r){
+    P.totale += +r.importo || 0;
+    // ricvTrovaRaw cerca nelle copie locali: ci devono essere tutti
+    if(!loc.some(function(x){ return String(x.id) === String(r.id); })) loc.push(fonte === 'carta' ? _cartaNorm(r) : _bancaNorm(r));
+  });
+  P.totale = Math.round(P.totale * 100) / 100;
+  var copie = {};
+  for(var i = 0; i < P.righe.length; i++){
+    var key = ricMovKey(P.righe[i].id), R = ricvTrovaRaw(key); if(!R) continue;
+    var mid = fonte === 'carta' ? 'carta:' + R.m.id : String(R.m.id);
+    var docs = ricvDocsCollegati(R, key, null);
+    for(var d = 0; d < docs.length; d++){
+      var f = docs[d], fid = String(f.id);
+      if(P.fatture.indexOf(f) < 0){ P.fatture.push(f); P.foto.push(ricvFotoDoc(f)); copie[fid] = JSON.parse(JSON.stringify(f)); }
+      var link = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []).filter(function(s){ return _impLinkHaMov(s, mid); });
+      if(link.length && !link.some(function(s){ return s.prima; })){
+        var pr = await _impPrimaDaStorico(f, mid);
+        if(pr){ P.prime.push({ fid: fid, mid: mid, p: pr }); _impMettiPrima(copie[fid], mid, pr); }
+      }
+      ricvStaccaDoc(copie[fid], key, mid);
+    }
+  }
+  P.anteprima = P.fatture.map(function(f){
+    var c = copie[String(f.id)];
+    return { id: f.id, nome: (f.fornitore || '') + ' n° ' + (f.numero || '—'), prima: _impStatoTesto(f), dopo: _impStatoTesto(c) };
+  });
+  var ids = P.righe.map(function(r){ return String(r.id); });
+  var mids = P.righe.map(function(r){ return fonte === 'carta' ? 'carta:' + r.id : String(r.id); });
+  if(ids.length){
+    P.paypal = await _impLeggiPerId('paypal_transazioni', 'addebito_id', ids);
+    P.coll = (await _impLeggiPerId('ric_collegamenti', 'movimento_id', mids, 'id,stato,ambito,evento_tipo')).filter(function(c){ return c.ambito !== 'fatture' && (c.stato === 'attivo' || c.stato === 'proposto'); });
+    if(fonte === 'banca'){
+      P.pbs = await _impLeggiPerId('presenze_bonifici_stipendio', 'movimento_banca_id', ids);
+      P.ecc = await _impLeggiPerId('presenze_riconciliazione_eccezioni', 'movimento_banca_id', ids);
+    }
+  }
+  return P;
+}
+// Riquadro HTML dell'anteprima (stesso per carta e banca)
+function _impAnteprimaHtml(P){
+  var h = '<div style="background:var(--surface2);border-radius:10px;padding:12px;margin-bottom:10px">';
+  h += '<div style="font-size:13px;margin-bottom:4px">📄 Si tolgono <b>' + P.righe.length + '</b> movimenti · totale <b>' + fmt(P.totale) + '</b></div>';
+  if(P.anteprima.length){
+    h += '<div style="font-size:12px;font-weight:600;margin-top:8px">' + P.anteprima.length + (P.anteprima.length === 1 ? ' fattura torna' : ' fatture tornano') + ' com\'erano prima del collegamento:</div>';
+    h += '<div style="max-height:180px;overflow-y:auto;margin-top:4px">';
+    P.anteprima.forEach(function(a){ h += '<div style="font-size:11px;color:var(--ink2);padding:4px 0;border-top:1px solid var(--sep)"><b>' + esc(a.nome) + '</b><br>' + esc(a.prima) + ' → <b>' + esc(a.dopo) + '</b></div>'; });
+    h += '</div>';
+  } else h += '<div style="font-size:12px;color:#1a7a3a;margin-top:6px">✓ Nessuna fattura collegata.</div>';
+  var altro = [];
+  if(P.paypal.length) altro.push(P.paypal.length + ' pagamenti PayPal tornano senza addebito');
+  if(P.pbs.length) altro.push(P.pbs.length + ' bonifici stipendio si scollegano');
+  if(P.ecc.length) altro.push(P.ecc.length + ' eccezioni di Presenze si tolgono');
+  if(P.coll.length) altro.push(P.coll.length + ' altri collegamenti (commissioni, categorie) si tolgono');
+  if(altro.length) h += '<div style="font-size:12px;color:var(--ink2);margin-top:8px">' + altro.map(esc).join('<br>') + '</div>';
+  h += '<div style="font-size:12px;color:var(--ink3);margin-top:8px">Si può tornare indietro: resta una copia completa e il pulsante «Ripristina».</div></div>';
+  return h;
+}
+async function _impScriviTab(tab, righe, conflitto){
+  for(var i = 0; i < righe.length; i += 200){
+    await sbFetch(tab + (conflitto ? '?on_conflict=' + conflitto : ''), { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'resolution=merge-duplicates,return=minimal' }), body: JSON.stringify(righe.slice(i, i + 200)) });
+  }
+}
+async function _impCancellaPerId(tab, col, ids){
+  for(var i = 0; i < ids.length; i += 50) await sbFetch(tab + '?' + col + '=in.' + _impInLista(ids.slice(i, i + 50)), { method: 'DELETE', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }) });
+}
+// Stacca tutto e toglie i movimenti. Senza copia nel cestino se opz.senzaCopia.
+async function _impEsegui(P, opz){
+  opz = opz || {};
+  var tab = P.fonte === 'carta' ? 'movimenti_carta' : 'movimenti_banca';
+  var dati = { movimenti: P.righe, fatture: P.foto, prime: P.prime, paypal: P.paypal, pbs: P.pbs, ecc: P.ecc, coll: P.coll,
+    riepilogo: opz.riepilogo || null, archivio: opz.archivio || null, ritocchi: opz.ritocchi || [], aggiunti: opz.aggiunti || [] };
+  var idCestino = null;
+  if(!opz.senzaCopia){
+    var ins = await sbFetch('estratti_eliminati', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'return=representation' }), body: JSON.stringify({ fonte: P.fonte, chiave: opz.chiave || '', descrizione: opz.descrizione || '', dati: dati }) });
+    idCestino = ins && ins[0] && ins[0].id;
+    if(!idCestino) throw new Error('copia di sicurezza non salvata: non ho toccato niente');
+  }
+  var primaAnn = (typeof RICV !== 'undefined') ? RICV.annulla.length : 0;
+  try{
+    // 1) collegamenti con le fatture: stato di prima ricostruito + scollegamento vero
+    P.prime.forEach(function(x){ var f = pnF(x.fid); if(f) _impMettiPrima(f, x.mid, x.p); });
+    for(var i = 0; i < P.righe.length; i++){
+      var key = ricMovKey(P.righe[i].id), R = ricvTrovaRaw(key); if(!R) continue;
+      if(ricvDocsCollegati(R, key, null).length) await ricvStacca(key, null);
+    }
+    // 2) PayPal, stipendi, eccezioni, altri collegamenti
+    for(var p = 0; p < P.paypal.length; p++) await sbFetch('paypal_transazioni?id=eq.' + encodeURIComponent(P.paypal[p].id), { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ addebito_tipo: null, addebito_id: null, addebito_confermato: false }) });
+    if(P.pbs.length) await _impCancellaPerId('presenze_bonifici_stipendio', 'id', P.pbs.map(function(r){ return r.id; }));
+    if(P.ecc.length) await _impCancellaPerId('presenze_riconciliazione_eccezioni', 'id', P.ecc.map(function(r){ return r.id; }));
+    for(var c = 0; c < P.coll.length; c++) await sbFetch('ric_collegamenti?id=eq.' + P.coll[c].id, { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ stato: 'annullato' }) });
+    // 3) i movimenti
+    var ids = P.righe.map(function(r){ return String(r.id); });
+    if(ids.length) await _impCancellaPerId(tab, 'id', ids);
+    var via = {}; ids.forEach(function(x){ via[x] = 1; });
+    if(P.fonte === 'carta'){ _cartaMovimenti = _cartaMovimenti.filter(function(m){ return !via[String(m.id)]; }); _salvaCartaLocale(); }
+    else { _bancaMovimenti = _bancaMovimenti.filter(function(m){ return !via[String(m.id)]; }); try{ _salvaBancaLocale(); }catch(e){} }
+    // 4) ciò che è proprio dell'estratto
+    if(opz.riepilogo && opz.riepilogo.mese) await sbFetch('carta_estratti_riepilogo?mese=eq.' + encodeURIComponent(opz.riepilogo.mese), { method: 'DELETE', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }) });
+    for(var t = 0; t < (opz.ritocchi || []).length; t++){ var rt = opz.ritocchi[t]; await sbFetch('movimenti_banca?id=eq.' + encodeURIComponent(rt.id), { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ importazioni: rt.nuove, nato_da: rt.natoNuovo }) }); }
+    if(opz.archivio && opz.archivio.id) await sbFetch('estratti_archivio?id=eq.' + opz.archivio.id, { method: 'DELETE', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }) });
+  }catch(e){
+    // A metà strada: si rimette tutto com'era con la copia appena salvata.
+    try{ await _impRipristinaDati(P.fonte, dati, { muto: true }); }catch(e2){ console.error('ripristino dopo errore:', e2); }
+    if(idCestino) try{ await sbFetch('estratti_eliminati?id=eq.' + idCestino, { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ annullato_il: new Date().toISOString() }) }); }catch(e3){}
+    throw e;
+  }finally{
+    if(typeof RICV !== 'undefined') RICV.annulla.splice(primaAnn); // un solo «Ripristina» per tutto, non uno per fattura
+  }
+  if(idCestino){
+    // com'erano le fatture subito dopo: al ripristino si vede se nel frattempo sono cambiate
+    try{ dati.fatture_dopo = P.fatture.map(function(f){ return ricvFotoDoc(pnF(f.id) || f); }); await sbFetch('estratti_eliminati?id=eq.' + idCestino, { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ dati: dati }) }); }catch(e){}
+  }
+  try{ ricInvalida(); RICV.memo = null; }catch(e){}
+  return idCestino;
+}
+// Rimette tutto com'era usando la copia (dati) di un'eliminazione.
+async function _impRipristinaDati(fonte, dati, opz){
+  opz = opz || {};
+  var tab = fonte === 'carta' ? 'movimenti_carta' : 'movimenti_banca';
+  // movimenti aggiunti da una sostituzione: si tolgono (staccando i loro collegamenti)
+  if((dati.aggiunti || []).length){
+    var agg = await _impLeggiPerId(tab, 'id', dati.aggiunti);
+    if(agg.length){ var PA = await _impPrepara(fonte, agg); await _impEsegui(PA, { senzaCopia: true }); }
+  }
+  if((dati.movimenti || []).length) await _impScriviTab(tab, dati.movimenti);
+  (dati.movimenti || []).forEach(function(r){
+    var loc = fonte === 'carta' ? _cartaMovimenti : _bancaMovimenti, n = fonte === 'carta' ? _cartaNorm(r) : _bancaNorm(r);
+    var i = loc.findIndex(function(x){ return String(x.id) === String(r.id); }); if(i >= 0) loc[i] = n; else loc.push(n);
+  });
+  if(fonte === 'carta') _salvaCartaLocale(); else { try{ _salvaBancaLocale(); }catch(e){} }
+  if((dati.fatture || []).length) await ricvRipristina(dati.fatture, null);
+  if((dati.paypal || []).length) await _impScriviTab('paypal_transazioni', dati.paypal);
+  // id generato dal database (identity): si reinseriscono le stesse righe con un id nuovo
+  var senzaId = function(rr){ return rr.map(function(x){ var c = Object.assign({}, x); delete c.id; return c; }); };
+  if((dati.pbs || []).length) await sbFetch('presenze_bonifici_stipendio', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify(senzaId(dati.pbs)) });
+  if((dati.ecc || []).length) await sbFetch('presenze_riconciliazione_eccezioni', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify(senzaId(dati.ecc)) });
+  for(var c = 0; c < (dati.coll || []).length; c++) await sbFetch('ric_collegamenti?id=eq.' + dati.coll[c].id, { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ stato: dati.coll[c].stato }) });
+  if(dati.riepilogo) await _impScriviTab('carta_estratti_riepilogo', [dati.riepilogo]);
+  for(var t = 0; t < (dati.ritocchi || []).length; t++){ var rt = dati.ritocchi[t]; await sbFetch('movimenti_banca?id=eq.' + encodeURIComponent(rt.id), { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ importazioni: rt.vecchie, nato_da: rt.natoVecchio }) }); }
+  if(dati.archivio) await _impScriviTab('estratti_archivio', [dati.archivio]);
+  try{ ricInvalida(); RICV.memo = null; }catch(e){}
+}
+// Elenco «Eliminati di recente» con «Ripristina» (dentro i fogli di eliminazione)
+async function _impRenderCestino(fonte, contenitoreId){
+  var el = document.getElementById(contenitoreId); if(!el) return;
+  var r = [];
+  try{ r = await sbFetch('estratti_eliminati?fonte=eq.' + fonte + '&annullato_il=is.null&select=id,chiave,descrizione,eliminato_il&order=eliminato_il.desc&limit=10') || []; }catch(e){ el.innerHTML = ''; return; }
+  if(!r.length){ el.innerHTML = ''; return; }
+  el.innerHTML = '<div style="font-size:12px;font-weight:600;margin:12px 0 4px">↩️ Eliminati di recente</div>' + r.map(function(x){
+    return '<div style="display:flex;align-items:center;gap:8px;font-size:12px;padding:6px 0;border-top:1px solid var(--sep)"><div style="flex:1">' + esc(x.descrizione || x.chiave) + '<br><span style="color:var(--ink3)">' + esc(new Date(x.eliminato_il).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</span></div>'
+      + '<button onclick="_impRipristina(' + x.id + ',\'' + fonte + '\',\'' + contenitoreId + '\')" style="padding:7px 10px;border:none;border-radius:8px;background:var(--blue);color:#fff;font-family:inherit;font-size:12px;font-weight:600">Ripristina</button></div>';
+  }).join('');
+}
+async function _impRipristina(id, fonte, contenitoreId){
+  var r;
+  try{ r = await sbFetch('estratti_eliminati?id=eq.' + id + '&select=id,descrizione,dati,annullato_il'); r = r && r[0]; }catch(e){ alert('⚠️ ' + (e.message || e)); return; }
+  if(!r || r.annullato_il){ toast('Già ripristinato'); return; }
+  var d = r.dati || {}, avvisi = [];
+  (d.fatture_dopo || []).forEach(function(o){ var f = pnF(o.id); if(f && JSON.stringify(ricvFotoDoc(f)) !== JSON.stringify(o)) avvisi.push('• ' + (f.fornitore || '') + ' n° ' + (f.numero || '') + ' è cambiata dopo l\'eliminazione: torna com\'era PRIMA dell\'eliminazione.'); });
+  var tab = fonte === 'carta' ? 'movimenti_carta' : 'movimenti_banca';
+  var ids = (d.movimenti || []).map(function(m){ return String(m.id); }), presenti = [];
+  try{ presenti = ids.length ? await _impLeggiPerId(tab, 'id', ids, 'id') : []; }catch(e){}
+  if(presenti.length) avvisi.push('• ' + presenti.length + ' movimenti sono di nuovo presenti (reimportati): tornano come erano allora, con i loro collegamenti di allora.');
+  if((d.aggiunti || []).length) avvisi.push('• I ' + d.aggiunti.length + ' movimenti aggiunti dalla sostituzione si tolgono, staccando i loro collegamenti.');
+  if(!confirm('Ripristino «' + (r.descrizione || '') + '»: tornano ' + ids.length + ' movimenti, i loro collegamenti e le fatture com\'erano.' + (avvisi.length ? '\n\n' + avvisi.join('\n') : '') + '\n\nProcedo?')) return;
+  try{
+    await _impRipristinaDati(fonte, d);
+    await sbFetch('estratti_eliminati?id=eq.' + id, { method: 'PATCH', headers: Object.assign({}, SB_H, { 'Prefer': 'return=minimal' }), body: JSON.stringify({ annullato_il: new Date().toISOString() }) });
+    toast('↩️ Ripristinato: ' + (r.descrizione || ''), { forza: true });
+  }catch(e){ alert('⚠️ Ripristino non completato: ' + (e.message || e) + '\n\nLa copia resta nel cestino: puoi riprovare.'); }
+  if(contenitoreId) _impRenderCestino(fonte, contenitoreId);
+  try{ if(fonte === 'carta'){ renderRiconciliazioneCarta(); _renderRiepilogoStoricoCarta(); } else { renderRiconciliazione(); if(document.getElementById('esBody')) _esCarica(true).then(_esRenderArchivio); } }catch(e){}
+  try{ if(typeof renderLista === 'function') renderLista(); }catch(e){}
+}
+
+// ── Carta: elimina un estratto (v10.58.0: anteprima, collegamenti staccati
+// come nella Riconciliazione, copia nel cestino e «Ripristina») ──
+var _cartaDelPrep = null;
+function _impNomeMese(mese){ try{ return new Date(mese + '-15T12:00:00').toLocaleDateString('it-IT', { month: 'long', year: 'numeric' }); }catch(e){ return mese; } }
 async function _verificaEliminaEstrattoCarta(){
   var mese = (document.getElementById('cartaDelMese')||{}).value||'';
   var riep = document.getElementById('cartaDelRiepilogo');
   if(!mese || !riep) return;
-  riep.innerHTML = '<div style="text-align:center;padding:14px;color:var(--ink3);font-size:13px">⏳ Verifica in corso su Supabase...</div>';
-
+  _cartaDelPrep = null;
+  if(!_accSonoAdmin()){
+    riep.innerHTML = '<div style="font-size:13px;color:var(--ink2);padding:10px;background:var(--surface2);border-radius:10px">Eliminare un estratto è riservato all\'amministratore: la copia di sicurezza può contenere dati riservati.</div>';
+    return;
+  }
+  riep.innerHTML = '<div style="text-align:center;padding:14px;color:var(--ink3);font-size:13px">⏳ Preparo l\'anteprima...</div>';
   var righe;
   try{
-    righe = await sbFetchAll(_cartaFiltroEstratto(mese)+'&select=id,data,importo,descrizione,abbinata,fattura_id,fattura_label');
+    righe = await sbFetchAll(_cartaFiltroEstratto(mese)+'&select=*');
+    if(!Array.isArray(righe) || !righe.length){
+      riep.innerHTML = '<div style="text-align:center;padding:14px;color:var(--ink3);font-size:13px">Nessun movimento per l\'estratto di '+esc(_impNomeMese(mese))+'.</div>';
+      return;
+    }
+    _cartaDelPrep = await _impPrepara('carta', righe);
   }catch(e){
     riep.innerHTML = '<div style="color:var(--red);font-size:13px">Errore nella verifica: '+esc(e.message||e)+'</div>';
     return;
   }
-  if(!Array.isArray(righe) || !righe.length){
-    riep.innerHTML = '<div style="text-align:center;padding:14px;color:var(--ink3);font-size:13px">Nessuna transazione trovata per '+esc(mese)+'.</div>';
-    return;
-  }
-  var tot = righe.reduce(function(s,r){return s+(r.importo||0);},0);
-  var abbinate = righe.filter(function(r){return r.abbinata;});
-
-  var html = '<div style="background:var(--surface2);border-radius:10px;padding:12px;margin-bottom:10px">';
-  html += '<div style="font-size:13px;margin-bottom:4px">📄 <b>'+righe.length+'</b> transazioni · totale <b>'+fmt(tot)+'</b></div>';
-  if(abbinate.length){
-    html += '<div style="font-size:12px;color:#b36a00;font-weight:600;margin-top:8px">⚠️ '+abbinate.length+' sono già abbinate a una fattura — eliminandole, quelle fatture torneranno "da pagare":</div>';
-    html += '<div style="max-height:140px;overflow-y:auto;margin-top:4px">';
-    abbinate.forEach(function(r){
-      html += '<div style="font-size:11px;color:var(--ink2);padding:3px 0;border-top:1px solid var(--sep)">'+esc(r.fattura_label||'Fattura')+' · '+fmt(r.importo)+'</div>';
-    });
-    html += '</div>';
-  } else {
-    html += '<div style="font-size:12px;color:#1a7a3a;margin-top:6px">✓ Nessuna è ancora abbinata a una fattura — eliminazione pulita.</div>';
-  }
-  html += '</div>';
-  html += '<div style="font-size:12px;color:var(--ink3);margin-bottom:6px">Per confermare, scrivi il mese qui sotto esattamente come sopra (<b>'+esc(mese)+'</b>):</div>';
+  var html = _impAnteprimaHtml(_cartaDelPrep);
+  html += '<div style="font-size:12px;color:var(--ink3);margin-bottom:6px">Per confermare, scrivi il mese qui sotto esattamente così: <b>'+esc(mese)+'</b></div>';
   html += '<input type="text" id="cartaDelConferma" placeholder="es. '+esc(mese)+'" style="width:100%;padding:10px;border:1.5px solid var(--sep);border-radius:10px;font-size:14px;font-family:inherit;background:var(--surface2);margin-bottom:10px" oninput="document.getElementById(\'cartaDelBtnFinale\').disabled = (this.value.trim()!==\''+esc(mese)+'\')">';
-  html += '<button id="cartaDelBtnFinale" disabled onclick="_eliminaEstrattoCartaConfermato(\''+esc(mese)+'\')" style="width:100%;padding:12px;border:none;border-radius:10px;background:var(--red);color:#fff;font-family:inherit;font-size:14px;font-weight:600;cursor:pointer;opacity:.4">🗑️ Elimina '+righe.length+' transazioni di '+esc(mese)+'</button>';
+  html += '<button id="cartaDelBtnFinale" disabled onclick="_eliminaEstrattoCartaConfermato(\''+esc(mese)+'\')" style="width:100%;padding:12px;border:none;border-radius:10px;background:var(--red);color:#fff;font-family:inherit;font-size:14px;font-weight:600;cursor:pointer;opacity:.4">🗑️ Elimina l\'estratto di '+esc(_impNomeMese(mese))+'</button>';
   html += '<style>#cartaDelBtnFinale:not(:disabled){opacity:1 !important}</style>';
   riep.innerHTML = html;
 }
 
 async function _eliminaEstrattoCartaConfermato(mese){
   var btn = document.getElementById('cartaDelBtnFinale');
+  var P = _cartaDelPrep; if(!P) return;
   if(btn){ btn.disabled = true; btn.textContent = '⏳ Eliminazione in corso...'; }
   try{
-    var righe = await sbFetchAll(_cartaFiltroEstratto(mese)+'&select=id,fattura_id,abbinata');
-    // Prima si "sganciano" le fatture eventualmente collegate a queste
-    // transazioni — solo quelle il cui riconciliazione.movId punta esattamente
-    // a QUESTO movimento carta (mai tocca una fattura riconciliata per un altro
-    // motivo che coincide per caso sull'id).
-    var sganciate = 0;
-    for(var i=0;i<righe.length;i++){
-      var r = righe[i];
-      if(!r.abbinata || !r.fattura_id) continue;
-      var f = fatture.find(function(x){ return String(x.id)===String(r.fattura_id); });
-      if(!f) continue;
-      var chiaveAttesa = 'carta:'+r.id;
-      if(f.riconciliazione && f.riconciliazione.movId===chiaveAttesa){
-        f.riconciliata = false;
-        f.riconciliazione = null;
-        if(f.pagamento==='carta'){
-          f.stato = 'da_pagare';
-          f.dataPagamento = null;
-          f.pagamento = null;
-        }
-        if(typeof dbUpdate==='function') await dbUpdate(f);
-        sganciate++;
-      }
-    }
-    // Poi si eliminano le righe vere e proprie su Supabase
-    await sbFetch(_cartaFiltroEstratto(mese), {method:'DELETE'});
-    // E si aggiorna la copia in memoria/locale (stesso criterio del filtro)
-    var _idTolti = {}; righe.forEach(function(r){ _idTolti[r.id] = 1; });
-    _cartaMovimenti = _cartaMovimenti.filter(function(m){ return !_idTolti[m.id]; });
-    _salvaCartaLocale();
-    var mo = document.getElementById('cartaDelMo');
-    if(mo) mo.remove();
-    toast('🗑️ Estratto '+mese+' eliminato ('+righe.length+' transazioni'+(sganciate?', '+sganciate+' fatture rimesse da pagare':'')+')');
+    var rr = null; try{ rr = await sbFetch('carta_estratti_riepilogo?mese=eq.'+encodeURIComponent(mese)+'&select=*'); }catch(e){}
+    await _impEsegui(P, { chiave: mese, descrizione: 'Estratto carta di ' + _impNomeMese(mese), riepilogo: (rr && rr[0]) || null });
+    _cartaDelPrep = null;
+    var riep = document.getElementById('cartaDelRiepilogo');
+    if(riep) riep.innerHTML = '<div style="font-size:13px;color:#1a7a3a;padding:10px;background:var(--surface2);border-radius:10px">✓ Estratto eliminato: '+P.righe.length+' movimenti tolti'+(P.anteprima.length?', '+P.anteprima.length+' fatture tornate com\'erano':'')+'. Se serve, lo ripristini qui sotto. Ora puoi caricare quello giusto.</div>';
+    toast('🗑️ Estratto di '+_impNomeMese(mese)+' eliminato · si può ripristinare', { forza: true });
     renderRiconciliazioneCarta();
+    _renderRiepilogoStoricoCarta();
+    try{ if(typeof renderLista === 'function') renderLista(); }catch(e){}
+    _impRenderCestino('carta', 'cartaDelCestino');
   }catch(e){
     console.error('_eliminaEstrattoCartaConfermato:', e);
-    alert('⚠️ Errore durante l\'eliminazione: '+(e.message||e)+'\n\nControlla lo stato prima di riprovare.');
+    alert('⚠️ Eliminazione non completata: '+(e.message||e)+'\n\nHo rimesso tutto com\'era.');
     if(btn){ btn.disabled = false; btn.textContent = '🗑️ Riprova'; }
   }
 }
@@ -19602,6 +19895,9 @@ async function onBancaCSVSelected(input){
     var dateOrdinate = mov.map(m=>m.data).sort();
     var dal = dateOrdinate[0], al = dateOrdinate[dateOrdinate.length-1];
     try{ _esSalvaFile('banca', file, {dal:dal, al:al, righe:mov.length, note:'lista movimenti CSV'}); }catch(_e){}
+    // v10.58.0: chiave dell'importazione (stessa impronta dell'archivio)
+    var _impK = _impChiave(_esImpronta('banca', file, {dal:dal, al:al}));
+    sospetti.forEach(function(x){ x.importa = _impK; });
     var entrate = mov.filter(m=>m.importo>0).reduce((s,m)=>s+m.importo,0);
     var uscite = mov.filter(m=>m.importo<0).reduce((s,m)=>s+m.importo,0);
 
@@ -19612,7 +19908,9 @@ async function onBancaCSVSelected(input){
 
     if(info) info.textContent = '⏳ Salvataggio ' + movSicuri.length + ' movimenti su Supabase...';
     try{
-      if(movSicuri.length) await upsertMovimentiBanca(movSicuri);
+      if(movSicuri.length) await upsertMovimentiBanca(movSicuri, { importa: _impK });
+      // anche i movimenti già presenti riconosciuti in questo file
+      try{ await _impSegnaBanca(movSicuri.map(function(m){ return m.id; }).concat(Object.keys(_usati)), _impK); }catch(_e){ console.warn('provenienza import:', _e); }
       var _arricchitiOk = 0;
       if(arricchiti.length){
         if(info) info.textContent = '⏳ Completo la descrizione di ' + arricchiti.length + ' movimenti già presenti...';
@@ -19829,7 +20127,7 @@ function _csvDupTieniEntrambi(idx){
   window._csvDupQualcheSalvataggio = true;
   // Salvataggio vero in background — non blocca il resto della schermata,
   // ma la riga è già segnata "decisa" prima ancora che risponda Supabase.
-  upsertMovimentiBanca([s.nuovo]).then(function(){
+  upsertMovimentiBanca([s.nuovo], { importa: s.importa }).then(function(){
     _bancaMovimenti.push(s.nuovo);
     _bancaMovimenti.sort(function(a,b){ return b.data.localeCompare(a.data); });
   }).catch(function(e){
@@ -19851,6 +20149,7 @@ async function _csvDupCompleta(idx){
     (_bancaMovimenti||[]).forEach(function(m){ if(m.id === s.vecchio.id) m.descrizione = s.nuovo.descrizione; });
     try{ _salvaBancaLocale(); }catch(e){}
     window._csvDupQualcheSalvataggio = true;
+    try{ await _impSegnaBanca([s.vecchio.id], s.importa); }catch(e){}
   }catch(e){ alert('⚠️ Descrizione non salvata per "'+String(s.vecchio.descrizione).slice(0,40)+'": '+(e.message||e)); }
 }
 
@@ -19862,6 +20161,7 @@ function _csvDupIgnoraNuovo(idx){
   if(!s || s._deciso) return;
   s._deciso = true;
   _csvDupSegnaDecisa(idx, 'Ignorato');
+  _impSegnaBanca([s.vecchio && s.vecchio.id], s.importa).catch(function(){});
 }
 
 // Chiusura (manuale con "Chiudi", o automatica a scelte finite): un solo
@@ -20024,7 +20324,8 @@ async function onBancaPDFSelected(input){
     // SOLO dopo conferma reale del salvataggio (prima partiva subito dopo il parsing,
     // mascherando eventuali fallimenti silenziosi dell'upsert — vedi upsertMovimentiBanca).
     try{
-      await upsertMovimentiBanca(_bancaMovimenti);
+      var _impKp = _impChiave(_esImpronta('banca', file, {dal:_bancaMovimenti[_bancaMovimenti.length-1].data, al:_bancaMovimenti[0].data}));
+      await upsertMovimentiBanca(_bancaMovimenti, { importa: _impKp });
       // Punto 12: il saldo finale letto dal PDF (se l'estratto quadra) diventa
       // il punto di partenza della previsione — solo se è più recente di quello noto
       try{
@@ -32852,6 +33153,17 @@ function _esUltimo(tipo){
 }
 
 // ── Salvataggio del file originale ───────────────────────────────
+// Segna l'importazione "chiave" su movimenti banca già presenti nel file.
+async function _impSegnaBanca(ids, chiave){
+  ids = (ids || []).filter(Boolean).map(String); if(!ids.length || !chiave) return;
+  for(var i = 0; i < ids.length; i += 500) await sbFetch('rpc/movimenti_banca_segna_import', { method: 'POST', body: JSON.stringify({ p_ids: ids.slice(i, i + 500), p_chiave: chiave }) });
+}
+// Impronta di un file importato: la stessa per l'archivio e per la provenienza
+// dei movimenti banca (_impChiave(impronta) = chiave dell'importazione).
+function _esImpronta(tipo, file, meta){
+  meta = meta || {};
+  return tipo+'|'+((file&&file.name)||meta.nome||'')+'|'+((file&&file.size)||0)+'|'+(meta.dal||'')+'|'+(meta.al||'');
+}
 async function _esSalvaFile(tipo, file, meta){
   meta = meta || {};
   var riga = {
@@ -32865,7 +33177,7 @@ async function _esSalvaFile(tipo, file, meta){
     righe: meta.righe != null ? meta.righe : null,
     note: meta.note || null,
     importato_da: (typeof _authSess!=='undefined' && _authSess && _authSess.user) ? _authSess.user.id : null,
-    impronta: tipo+'|'+((file&&file.name)||meta.nome||'')+'|'+((file&&file.size)||0)+'|'+(meta.dal||'')+'|'+(meta.al||'')
+    impronta: _esImpronta(tipo, file, meta)
   };
   // 1) file originale nell'archivio (se fallisce, la traccia si salva lo stesso)
   if(file){
@@ -32969,12 +33281,73 @@ function _esRenderArchivio(){
           (r.storage_path
             ? '<button class="es-dl" data-id="'+esc(String(r.id))+'" onclick="_esScarica(this.dataset.id)">⬇️ Scarica</button>'
             : '<em class="es-nofile">solo scheda</em>')+
+          (r.tipo==='banca' && _accSonoAdmin() ? '<button class="es-dl" data-id="'+esc(String(r.id))+'" onclick="_impApriEliminaBanca(this.dataset.id)">🗑️ Togli</button>' : '')+
         '</div>';
       }).join('')+'</div>';
     }
   });
   h+='<div class="es-nota">Il file originale resta conservato su Supabase: serve al commercialista e in caso di controlli. Gli estratti importati prima di oggi hanno la scheda ma non il file.</div>';
+  h+='<div id="esCestinoBanca"></div>';
   b.innerHTML=h;
+  if(_accSonoAdmin()) _impRenderCestino('banca', 'esCestinoBanca');
+}
+
+// ── Banca: togliere un'importazione sbagliata (v10.58.0) ──
+// Ogni movimento banca sa da quali file arriva (importazioni) e quale l'ha
+// creato (nato_da). Togliendo un file si eliminano SOLO i movimenti creati da
+// lui e non presenti in nessun altro file ancora in archivio; gli altri
+// restano. I movimenti della sincronizzazione automatica e quelli importati
+// prima del 09/12/2026 (provenienza sconosciuta) non si toccano mai.
+// Divide i movimenti di un file: da togliere (creati da lui e in nessun altro
+// file ancora in archivio) e da ritoccare (restano, perde solo il segno del file).
+function _impBancaDividi(righe, key, attivi){
+  var togli = [], ritocchi = [];
+  (righe||[]).forEach(function(m){
+    var imp = m.importazioni || [], senza = imp.filter(function(k){ return k!==key; }), altre = senza.filter(function(k){ return attivi[k]; });
+    if(m.nato_da===key && !altre.length) togli.push(m);
+    else ritocchi.push({ id: m.id, vecchie: imp, natoVecchio: m.nato_da || null, nuove: senza, natoNuovo: m.nato_da===key ? (altre[0] || null) : (m.nato_da || null) });
+  });
+  return { togli: togli, ritocchi: ritocchi };
+}
+var _impBancaPrep = null;
+async function _impApriEliminaBanca(id){
+  if(!_accSonoAdmin()){ alert('Togliere un\'importazione è riservato all\'amministratore.'); return; }
+  var r = (_esRighe||[]).find(function(x){ return String(x.id)===String(id); }); if(!r) return;
+  var key = _impChiave(r.impronta);
+  var o = document.createElement('div'); o.id = 'impBancaMo';
+  o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px';
+  o.innerHTML = '<div style="background:var(--bg);border-radius:16px;max-width:460px;width:100%;max-height:85vh;overflow:auto;padding:18px"><div style="font-size:16px;font-weight:700;margin-bottom:4px">🗑️ Togli un\'importazione banca</div><div style="font-size:12px;color:var(--ink3);margin-bottom:10px">'+esc(r.file_name||'')+'</div><div id="impBancaBody"><div style="text-align:center;padding:14px;color:var(--ink3);font-size:13px">⏳ Preparo l\'anteprima...</div></div><button onclick="document.getElementById(\'impBancaMo\').remove()" style="width:100%;margin-top:10px;padding:10px;border:1px solid var(--sep);border-radius:10px;background:transparent;color:var(--ink2);font-family:inherit;font-size:13px">Chiudi</button></div>';
+  document.body.appendChild(o);
+  var body = document.getElementById('impBancaBody');
+  try{
+    var righe = await sbFetchAll('movimenti_banca?or=(nato_da.eq.'+key+',importazioni.cs.{'+key+'})&select=*');
+    var attivi = {}; (_esRighe||[]).forEach(function(x){ if(String(x.id)!==String(r.id) && x.impronta) attivi[_impChiave(x.impronta)] = 1; });
+    var div = _impBancaDividi(righe, key, attivi), togli = div.togli, ritocchi = div.ritocchi;
+    _impBancaPrep = { P: await _impPrepara('banca', togli), ritocchi: ritocchi, archivio: r, key: key };
+    var h = '';
+    if(!righe.length) h += '<div style="font-size:13px;line-height:1.5;padding:10px;background:var(--surface2);border-radius:10px;margin-bottom:10px">Di questo file l\'app non sa quali movimenti ha creato: è stato importato prima del 09/12/2026, oppure i suoi movimenti c\'erano già tutti. Per sicurezza i movimenti non si toccano: si toglie solo la scheda dall\'archivio.</div>';
+    else h += _impAnteprimaHtml(_impBancaPrep.P);
+    if(ritocchi.length) h += '<div style="font-size:12px;color:var(--ink2);margin-bottom:10px">'+ritocchi.length+' movimenti di questo file restano, perché sono anche in altri file o c\'erano già.</div>';
+    h += '<button id="impBancaOk" onclick="_impEliminaBancaConfermato()" style="width:100%;padding:12px;border:none;border-radius:10px;background:var(--red);color:#fff;font-family:inherit;font-size:14px;font-weight:600">'+(togli.length ? '🗑️ Togli questa importazione' : '🗑️ Togli la scheda')+'</button>';
+    body.innerHTML = h;
+  }catch(e){ body.innerHTML = '<div style="color:var(--red);font-size:13px">Errore nella verifica: '+esc(e.message||e)+'</div>'; }
+}
+async function _impEliminaBancaConfermato(){
+  var X = _impBancaPrep; if(!X) return;
+  var btn = document.getElementById('impBancaOk'); if(btn){ btn.disabled = true; btn.textContent = '⏳ In corso...'; }
+  var r = X.archivio, per = (r.periodo_da && r.periodo_a) ? (_anData(r.periodo_da)+' → '+_anData(r.periodo_a)) : '';
+  try{
+    await _impEsegui(X.P, { chiave: X.key, descrizione: 'Importazione banca '+(r.file_name||'')+(per?' ('+per+')':''), ritocchi: X.ritocchi, archivio: r });
+    _impBancaPrep = null;
+    var mo = document.getElementById('impBancaMo'); if(mo) mo.remove();
+    toast('🗑️ Importazione tolta: '+X.P.righe.length+' movimenti · si può ripristinare dall\'Archivio estratti', { forza: true });
+    try{ renderRiconciliazione(); }catch(e){}
+    try{ if(typeof renderLista === 'function') renderLista(); }catch(e){}
+    _esCarica(true).then(_esRenderArchivio);
+  }catch(e){
+    alert('⚠️ Non completato: '+(e.message||e)+'\n\nHo rimesso tutto com\'era.');
+    if(btn){ btn.disabled = false; btn.textContent = '🗑️ Riprova'; }
+  }
 }
 
 // ── Promemoria mensile ───────────────────────────────────────────
@@ -38676,35 +39049,47 @@ async function ricvRifiuta(key, i){
 async function ricvScollega(key, fid){
   var R = ricvTrovaRaw(key); if(!R) return;
   var mid = R.fonte === 'carta' ? 'carta:' + R.m.id : String(R.m.id);
-  var docs = (fatture || []).filter(function(f){ if(fid != null && String(f.id) !== String(fid)) return false; var v = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []); return v.some(function(s){ return s && (String(s.movId) === mid || ricMovKey(s.movId) === key); }); });
-  if(R.m.fatturaId != null && (fid == null || String(R.m.fatturaId) === String(fid))){ var fx = pnF(R.m.fatturaId); if(fx && docs.indexOf(fx) < 0) docs.push(fx); }
+  var docs = ricvDocsCollegati(R, key, fid);
   if(!confirm('Scollego il movimento da ' + (docs.length === 1 ? (docs[0].fornitore || '') + ' n° ' + (docs[0].numero || '') : docs.length + ' documenti') + '?\n\nSi può annullare.')) return;
   try{ await ricvStacca(key, fid); }catch(e){ toast('❌ Non salvato: ' + (e.message || e), { forza: true }); return; }
   toast('↩️ Scollegato', { forza: true });
   ricvRidisegna(); if(document.getElementById('ricvMov')) ricvApri(key);
 }
+// v10.58.0: le fatture collegate a un movimento (una sola regola per scollega,
+// stacca e anteprima dell'eliminazione di un estratto).
+function ricvDocsCollegati(R, key, fid){
+  var mid = R.fonte === 'carta' ? 'carta:' + R.m.id : String(R.m.id);
+  var docs = (fatture || []).filter(function(f){ if(fid != null && String(f.id) !== String(fid)) return false; var v = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []); return v.some(function(s){ return s && (String(s.movId) === mid || ricMovKey(s.movId) === key); }); });
+  if(R.m.fatturaId != null && (fid == null || String(R.m.fatturaId) === String(fid))){ var fx = pnF(R.m.fatturaId); if(fx && docs.indexOf(fx) < 0) docs.push(fx); }
+  return docs;
+}
+// v10.58.0: il lavoro su UNA fattura dello scollegamento, senza salvare niente.
+// Lo usa ricvStacca e lo usa l'anteprima dell'eliminazione di un estratto
+// (su una copia della fattura): stessa logica, stesso risultato.
+function ricvStaccaDoc(f, key, mid){
+  // v10.46.0: lo stato di prima salvato nel collegamento (il più vecchio tra quelli tolti)
+  var _tolti = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []).filter(function(s){ return s && (String(s.movId) === mid || ricMovKey(s.movId) === key); });
+  var _primaT = null; _tolti.forEach(function(s){ if(s.prima && (!_primaT || String(s.quando || '') < String(_primaT.q || ''))) _primaT = { p: s.prima, q: s.quando || '' }; });
+  f.riconciliazioneStorico = (f.riconciliazioneStorico || []).filter(function(s){ return !s || (String(s.movId) !== mid && ricMovKey(s.movId) !== key); });
+  if(f.riconciliazione && (String(f.riconciliazione.movId) === mid || ricMovKey(f.riconciliazione.movId) === key)) f.riconciliazione = f.riconciliazioneStorico.length ? Object.assign({}, f.riconciliazioneStorico[f.riconciliazioneStorico.length - 1]) : null;
+  if(f.tipo !== 'nota_credito'){
+    var r = _anStatoDopoStacco(f);
+    if(!f.riconciliazione && _primaT){ var pp = _primaT.p; f.riconciliata = !!pp.riconciliata; f.stato = pp.stato || f.stato; f.parzPagato = +pp.parzPagato || 0; f.dataPagamento = pp.dataPagamento || ''; f.pagamento = pp.pagamento || f.pagamento; f.pagamentoOrigine = pp.pagamentoOrigine || ''; f.contoPagamento = pp.contoPagamento || ''; }
+    else if(!f.riconciliazione){ f.riconciliata = false; if(f.pagamentoOrigine === 'riconciliazione' || f.pagamentoOrigine === 'banca' || /^(bonifico|assegno|sdd|rid|carta)$/.test(f.pagamento || '')){ f.stato = 'da_pagare'; f.parzPagato = 0; f.dataPagamento = ''; } }
+    else { f.stato = r.stato; f.parzPagato = r.pagato; }
+  } else f.riconciliata = !!(f.riconciliazione && f.riconciliazione.movId);
+  ricvLiberaDichiarazioni(f, key);
+}
 // il lavoro vero dello scollegamento, senza domande (usato anche per spostare una nota di credito)
 async function ricvStacca(key, fid){
   var R = ricvTrovaRaw(key); if(!R) throw new Error('movimento non trovato');
   var mid = R.fonte === 'carta' ? 'carta:' + R.m.id : String(R.m.id);
-  var docs = (fatture || []).filter(function(f){ if(fid != null && String(f.id) !== String(fid)) return false; var v = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []); return v.some(function(s){ return s && (String(s.movId) === mid || ricMovKey(s.movId) === key); }); });
-  if(R.m.fatturaId != null && (fid == null || String(R.m.fatturaId) === String(fid))){ var fx = pnF(R.m.fatturaId); if(fx && docs.indexOf(fx) < 0) docs.push(fx); }
+  var docs = ricvDocsCollegati(R, key, fid);
   var fd = docs.map(ricvFotoDoc), fm = ricvFotoMov(R);
   try{
     for(var i = 0; i < docs.length; i++){
       var f = docs[i];
-      // v10.46.0: lo stato di prima salvato nel collegamento (il più vecchio tra quelli tolti)
-      var _tolti = (f.riconciliazioneStorico || []).concat(f.riconciliazione ? [f.riconciliazione] : []).filter(function(s){ return s && (String(s.movId) === mid || ricMovKey(s.movId) === key); });
-      var _primaT = null; _tolti.forEach(function(s){ if(s.prima && (!_primaT || String(s.quando || '') < String(_primaT.q || ''))) _primaT = { p: s.prima, q: s.quando || '' }; });
-      f.riconciliazioneStorico = (f.riconciliazioneStorico || []).filter(function(s){ return !s || (String(s.movId) !== mid && ricMovKey(s.movId) !== key); });
-      if(f.riconciliazione && (String(f.riconciliazione.movId) === mid || ricMovKey(f.riconciliazione.movId) === key)) f.riconciliazione = f.riconciliazioneStorico.length ? Object.assign({}, f.riconciliazioneStorico[f.riconciliazioneStorico.length - 1]) : null;
-      if(f.tipo !== 'nota_credito'){
-        var r = _anStatoDopoStacco(f);
-        if(!f.riconciliazione && _primaT){ var pp = _primaT.p; f.riconciliata = !!pp.riconciliata; f.stato = pp.stato || f.stato; f.parzPagato = +pp.parzPagato || 0; f.dataPagamento = pp.dataPagamento || ''; f.pagamento = pp.pagamento || f.pagamento; f.pagamentoOrigine = pp.pagamentoOrigine || ''; f.contoPagamento = pp.contoPagamento || ''; }
-        else if(!f.riconciliazione){ f.riconciliata = false; if(f.pagamentoOrigine === 'riconciliazione' || f.pagamentoOrigine === 'banca' || /^(bonifico|assegno|sdd|rid|carta)$/.test(f.pagamento || '')){ f.stato = 'da_pagare'; f.parzPagato = 0; f.dataPagamento = ''; } }
-        else { f.stato = r.stato; f.parzPagato = r.pagato; }
-      } else f.riconciliata = !!(f.riconciliazione && f.riconciliazione.movId);
-      ricvLiberaDichiarazioni(f, key);
+      ricvStaccaDoc(f, key, mid);
       await dbUpdate(f);
     }
     var altri = (fatture || []).filter(function(f){ if(docs.indexOf(f) >= 0) return false; return f.riconciliazione && (String(f.riconciliazione.movId) === mid || ricMovKey(f.riconciliazione.movId) === key); });
