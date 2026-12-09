@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.59.1</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.59.2</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -10541,14 +10541,18 @@ async function apriCestino(){
   mo.onclick = e=>{ if(e.target===mo) mo.remove(); };
   document.body.appendChild(mo);
 
-  function _rigaCestino(icona, titolo, sottotitolo, giorniRimasti, onRipristina){
+  function _rigaCestino(icona, titolo, sottotitolo, giorniRimasti, onRipristina, extra){
+    extra = extra || {};
     const row = document.createElement('div');
     row.style.cssText = 'padding:11px 12px;border-radius:10px;margin-bottom:6px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:8px';
-    row.innerHTML = '<div style="flex:1;min-width:0">'
+    row.innerHTML = '<div style="flex:1;min-width:0'+(extra.onVedi?';cursor:pointer':'')+'">'
       + '<div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+icona+' '+esc(titolo)+'</div>'
       + '<div style="font-size:12px;color:var(--ink3)">'+esc(sottotitolo)+'</div>'
-      + '<div style="font-size:11px;color:'+(giorniRimasti<=3?'var(--red)':'var(--ink3)')+';margin-top:2px">'+(giorniRimasti>0?giorniRimasti+' giorni prima della cancellazione definitiva':'in cancellazione a breve')+'</div>'
+      + (extra.avviso ? '<div style="font-size:12px;color:#b36a00;font-weight:600;margin-top:3px">'+esc(extra.avviso)+'</div>' : '')
+      + '<div style="font-size:11px;color:'+(giorniRimasti<=3?'var(--red)':'var(--ink3)')+';margin-top:2px">'+(extra.eliminata?'Eliminata il '+esc(extra.eliminata)+' · ':'')+(giorniRimasti>0?giorniRimasti+' giorni prima della cancellazione definitiva':'in cancellazione a breve')+'</div>'
+      + (extra.onVedi ? '<div style="font-size:12px;color:var(--blue);font-weight:600;margin-top:4px">Tocca per vederla ›</div>' : '')
       + '</div>';
+    if(extra.onVedi) row.firstChild.onclick = extra.onVedi;
     const btn = document.createElement('button');
     btn.textContent = '↩️ Ripristina';
     btn.style.cssText = 'flex-shrink:0;padding:8px 14px;border:none;border-radius:8px;background:var(--blue);color:#fff;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer';
@@ -10578,7 +10582,9 @@ async function apriCestino(){
 
     (rowsFatt||[]).forEach(r=>{
       const f = dbToApp(r);
-      lista.appendChild(_rigaCestino('📄', f.fornitore||'', 'N° '+(f.numero||'—')+' · '+fmt(f.importo||0), _giorniRimasti(r.deleted_at), ()=>_ripristinaDalCestino(f.id)));
+      const orig = _cestinoOriginale(f);
+      lista.appendChild(_rigaCestino('📄', f.fornitore||'', 'N° '+(f.numero||'—')+(f.data?' del '+_cestinoData(f.data):'')+' · '+fmt(f.importo||0), _giorniRimasti(r.deleted_at), ()=>_ripristinaDalCestino(f.id),
+        { eliminata: _cestinoData(r.deleted_at), avviso: orig ? '⚠️ Doppione: la n° '+(orig.numero||'')+' è ancora nel registro' : '', onVedi: ()=>_cestinoVedi(f, r.deleted_at) }));
     });
     (rowsChiu||[]).forEach(r=>{
       const df = r.data ? new Date(r.data+'T12:00:00').toLocaleDateString('it-IT',{day:'2-digit',month:'short',year:'numeric'}) : '';
@@ -10594,6 +10600,57 @@ async function apriCestino(){
   }
 }
 
+// ── CESTINO: vedere una fattura prima di decidere (v10.59.2, Valerio: "se non vedo
+// la fattura come faccio a capire se ripristinarla") ──
+function _cestinoData(d){ d = String(d||'').slice(0,10); return d ? d.slice(8,10)+'/'+d.slice(5,7)+'/'+d.slice(0,4) : ''; }
+// Una fattura uguale ancora nel registro: stessa partita IVA e stesso numero (riferimenti
+// verificabili, mai il solo nome del fornitore). Senza partita IVA non si dice niente.
+function _cestinoOriginale(f){
+  var n = function(x){ return String(x||'').toUpperCase().replace(/[^A-Z0-9]/g,''); };
+  var piva = n(f.piva).replace(/^IT/,''), num = n(f.numero);
+  if(!piva || !num) return null;
+  return (fatture||[]).find(function(x){ return !x.deletedAt && String(x.id)!==String(f.id) && n(x.piva).replace(/^IT/,'')===piva && (n(x.numero)===num || n(x.fattNum)===num); }) || null;
+}
+async function _cestinoVedi(f, eliminataIl){
+  var mo = pnFoglio('cestinoVedi', { titolo: (f.fornitore||'Fattura'), sotto: 'nel cestino · eliminata il '+_cestinoData(eliminataIl), z: 950, alto: true });
+  var bd = mo.querySelector('.pn-sh-bd');
+  var orig = _cestinoOriginale(f);
+  var riga = function(k, v){ return v ? '<div style="display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid var(--sep);font-size:13px"><span style="color:var(--ink3)">'+k+'</span><b style="text-align:right">'+v+'</b></div>' : ''; };
+  var stato = ({ pagata:'pagata', da_pagare:'da pagare', parziale:'pagata in parte', scaduta:'scaduta' })[f.stato] || (f.stato||'');
+  var h = '';
+  if(orig) h += '<div style="background:#fff4e5;color:#7a4b00;border-radius:12px;padding:10px 12px;font-size:13px;margin-bottom:10px"><b>È un doppione.</b> Nel registro c\'è ancora la n° '+esc(orig.numero||'')+' di '+esc(orig.fornitore||'')+' (stessa partita IVA e stesso numero): di solito non va ripristinata.'
+    + '<button class="btn" style="width:100%;margin-top:8px;padding:10px;background:#fff;color:#7a4b00" onclick="pnChiudi(\'cestinoVedi\');var m=document.getElementById(\'cestinoMo\');if(m)m.remove();apriScheda('+JSON.stringify(orig.id)+')">Apri quella nel registro</button></div>';
+  h += '<div style="background:var(--surface);border-radius:12px;padding:4px 12px 8px;margin-bottom:10px">'
+    + riga('Numero', esc(f.numero||'—')) + riga('Data', _cestinoData(f.data)) + riga('Scadenza', _cestinoData(f.scadenza))
+    + riga('Importo', fmt(f.importo||0)) + riga('Imponibile', f.totaleImponibile!=null ? fmt(f.totaleImponibile) : '') + riga('IVA', f.totaleImposta!=null ? fmt(f.totaleImposta) : '')
+    + riga('Stato', esc(stato)) + riga('Pagamento', esc(f.pagamento ? (MP_LABEL[f.pagamento] || f.pagamento) : ''))
+    + riga('Collegata a', f.riconciliazione && f.riconciliazione.movId ? esc((f.riconciliazione.descrizione||'movimento')+' · '+_cestinoData(f.riconciliazione.data)) : '')
+    + riga('Partita IVA', esc(f.piva||'')) + riga('Note', esc(String(f.note||'').trim().slice(0,200)))
+    + '</div>';
+  h += '<div id="cestinoVediRighe" style="font-size:12px;color:var(--ink3);margin-bottom:10px">Carico le righe della fattura…</div>';
+  h += '<div style="display:flex;gap:8px">'
+    + '<button class="btn" style="flex:1;padding:12px;background:var(--surface2);color:var(--ink)" onclick="_cestinoVediXml('+JSON.stringify(f.id)+')">📄 Vedi XML / PDF</button>'
+    + '<button class="btn btn-p" style="flex:1;padding:12px" onclick="pnChiudi(\'cestinoVedi\');_ripristinaDalCestino('+JSON.stringify(f.id)+')">↩️ Ripristina</button></div>';
+  bd.innerHTML = h;
+  _cestinoVedi._f = f;
+  try{
+    var rr = await sbFetch('fatture_righe?fattura_id=eq.'+encodeURIComponent(f.id)+'&select=posizione,descrizione,quantita,unita,prezzo_unitario,prezzo_totale&order=posizione.asc&limit=200') || [];
+    var el = document.getElementById('cestinoVediRighe'); if(!el) return;
+    el.innerHTML = rr.length ? '<div style="font-weight:600;color:var(--ink2);margin-bottom:4px">Righe ('+rr.length+')</div><div style="background:var(--surface);border-radius:12px;padding:2px 12px">'
+      + rr.map(function(x){ return '<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--sep);color:var(--ink)"><span>'+esc(x.descrizione||'')+(x.quantita!=null?' <span style="color:var(--ink3)">× '+String(x.quantita).replace('.',',')+(x.unita?' '+esc(x.unita):'')+'</span>':'')+'</span><b style="white-space:nowrap">'+fmt(x.prezzo_totale||0)+'</b></div>'; }).join('') + '</div>'
+      : 'Nessuna riga salvata per questa fattura.';
+  }catch(e){ var el2 = document.getElementById('cestinoVediRighe'); if(el2) el2.textContent = 'Righe non disponibili.'; }
+}
+// Il visualizzatore cerca la fattura tra quelle del registro: la si affianca solo
+// per il tempo dell'apertura, poi si toglie (non entra mai nei conti).
+async function _cestinoVediXml(id){
+  var f = _cestinoVedi._f; if(!f || String(f.id)!==String(id)) return;
+  var gia = fatture.some(function(x){ return String(x.id)===String(id); });
+  if(!gia) fatture.push(f);
+  try{ await aprifatturaAllegata(f.id); }
+  catch(e){ toast('Allegato non disponibile'); }
+  finally{ if(!gia){ var i = fatture.indexOf(f); if(i>=0) fatture.splice(i,1); } }
+}
 async function _ripristinaChiusuraCestino(id){
   try{
     await sbFetch('chiusure_giornaliere?id=eq.'+id, {method:'PATCH', headers:{...SB_H,'Prefer':'return=minimal'}, body:JSON.stringify({deleted_at:null})});
@@ -29246,7 +29303,7 @@ async function _rsRender(body){
 // sostituisce dopo averlo rigenerato su BotFather. Solo scrittura: l'app non lo legge e non lo mostra mai.
 function _rsTokenHtml(){
   return '<details class="ct-storia" style="margin-top:16px"><summary>🔐 Bot Telegram: cambia il token</summary>' +
-    '<div style="font-size:13px;line-height:1.45;color:var(--ink2);margin:8px 0">Serve solo se rigeneri il token del bot che manda il riepilogo e il promemoria degli estratti.<br>' +
+    '<div style="font-size:13px;line-height:1.45;color:var(--ink2);margin:8px 0">Serve solo se rigeneri il token del bot che manda il riepilogo, il promemoria degli estratti e i messaggi di Richieste (è lo stesso bot: si aggiornano insieme).<br>' +
     '1. In Telegram apri <b>@BotFather</b> e scrivi <b>/revoke</b><br>2. Scegli il bot del riepilogo e copia il token nuovo<br>3. Incollalo qui sotto e tocca Salva<br>' +
     'Il vecchio token smette subito di funzionare: finché non salvi qui quello nuovo, i messaggi non partono.</div>' +
     '<input id="rsToken" class="rc-inp ct-inp" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="123456789:AA…">' +
