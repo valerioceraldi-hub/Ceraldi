@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.58.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.59.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -38393,6 +38393,26 @@ function ricvGiorni(a, b){ return Math.round((new Date(String(b).slice(0, 10) + 
 function ricvPiuGiorni(d, n){ var x = new Date(String(d).slice(0, 10) + 'T12:00:00'); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); }
 
 /* ══ MOTORE DI ABBINAMENTO: le proposte per un movimento in uscita ══ */
+// v10.59.0 — QUANDO DOVEVA ESSERE PAGATA. Un solo calcolo per la fattura
+// singola e per i gruppi di fatture (prima i gruppi lo ignoravano: per un SDD
+// ALD da 977,24 € del 01/12 venivano proposte una fattura con scadenza 01/12 e
+// una con scadenza 04/01/2027, invece delle due che scadevano proprio il 01/12,
+// perché tra due importi uguali vinceva la fattura emessa più di recente).
+// La scadenza scritta in fattura vince sempre; se manca, la regola del contratto.
+function ricvPuntiTempo(f, M, tipo, conRata){
+  var out = { punti: 0, motivi: [], esatta: false };
+  var scadF = /^\d{4}-\d{2}-\d{2}/.test(String(f.scadenza || '')) ? String(f.scadenza).slice(0, 10) : '';
+  if(scadF && !conRata){
+    var dsc = Math.abs(ricvGiorni(scadF, M.data));
+    if(dsc <= 6){ out.punti = 20; out.esatta = true; out.motivi.push('Pagato alla scadenza scritta in fattura (' + ricGg(scadF) + ')'); }
+    else if(tipo === 'sdd' && dsc > 20){ out.punti = -20; out.motivi.push('In fattura la scadenza è il ' + ricGg(scadF)); }
+  } else if(tipo === 'sdd' && typeof _regolaAddebito === 'function' && _regolaAddebito(f.fornitore)){
+    var regola = _regolaAddebito(f.fornitore), attesa = _dataAddebitoAttesa(f.fornitore, f.numero, f.data);
+    if(_addebitoCoerente(f.fornitore, f.numero, f.data, M.data)){ out.punti = 15; out.motivi.push('Addebito nel mese previsto per ' + regola.nome + ' (' + ricGg(attesa) + ')'); }
+    else { out.punti = -15; out.motivi.push('Per ' + regola.nome + ' l\'addebito di questa fattura era atteso il ' + ricGg(attesa)); }
+  }
+  return out;
+}
 function ricvProposte(M, idx, ctx){
   if(!(M.importo < 0)) return [];
   var I = ricvImpara(idx), ap = ricvAperti(idx), A = RIC.ARROT, imp = ricR2(Math.abs(M.importo)), d = M.descrizione, tipo = ricvTipo(M);
@@ -38449,16 +38469,8 @@ function ricvProposte(M, idx, ctx){
     var tip = I.ritardi[fk], scarto = Math.abs(gg - (tip != null ? tip : 20));
     if(tipo === 'sdd' && ggDoc < -1 && !(tip != null && tip < 0 && ggDoc >= tip - 10)) return;   // un addebito non arriva prima della fattura (salvo fornitori che addebitano prima)
     // data di pagamento scritta in fattura (vince sempre); se manca, la regola del contratto
-    var scadF = /^\d{4}-\d{2}-\d{2}/.test(String(f.scadenza || '')) ? String(f.scadenza).slice(0, 10) : '';
-    if(scadF && !rata){
-      var dsc = Math.abs(ricvGiorni(scadF, M.data));
-      if(dsc <= 6){ punti += 20; motivi.push('Pagato alla scadenza scritta in fattura (' + ricGg(scadF) + ')'); }
-      else if(tipo === 'sdd' && dsc > 20){ punti -= 20; motivi.push('In fattura la scadenza è il ' + ricGg(scadF)); }
-    } else if(tipo === 'sdd' && typeof _regolaAddebito === 'function' && _regolaAddebito(f.fornitore)){
-      var regola = _regolaAddebito(f.fornitore), attesa = _dataAddebitoAttesa(f.fornitore, f.numero, f.data);
-      if(_addebitoCoerente(f.fornitore, f.numero, f.data, M.data)){ punti += 15; motivi.push('Addebito nel mese previsto per ' + regola.nome + ' (' + ricGg(attesa) + ')'); }
-      else { punti -= 15; motivi.push('Per ' + regola.nome + ' l\'addebito di questa fattura era atteso il ' + ricGg(attesa)); }
-    }
+    var _tp = ricvPuntiTempo(f, M, tipo, !!rata);
+    punti += _tp.punti; motivi.push.apply(motivi, _tp.motivi);
     if(ggDoc < -30 && !cit) return;                                   // fattura emessa molto dopo il pagamento: non è lei
     if(ggDoc < -3){ punti -= 15; motivi.push('Pagata ' + (-ggDoc) + ' giorni prima della data della fattura (anticipo?)'); }
     if(tip != null){ if(scarto <= 10){ punti += 15 - scarto; motivi.push('Pagata nei tempi soliti del fornitore (' + (tip <= 0 ? 'alla scadenza' : 'circa ' + tip + ' giorni') + ')'); } else if(scarto > 45) punti -= 10; }
@@ -38477,7 +38489,7 @@ function ricvProposte(M, idx, ctx){
       if(nc ? !(ap.nc[fid] && citati[fid]) : !(ap.bis[fid] || (ap.dich[fid] && ap.dich[fid].length === 1))) return false;       // note di credito solo se citate
       if(rifiutata(fid)) return false;
       var dd = String(f.data || '').slice(0, 10); return citati[fid] || (dd && dd <= dMax && dd >= dMin);
-    }).map(function(f){ var fid = String(f.id), solo = f.tipo !== 'nota_credito' && !ap.bis[fid]; return { f: f, v: f.tipo === 'nota_credito' ? -ap.nc[fid] : (solo ? ricR2(Math.abs(+ap.dich[fid][0].v.importo)) : ap.bis[fid]), dich: solo, cit: !!citati[fid] }; })
+    }).map(function(f){ var fid = String(f.id), solo = f.tipo !== 'nota_credito' && !ap.bis[fid]; return { f: f, v: f.tipo === 'nota_credito' ? -ap.nc[fid] : (solo ? ricR2(Math.abs(+ap.dich[fid][0].v.importo)) : ap.bis[fid]), dich: solo, cit: !!citati[fid], tempo: f.tipo === 'nota_credito' ? null : ricvPuntiTempo(f, M, tipo, false) }; })
       .sort(function(a, b){ return (b.cit ? 1 : 0) - (a.cit ? 1 : 0) || String(a.f.data).localeCompare(String(b.f.data)); })
       .slice(0, 14);
     if(L.length < 2) return;
@@ -38491,7 +38503,9 @@ function ricvProposte(M, idx, ctx){
         var nc0 = sel.filter(function(x){ return x.cit; }).length;
         var span = ricvGiorni(sel.reduce(function(m, x){ return String(x.f.data) < m ? String(x.f.data) : m; }, '9999'), sel.reduce(function(m, x){ return String(x.f.data) > m ? String(x.f.data) : m; }, ''));
         var lont = sel.reduce(function(t, x){ return t + Math.abs(ricvGiorni(x.f.data, M.data)); }, 0) / sel.length;
-        var sc = nc0 * 20 - sel.length * 2 - (span > 120 ? 10 : 0) - (Math.abs(somma - imp) > 0.01 ? 3 : 0) - lont / 60;
+        // v10.59.0: quanto le fatture scelte dovevano essere pagate proprio adesso (media, così non conta il numero di fatture)
+        var conT = sel.filter(function(x){ return x.tempo; }), tempo = conT.length ? conT.reduce(function(t, x){ return t + x.tempo.punti; }, 0) / conT.length : 0;
+        var sc = nc0 * 20 - sel.length * 2 - (span > 120 ? 10 : 0) - (Math.abs(somma - imp) > 0.01 ? 3 : 0) - lont / 60 + tempo;
         if(!migliore || sc > migliore.sc){ if(migliore) secondo = Math.max(secondo, migliore.sc); migliore = { sel: sel.slice(), sc: sc, span: span }; }
         else secondo = Math.max(secondo, sc);
       }
@@ -38506,6 +38520,13 @@ function ricvProposte(M, idx, ctx){
     var motivi = ['Riconosciuto: ' + gruppi[fk].come, sel.length + ' documenti di ' + (I.nomeFk[fk] || 'questo fornitore') + ' sommano ' + ricEur(imp) + (Math.abs(sel.reduce(function(s, x){ return s + x.v; }, 0) - imp) <= 0.01 ? ' al centesimo' : '')];
     if(nc) motivi.push(nc === sel.length ? 'La causale cita tutti i numeri' : 'La causale cita ' + nc + ' numeri su ' + sel.length);
     var punti = gruppi[fk].peso + 35 + nc * 15 + (nc === sel.length ? 15 : 0);
+    var _conT = sel.filter(function(x){ return x.tempo; });
+    if(_conT.length){
+      var _tMed = _conT.reduce(function(t, x){ return t + x.tempo.punti; }, 0) / _conT.length;
+      punti += Math.round(_tMed);
+      if(_conT.every(function(x){ return x.tempo.esatta; })) motivi.push('Tutte pagate alla scadenza scritta in fattura');
+      else _conT.forEach(function(x){ if(x.tempo.punti < 0) motivi.push('⚠️ n° ' + x.f.numero + ': ' + x.tempo.motivi.join(' · ')); });
+    }
     if(ambiguo && nc < sel.length){ punti -= 25; motivi.push('Attenzione: anche un\'altra combinazione di fatture dà la stessa somma'); }
     if(migliore.span > 120 && !nc){ punti -= 10; motivi.push('Fatture lontane tra loro (' + migliore.span + ' giorni)'); }
     var esattoG = Math.abs(sel.reduce(function(s, x){ return s + x.v; }, 0) - imp) <= 0.005;
