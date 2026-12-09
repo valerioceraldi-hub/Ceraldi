@@ -452,7 +452,7 @@ select.inp{background-image:none}
   <button class="tab-item" data-tab="altro" onclick="vaiTab('altro')"><span class="tab-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></span><span class="tab-lbl">Altro</span></button>
 </nav>
 <script>
-var APP_VERSION='1.5';
+var APP_VERSION='1.6';
 var APP={key:'menu',nome:'Menu',versione:APP_VERSION,authKey:'mn_auth_v1',oldAuthKey:null,
   markBg:'linear-gradient(145deg,#C08A4D 0%,#8B5A2B 55%,#4A2C14 100%)',
   markSvg:'<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3v7a3 3 0 0 0 3 3v8"/><path d="M7 3v6"/><path d="M10 3v7a3 3 0 0 1-3 3"/><path d="M17 21V3c-2 1.5-3 4-3 7v4h3"/></svg>',
@@ -1821,11 +1821,12 @@ function menuDati(soloPub){
   var pagine = {};
   ord(D.pagine || []).forEach(function(p){
     if(p.attiva === false) return;
-    var bl = ord((D.blocchi || []).filter(function(b){ return b.pagina === p.codice && b.attivo !== false; })).map(function(b){
+    var bl = ord((D.blocchi || []).filter(function(b){ return b.pagina === p.codice && b.attivo !== false && !(b.visibile_al && String(b.visibile_al).slice(0, 10) < oggiIso()); })).map(function(b){
       var st = (b.stile && typeof b.stile === 'object') ? b.stile : {};
       var ruolo = b.tipo === 'foto' && b.posizione === 'alto' && ['logo', 'sfondo', 'motivo'].indexOf(st.ruolo) >= 0 ? st.ruolo : null;
       return { tipo: b.tipo, pos: b.posizione, ruolo: ruolo, sopra: b.sopratitolo || '', titolo: b.titolo || '', testo: b.testo || '', f: U(b.foto_url), fa: b.foto_alt || '',
-        lt: b.link_testo || '', lu: b.link_url || null, lp: b.link_pagina || null, voci: (st.voci || []).map(Number).filter(function(x){ return ids[x]; }) };
+        lt: b.link_testo || '', lu: b.link_url || null, lp: b.link_pagina || null, voci: (st.voci || []).map(Number).filter(function(x){ return ids[x]; }),
+        dal: b.visibile_dal ? String(b.visibile_dal).slice(0, 10) : null, al: b.visibile_al ? String(b.visibile_al).slice(0, 10) : null };
     });
     pagine[p.codice] = { titolo: p.titolo || '', blocchi: bl };
   });
@@ -1868,20 +1869,21 @@ function hashLivello(l){
   if(l.indexOf('cat:') === 0){ var c = catDi(+l.slice(4)); return c ? '#s-' + c.sezione_id : ''; }
   return '';
 }
-function htmlMenu(m, soloPub, temaUsato, livello){
-  var d = menuDati(soloPub), t = temaCss(temaUsato), h = hashLivello(livello), cat = livello && livello.indexOf('cat:') === 0 ? livello.slice(4) : '';
+function htmlMenu(m, soloPub, temaUsato, livello, conPopup){
+  var d = menuDati(soloPub); if(!conPopup) d.senza_popup = true;  // la finestra «in primo piano» solo nell'anteprima completa, non mentre si cambiano i colori
+  var t = temaCss(temaUsato), h = hashLivello(livello), cat = livello && livello.indexOf('cat:') === 0 ? livello.slice(4) : '';
   var x = m.tpl.split('__LANG__').join('it').split('__TITOLO__').join(esc(d.locale.nome || 'Menu')).split('__FONT_LINK__').join(t.link).split('__TEMA_CSS__').join(t.css)
     .split('/*__DATI__*/null').join(jsonJs(d)).split('/*__DEF__*/null').join(jsonJs(m.def.it));
   // posizione iniziale (pagina, sezione, categoria) prima che parta il menu
   var vai = '<script>try{' + (h ? 'location.hash=' + JSON.stringify(h) + ';' : '') + (cat ? 'addEventListener("load",function(){setTimeout(function(){var e=document.getElementById(' + JSON.stringify('c' + cat) + ');if(e)e.scrollIntoView();},60)});' : '') + '}catch(e){}<\/script>';
   return x.replace('<div class="app" id="app"></div>', '<div class="app" id="app"></div>' + vai);
 }
-function mostraIn(fr, soloPub, temaUsato, livello, tieniScroll){
+function mostraIn(fr, soloPub, temaUsato, livello, tieniScroll, conPopup){
   if(!fr) return;
   caricaModello().then(function(m){
     var y = 0; try{ if(tieniScroll && fr.contentWindow) y = fr.contentWindow.scrollY; }catch(e){}
     if(tieniScroll) fr.onload = function(){ try{ fr.contentWindow.scrollTo(0, y); }catch(e){} };
-    fr.srcdoc = htmlMenu(m, soloPub, temaUsato, livello);
+    fr.srcdoc = htmlMenu(m, soloPub, temaUsato, livello, conPopup);
   }).catch(function(e){
     console.warn('Anteprima: modello del menu non disponibile, uso la vecchia anteprima', e);
     fr.srcdoc = htmlAnteprima(datiAnteprima(soloPub, temaUsato));
@@ -1893,7 +1895,7 @@ function antVai(){ mostraIn(document.getElementById('antFrame'), false, T, T_LIV
 function apriAnteprima(){
   var mo = apriSheet('shAnt', { titolo: 'Anteprima del menu', alto: true, sotto: 'Come lo vedrà il cliente. Tocca le sezioni e le voci.',
     corpo: '<div class="seg" id="antSeg">' + segBtn('tutto', 'Bozze comprese', !_antSolo) + segBtn('pub', 'Solo pubblicate', _antSolo) + '</div><iframe id="antGrande" class="ant-grande" title="Anteprima del menu per i clienti"></iframe>' });
-  function carica(){ mostraIn(document.getElementById('antGrande'), _antSolo, tema(), '', false); }
+  function carica(){ mostraIn(document.getElementById('antGrande'), _antSolo, tema(), '', false, true); }
   mo.querySelectorAll('#antSeg .seg-b').forEach(function(b){ b.addEventListener('click', function(){ _antSolo = b.dataset.v === 'pub'; carica(); }); });
   carica();
 }
@@ -2028,14 +2030,16 @@ async function ctSposta(chiave, id, dir, gr){
 
 /* modulo generico di modifica */
 var CT_TIPI = [['testo', 'Solo testo'], ['testo_foto', 'Testo e foto'], ['foto', 'Solo foto'], ['banner', 'Banner (foto, testo e pulsante)'], ['link_pagina', 'Collegamento a un\'altra pagina']];
-var CT_POS = [['alto', 'In alto, prima di tutto'], ['dopo_proposte', 'Dopo le proposte'], ['dopo_sezioni', 'Dopo le sezioni del menu'], ['piede', 'In fondo alla pagina']];
+var CT_POS = [['alto', 'In alto, prima di tutto'], ['dopo_proposte', 'Dopo le proposte'], ['dopo_sezioni', 'Dopo le sezioni del menu'], ['piede', 'In fondo alla pagina'], ['primo_piano', 'In primo piano: si apre sopra il menu, appena il cliente lo apre']];
 var CT = {
   pagine: { tab: 'menu_pagine', pk: 'codice', dati: 'pagine', nome: 'pagina', mostra: function(){ apriPagine(); }, campi: [
     { k: 'titolo', et: 'Titolo della pagina', m: 80, en: 1 },
     { k: 'attiva', et: 'Pagina visibile ai clienti', t: 'bool' } ] },
   blocchi: { tab: 'menu_blocchi', pk: 'id', dati: 'blocchi', nome: 'blocco', ctrl: 'tipo', mostra: function(){ apriPagina(_ctPag); }, campi: [
     { k: 'tipo', et: 'Che tipo di blocco è', t: 'sel', o: CT_TIPI },
-    { k: 'posizione', et: 'Dove lo mostro', t: 'sel', o: CT_POS, home: 1 },
+    { k: 'posizione', et: 'Dove lo mostro', t: 'sel', o: CT_POS, home: 1, hint: '«In primo piano» = finestra che il cliente vede appena apre il menu e chiude con «Vai al menu». Se ce n\'è più di una attiva, si apre solo la prima in ordine.' },
+    { k: 'visibile_dal', et: 'Visibile dal (facoltativo)', t: 'date' },
+    { k: 'visibile_al', et: 'Visibile fino al, compreso (facoltativo)', t: 'date', hint: 'Date vuote = sempre visibile. Dopo l\'ultimo giorno il blocco sparisce da solo dal menu.' },
     { k: 'sopratitolo', et: 'Scritta piccola sopra il titolo', m: 60, en: 1, per: 'testo,testo_foto,banner,link_pagina' },
     { k: 'titolo', et: 'Titolo', m: 120, en: 1, per: 'testo,testo_foto,banner,link_pagina' },
     { k: 'testo', et: 'Testo', t: 'area', r: 5, en: 1, per: 'testo,testo_foto,banner,link_pagina' },
@@ -2074,7 +2078,7 @@ function ctCampo(c, v){
   }
   else if(c.t === 'foto') h = '<div id="' + id + 'Box">' + ctFotoHtml(val) + '</div><input type="hidden" id="' + id + '" value="' + esc(val) + '"><input type="file" accept="image/*" id="' + id + 'File" style="display:none" onchange="ctFoto(this,\'' + c.k + '\')">' +
     '<div class="btn-row"><button type="button" class="btn-sm" onclick="document.getElementById(\'' + id + 'File\').click()">Scegli foto</button><button type="button" class="btn-sm r" onclick="ctTogliFoto(\'' + c.k + '\')">Togli</button></div>';
-  else h = '<input class="inp" id="' + id + '" type="' + (c.t === 'time' ? 'time' : 'text') + '" value="' + esc(val) + '"' + (c.ph ? ' placeholder="' + esc(c.ph) + '"' : '') + (c.m ? ' maxlength="' + c.m + '"' : '') + '>';
+  else h = '<input class="inp" id="' + id + '" type="' + (c.t === 'time' || c.t === 'date' ? c.t : 'text') + '" value="' + esc(val) + '"' + (c.ph ? ' placeholder="' + esc(c.ph) + '"' : '') + (c.m ? ' maxlength="' + c.m + '"' : '') + '>';
   return '<div class="field" data-per="' + (c.per || '') + '" data-home="' + (c.home ? 1 : 0) + '"><label for="' + id + '">' + c.et + '</label>' + h + (c.hint ? '<div class="hint">' + c.hint + '</div>' : '') + '</div>';
 }
 function ctMostra(){
@@ -2131,7 +2135,7 @@ async function ctFoto(inp, k){
   inp.value = '';
 }
 function ctTogliFoto(k){ document.getElementById('ct_' + k).value = ''; document.getElementById('ct_' + k + 'Box').innerHTML = ctFotoHtml(''); }
-var CT_NULLABILI = ['foto_url', 'link_url', 'link_pagina', 'dalle', 'alle'];
+var CT_NULLABILI = ['foto_url', 'link_url', 'link_pagina', 'dalle', 'alle', 'visibile_dal', 'visibile_al'];
 async function ctSalva(){
   var S = CT[_ct.chiave], corpo = {}, tutti = S.campi.concat(S.campi.filter(function(c){ return c.en; }).map(function(c){ return { k: c.k + '_en' }; }));
   tutti.forEach(function(c){
@@ -2152,6 +2156,8 @@ async function ctSalva(){
     if(corpo.foto_url && !corpo.foto_alt){ toast('Scrivi la descrizione della foto'); return; }
     if(!corpo.titolo && !corpo.testo && !corpo.foto_url && !corpo.link_pagina && !vs.length){ toast('Il blocco è vuoto: scrivi qualcosa, scegli una foto o un prodotto'); return; }
     if(corpo.tipo === 'link_pagina' && !corpo.link_pagina){ toast('Scegli la pagina a cui porta'); return; }
+    if(corpo.visibile_dal && corpo.visibile_al && corpo.visibile_al < corpo.visibile_dal){ toast('La data di fine viene prima di quella di inizio'); return; }
+    if(corpo.posizione === 'primo_piano' && !corpo.titolo && !corpo.foto_url){ toast('In primo piano serve almeno un titolo o una foto'); return; }
   }
   if(_ct.chiave === 'momenti'){
     if(!corpo.nome){ toast('Dai un nome al momento'); return; }
@@ -2372,18 +2378,27 @@ async function ctNuovaPagina(){
   try{ await api('menu_pagine', { method: 'POST', prefer: 'return=minimal', body: { codice: cod, titolo: nome, ordine: ctMax(D.pagine) + 10 } }); await caricaContenuti(); toast('✓ Pagina creata'); apriPagina(cod); }
   catch(e){ toast('⚠️ ' + e.message); }
 }
+/* periodo di visibilità di un blocco, per l'elenco: «dal 10/12 fino al 6/1», «finito il 6/1» */
+function oggiIso(){ var o = new Date(); return o.getFullYear() + '-' + ('0' + (o.getMonth() + 1)).slice(-2) + '-' + ('0' + o.getDate()).slice(-2); }
+function ctPeriodo(b){
+  if(!b.visibile_dal && !b.visibile_al) return '';
+  var g = function(d){ var x = String(d).slice(0, 10).split('-'); return +x[2] + '/' + +x[1]; }, o = oggiIso();
+  if(b.visibile_al && String(b.visibile_al).slice(0, 10) < o) return ' · finito il ' + g(b.visibile_al) + ', non si vede più';
+  if(b.visibile_dal && String(b.visibile_dal).slice(0, 10) > o) return ' · si vedrà dal ' + g(b.visibile_dal) + (b.visibile_al ? ' fino al ' + g(b.visibile_al) : '');
+  return ' · ' + (b.visibile_dal ? 'dal ' + g(b.visibile_dal) + ' ' : '') + (b.visibile_al ? 'fino al ' + g(b.visibile_al) : '');
+}
 function apriPagina(cod){
   _ctPag = cod; var home = cod === 'home', p = D.pagine.find(function(x){ return x.codice === cod; }) || {};
   chiudiSheet('shPag', true); chiudiSheet('shCt', true);
   function riga(b, i, n, gr){
     var t = CT_TIPI.find(function(x){ return x[0] === b.tipo; }), st = b.stile || {}, RU = { logo: 'Logo in testata', sfondo: 'Sfondo della testata', motivo: 'Motivo della testata' };
-    var sotto = st.ruolo && RU[st.ruolo] ? RU[st.ruolo] : (t ? t[1] : b.tipo) + ((st.voci || []).length ? ' · ' + st.voci.length + ((st.voci.length === 1) ? ' prodotto' : ' prodotti') : '');
+    var sotto = st.ruolo && RU[st.ruolo] ? RU[st.ruolo] : (t ? t[1] : b.tipo) + ((st.voci || []).length ? ' · ' + st.voci.length + ((st.voci.length === 1) ? ' prodotto' : ' prodotti') : '') + ctPeriodo(b);
     return '<div class="row voce" role="button" tabindex="0" onclick="ctApri(\'blocchi\',' + b.id + ')"><div class="row-main"><div class="row-t">' + esc(b.titolo || (b.testo || '').slice(0, 40) || (st.ruolo ? b.foto_alt : '') || '(senza titolo)') + '</div><div class="row-s">' + esc(sotto) + '</div></div>' + ctBdg(b.attivo) + ctFreccie('blocchi', b.id, i, n, gr) + '</div>';
   }
   var tutti = D.blocchi.filter(function(b){ return b.pagina === cod; }), h = '';
   if(home){
     h += '<div class="hint" style="margin:0 4px 10px">In automatico la pagina principale mostra anche il momento della giornata, le proposte e le sezioni del menu. I blocchi si aggiungono intorno a queste parti.</div>';
-    CT_POS.forEach(function(ps){ var l = tutti.filter(function(b){ return b.posizione === ps[0]; }).sort(ctOrd);
+    CT_POS.slice(-1).concat(CT_POS.slice(0, -1)).forEach(function(ps){ var l = tutti.filter(function(b){ return b.posizione === ps[0]; }).sort(ctOrd);
       h += '<div class="sec-title">' + esc(ps[1]) + '</div>' + (l.length ? '<div class="grp">' + l.map(function(b, i){ return riga(b, i, l.length, ps[0]); }).join('') + '</div>' : '<div class="hint" style="margin:0 4px 6px">Nessun blocco</div>'); });
   }else{
     var l = tutti.sort(ctOrd); h += (l.length ? '<div class="grp">' + l.map(function(b, i){ return riga(b, i, l.length, ''); }).join('') + '</div>' : '<div class="hint" style="margin:0 4px 10px">Pagina vuota: aggiungi il primo blocco.</div>');
@@ -3567,7 +3582,7 @@ async function eliminaCapitolo(rid, id){
 
 /* storico */
 var NOMI_TAB = { menu_voci: 'Voce', menu_categorie: 'Categoria', menu_sezioni: 'Sezione', menu_varianti: 'Variante', menu_disponibilita: 'Fascia oraria', menu_voci_allergeni: 'Allergene', menu_pagine: 'Pagina', menu_blocchi: 'Blocco', menu_raccomandazioni: 'Abbinamento o consiglio', menu_momenti: 'Momento', menu_momenti_voci: 'Prodotto del momento', contenuti_collegamenti: 'Collegamento', moduli: 'Impostazioni', locale: 'Locale' };
-var CAMPI_IT = { nome: 'nome', descrizione: 'descrizione', prezzo_cent: 'prezzo', stato: 'stato', proposta_giorno: 'proposta del giorno', proposta_posizione: 'dove la proposta', foto_path: 'foto', foto_alt: 'descrizione foto', badge: 'etichette', esaurito_fino: 'finito per oggi', allergeni_verificati_il: 'verifica allergeni', in_evidenza: 'in evidenza', ordine: 'ordine', categoria_id: 'categoria', sezione_id: 'sezione', nome_en: 'nome inglese', descrizione_en: 'descrizione inglese', traduzione: 'traduzione', note: 'note', configurazione: 'aspetto/etichette', delta_cent: 'supplemento', giorni: 'giorni', orari: 'orari' };
+var CAMPI_IT = { nome: 'nome', descrizione: 'descrizione', prezzo_cent: 'prezzo', stato: 'stato', proposta_giorno: 'proposta del giorno', proposta_posizione: 'dove la proposta', foto_path: 'foto', foto_alt: 'descrizione foto', badge: 'etichette', esaurito_fino: 'finito per oggi', allergeni_verificati_il: 'verifica allergeni', in_evidenza: 'in evidenza', ordine: 'ordine', categoria_id: 'categoria', sezione_id: 'sezione', nome_en: 'nome inglese', descrizione_en: 'descrizione inglese', traduzione: 'traduzione', note: 'note', configurazione: 'aspetto/etichette', delta_cent: 'supplemento', giorni: 'giorni', orari: 'orari', visibile_dal: 'visibile dal', visibile_al: 'visibile fino al' };
 var SISTEMA = ['aggiornato_il', 'aggiornato_da', 'creato_il', 'verificato_da', 'allergeni_verificati_da'];
 var _stor = [];
 async function apriStorico(){

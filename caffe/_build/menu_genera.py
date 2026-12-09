@@ -124,6 +124,8 @@ def costruisci(src, lingua, foto_base, esiste=None, lingue=None, guida=None):
         bl = []
         for b in ordina(src['menu_blocchi']):
             if b['pagina'] != p['codice'] or b.get('attivo') is False: continue
+            dal, al = str(b.get('visibile_dal') or '')[:10] or None, str(b.get('visibile_al') or '')[:10] or None
+            if al and al < oggi: continue  # periodo finito: il blocco esce dal menu (il controllo esatto sul giorno lo fa anche il telefono)
             st = b.get('stile') if isinstance(b.get('stile'), dict) else {}
             ruolo = st.get('ruolo') if b['tipo'] == 'foto' and b['posizione'] == 'alto' and st.get('ruolo') in RUOLI else None
             # prodotti collegati al blocco (stile.voci = elenco di id): solo quelli pubblicati e visibili, nell'ordine scelto
@@ -132,7 +134,7 @@ def costruisci(src, lingua, foto_base, esiste=None, lingue=None, guida=None):
             if lu and '{guida}' in lu:  # segnaposto: la guida nella stessa lingua del menu (senza guida, niente collegamento)
                 lu = lu.replace('{guida}', guida) if guida else None
             bl.append({'id': b['id'], 'tipo': b['tipo'], 'pos': b['posizione'], 'ruolo': ruolo, 'sopra': L(b, 'sopratitolo', 'menu_blocchi'), 'titolo': L(b, 'titolo', 'menu_blocchi'), 'testo': L(b, 'testo', 'menu_blocchi'), 'f': U(b.get('foto_url')),
-                       'fa': L(b, 'foto_alt', 'menu_blocchi'), 'lt': L(b, 'link_testo', 'menu_blocchi'), 'lu': lu, 'lp': b.get('link_pagina'), 'voci': vs})
+                       'fa': L(b, 'foto_alt', 'menu_blocchi'), 'lt': L(b, 'link_testo', 'menu_blocchi'), 'lu': lu, 'lp': b.get('link_pagina'), 'voci': vs, 'dal': dal, 'al': al})
         pagine[p['codice']] = {'titolo': L(p, 'titolo', 'menu_pagine'), 'blocchi': bl}
     for b in pagine.values():
         for x in b['blocchi']:
