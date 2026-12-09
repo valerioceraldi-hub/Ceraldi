@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.56.1</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.57.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -17486,7 +17486,7 @@ function _cartaNorm(r){
   return {
     id: r.id, data: r.data, descrizione: r.descrizione||'',
     importo: r.importo||0, titolare: r.titolare||'', cartaUltime4: r.carta_ultime4||'',
-    tipo: r.tipo||'acquisto',
+    tipo: r.tipo||'acquisto', estratto: r.estratto||null,
     abbinata: r.abbinata||false, fatturaId: r.fattura_id||null,
     fatturaLabel: r.fattura_label||'', ignorata: r.ignorata||false,
     updated_at: r.updated_at||''
@@ -17538,6 +17538,8 @@ async function salvaMovimentoCarta(m){
       abbinata: m.abbinata||false, fattura_id: m.fatturaId||null, fattura_label: m.fatturaLabel||'',
       ignorata: m.ignorata||false, updated_at: new Date().toISOString()
     };
+    // L'estratto si scrive solo se noto: mai cancellarlo da un salvataggio parziale.
+    if(m.estratto) payload.estratto = m.estratto;
     await sbFetch('movimenti_carta', {
       method:'POST',
       headers: Object.assign({}, SB_H, {'Prefer':'resolution=merge-duplicates,return=minimal'}),
@@ -17552,14 +17554,33 @@ async function salvaMovimentoCarta(m){
 
 async function upsertMovimentiCarta(nuovi){
   if(!nuovi || !nuovi.length) return;
-  const esistenti = await sbFetch('movimenti_carta?select=id,abbinata,fattura_id,fattura_label,ignorata');
+  // Lettura paginata (limite 1000 righe di Supabase), colonne snelle.
+  const esistenti = await sbFetchAll('movimenti_carta?select=id,data,importo,carta_ultime4,estratto,abbinata,fattura_id,fattura_label,ignorata&order=id.asc');
   var mapEsistenti = {};
   if(Array.isArray(esistenti)) esistenti.forEach(function(r){ mapEsistenti[r.id] = r; });
+  // v10.57.0: reimportando un estratto, un movimento già salvato si riconosce
+  // anche se il lettore ne scrive la descrizione in modo diverso (l'id contiene
+  // la descrizione): stessa data, stesso importo al centesimo, stessa carta e
+  // stesso estratto (o estratto non ancora segnato). Si riusa l'id esistente,
+  // così non nascono doppioni e restano abbinamenti e "ignorata".
+  var idNuovi = {}; nuovi.forEach(function(m){ idNuovi[m.id] = 1; });
+  var presi = {};
+  nuovi.forEach(function(m){ if(mapEsistenti[m.id]) presi[m.id] = 1; });
+  nuovi.forEach(function(m){
+    if(mapEsistenti[m.id]) return;
+    var cent = Math.round((+m.importo||0)*100);
+    var gemello = (esistenti||[]).find(function(r){
+      return !presi[r.id] && !idNuovi[r.id] && r.data===m.data && Math.round((+r.importo||0)*100)===cent
+        && (r.carta_ultime4||'')===(m.cartaUltime4||'') && (!r.estratto || !m.estratto || r.estratto===m.estratto);
+    });
+    if(gemello){ presi[gemello.id] = 1; m.id = gemello.id; }
+  });
   var payload = nuovi.map(function(m){
     var ex = mapEsistenti[m.id] || {};
     return {
       id: m.id, data: m.data, descrizione: m.descrizione||'', importo: m.importo||0,
       titolare: m.titolare||'', carta_ultime4: m.cartaUltime4||'', tipo: m.tipo||'acquisto',
+      estratto: m.estratto || ex.estratto || null,
       abbinata: ex.abbinata || m.abbinata || false,
       fattura_id: ex.fattura_id || m.fatturaId || null,
       fattura_label: ex.fattura_label || m.fatturaLabel || '',
@@ -17613,14 +17634,26 @@ function _dataBreveNexi(s){
 async function _parseNexiCartaCredito(arrayBuffer){
   await _caricaPdfJs();
   var pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
-  // BUG REALE (trovato 02/09, ipotizzato da Valerio: "potrebbe essere un
-  // reso/rimborso" — confermato). Questa regex riconosceva solo importi
-  // positivi ("769,15"): una riga di storno/reso, che Nexi stampa col segno
-  // meno davanti ("-85,20"), non passava MAI il controllo e veniva scartata
-  // in silenzio — non finiva né tra le transazioni né nella somma. Il totale
-  // calcolato risultava sempre più alto di quello vero, di un importo pari
-  // esattamente ai resi mai letti. Ora accetta anche il segno meno.
-  var reImportoNexi = /^-?[\d.]+,\d{2}$/;
+  // v10.57.0 (09/12, estratto settembre 2026 di Valerio: "non quadrano mai").
+  // Le righe dei movimenti ora si leggono PER COLONNE, con le posizioni prese
+  // dall'intestazione "Data | Descrizione | Importo in Euro | Importo in altre
+  // valute | Cambio". Prima l'importo era "l'ultimo numero della riga" e si
+  // perdevano due casi veri:
+  //  - reso/storno stampato "- 21,81" (meno staccato da uno spazio): scartato;
+  //  - spesa in valuta: la descrizione sta 4 punti più in alto della data e
+  //    l'ultimo numero della riga è il cambio (0,882846), non l'importo in euro:
+  //    scartata. La riga "Commissione di conversione" sotto è solo informativa:
+  //    la commissione è GIÀ dentro l'importo in euro (12,25 USD × 0,882846 =
+  //    10,81 + 0,27 = 11,08) e non va sommata.
+  // Ogni sezione carta si controlla col suo "TOTALE SPESE", così un errore di
+  // lettura si vede subito e si sa su quale carta è.
+  function _importoConSegno(s){
+    // "51,65" · "-21,81" · "- 21,81" · "−21,81" · "21,81-" · "21,81 CR"
+    var m = /^([-−–])?\s*([\d.]+,\d{2})\s*([-−–]|CR)?$/i.exec(String(s||'').trim());
+    if(!m) return null;
+    return ((m[1]||m[3]) ? -1 : 1) * _pIta(m[2]);
+  }
+  var reImportoNexi = /^[-−–]?\s*[\d.]+,\d{2}$/;
 
   var righeGlobali = [];
   for(var p=1; p<=pdf.numPages; p++){
@@ -17630,60 +17663,111 @@ async function _parseNexiCartaCredito(arrayBuffer){
     tc.items.forEach(function(it){
       if(!it.str || !it.str.trim()) return;
       var yk = Math.round(it.transform[5]/3)*3;
-      (rowsMap[yk] = rowsMap[yk] || []).push({x: it.transform[4], t: it.str.trim()});
+      (rowsMap[yk] = rowsMap[yk] || []).push({x: it.transform[4], xf: it.transform[4] + (it.width||0), t: it.str.trim()});
     });
     Object.keys(rowsMap).map(Number).sort(function(a,b){return b-a;}).forEach(function(yk){
       var row = rowsMap[yk].sort(function(a,b){return a.x-b.x;});
-      righeGlobali.push(row.map(function(r){return r.t;}));
+      var items = row.map(function(r){return r.t;});
+      items._pos = row; items._y = yk; items._pag = p;
+      righeGlobali.push(items);
     });
   }
 
   var risultato = {
-    questoMeseHaSpeso: null, totaleAddebitoCC: null, dataAddebito: null,
-    impostaBollo: 0, residuoMesePrecedente: 0, residuoFinale: null, transazioni: []
+    questoMeseHaSpeso: null, totaleAddebitoCC: null, dataAddebito: null, dataEstratto: null,
+    impostaBollo: 0, residuoMesePrecedente: 0, residuoFinale: null, transazioni: [],
+    sezioni: [], righeNonLette: []
   };
   var titolareCorrente = null, cartaCorrente = null, inDettaglio = false;
+  var col = null;          // posizioni colonne dall'intestazione del dettaglio
+  var sezione = null;      // carta in lettura: { titolare, carta, letto, dichiarato }
+  var cur = null;          // movimento in costruzione
+  var descSospese = [];    // righe con sola descrizione, in attesa della loro data
   var _idUsatiCartaCount = {};
 
-  // Legge un importo che può avere il segno meno davanti (es. "-721,65") —
-  // usato per il debito residuo, che può essere un credito verso Valerio.
-  function _pItaConSegno(s){
-    var m = /^(-?)([\d.]+,\d{2})$/.exec(s||'');
-    if(!m) return null;
-    return (m[1]==='-'?-1:1) * _pIta(m[2]);
+  function _pItaConSegno(s){ return _importoConSegno(s); }
+
+  // Divide una riga del dettaglio nelle sue colonne.
+  function _colonne(items){
+    var pos = items._pos || items.map(function(t){ return {x:0, xf:0, t:t}; });
+    var out = { data:null, desc:[], euroTesto:[], altro:[] };
+    pos.forEach(function(it, i){
+      if(i===0 && _dataBreveNexi(it.t)){ out.data = it.t; return; }
+      if(col){
+        if(it.x >= col.valutaX - 2){ out.altro.push(it.t); return; }
+        if(it.x >= col.euroX - 30 && it.xf <= col.euroXf + 4){ out.euroTesto.push(it.t); return; }
+        out.desc.push(it.t); return;
+      }
+      // Senza intestazione (formato diverso): il primo importo dopo la
+      // descrizione è quello in euro; quello che segue è valuta/cambio.
+      if(!out.euroTesto.length && !out.altro.length && (reImportoNexi.test(it.t) || /^[-−–]$/.test(it.t))){ out.euroTesto.push(it.t); return; }
+      if(out.euroTesto.length && /^[-−–]$/.test(out.euroTesto[out.euroTesto.length-1]) && reImportoNexi.test(it.t)){ out.euroTesto.push(it.t); return; }
+      if(out.euroTesto.length){ out.altro.push(it.t); return; }
+      out.desc.push(it.t);
+    });
+    out.euro = out.euroTesto.length ? _importoConSegno(out.euroTesto.join(' ')) : null;
+    return out;
+  }
+
+  function _chiudiMovimento(){
+    if(!cur) return;
+    var m = cur; cur = null;
+    if(m.importo===null || !m.descrizione){
+      risultato.righeNonLette.push(m.testo);
+      return;
+    }
+    var dataISO = _dataBreveNexi(m.data);
+    var importo = m.importo;
+    var descrizione = m.descrizione;
+    // Id stabile e deterministico (data+importo+descrizione+carta), con
+    // dedup per eventuali transazioni realmente identiche nello stesso
+    // giorno — stesso schema già usato per i movimenti banca.
+    var idBase = 'nexi_'+dataISO+'_'+importo.toFixed(2)+'_'+(cartaCorrente||'xxxx')+'_'+descrizione.replace(/[^a-z0-9]/gi,'').slice(0,30).toLowerCase();
+    var n = (_idUsatiCartaCount[idBase]||0); _idUsatiCartaCount[idBase]=n+1;
+    var idFinale = n>0 ? idBase+'_dup'+n : idBase;
+    risultato.transazioni.push({
+      id: idFinale, data: dataISO, descrizione: descrizione, importo: importo,
+      titolare: titolareCorrente||'', cartaUltime4: cartaCorrente||'',
+      tipo: importo<0?'reso':'acquisto', abbinata:false, fatturaId:null, fatturaLabel:'', ignorata:false
+    });
+    if(sezione) sezione.letto = Math.round((sezione.letto + importo)*100)/100;
   }
 
   righeGlobali.forEach(function(items){
     if(items[0]==='QUESTO MESE HA SPESO' && items[1]){
-      var mmS = items[1].match(/([\d.]+,\d{2})/);
-      if(mmS) risultato.questoMeseHaSpeso = _pIta(mmS[1]);
+      var mmS = items[1].match(/(-?\s*[\d.]+,\d{2})/);
+      if(mmS) risultato.questoMeseHaSpeso = _importoConSegno(mmS[1]);
       return;
+    }
+    // Data dell'estratto ("Milano, 30 Settembre 2026"): è la chiave
+    // dell'estratto. Prima si usava il mese del primo movimento, e due
+    // estratti che partivano nello stesso mese si sovrascrivevano.
+    if(!risultato.dataEstratto && /^[A-Za-zÀ-ú' ]+,\s*\d{1,2}\s+[A-Za-zàéìòù]+\s+\d{4}$/.test(items[0]||'')){
+      risultato.dataEstratto = _dataItalianaLunga(items[0]); return;
     }
     if(items[0]==='In data' && items[1]){ risultato.dataAddebito = _dataItalianaLunga(items[1]); return; }
     if(items[0]==='Imposta di bollo' && items.length===2 && reImportoNexi.test(items[1])){
-      risultato.impostaBollo = _pIta(items[1]); return;
+      risultato.impostaBollo = _importoConSegno(items[1]); return;
     }
-    // BUG CORRETTO (08/08, segnalato da Valerio con lo screenshot dell'estratto
-    // marzo 2026): quando il mese precedente non è stato addebitato per intero,
-    // Nexi riporta un "Debito residuo al mese precedente" (es. -721,65) che
-    // SOMMATO al totale spese del mese dà il vero importo addebitato — prima
-    // questa riga non veniva letta affatto, quindi il controllo di quadratura
-    // falliva sempre quando c'era un residuo, facendo sembrare l'import
-    // incompleto quando in realtà era già tutto corretto.
+    // Debito residuo al mese precedente: credito (negativo) o debito
+    // (positivo) che arriva dall'estratto prima — es. marzo 2026: -721,65.
     if(items.length===3 && items[1]==='Debito residuo al mese precedente'){
       var vRes = _pItaConSegno(items[2]);
       if(vRes!==null) risultato.residuoMesePrecedente = vRes;
       return;
     }
+    // Debito residuo a fine estratto: ciò che NON viene addebitato adesso
+    // (positivo) o il credito che passa all'estratto dopo (negativo).
     if(items.length===2 && /^Debito residuo al \d{2}\/\d{2}\/\d{4}$/.test(items[0])){
       var vResFin = _pItaConSegno(items[1]);
       if(vResFin!==null) risultato.residuoFinale = vResFin;
       return;
     }
     if(items[0]==='TOTALE ADDEBITO SUL SUO C/C' && items[1]){
-      risultato.totaleAddebitoCC = _pIta(items[1]); return;
+      risultato.totaleAddebitoCC = _importoConSegno(items[1]); return;
     }
     if(items[0]==='TITOLARE' && items.length===1){
+      _chiudiMovimento(); descSospese = [];
       titolareCorrente = null; cartaCorrente = null; inDettaglio = false; return;
     }
     if(items.length>=2 && /CARTA NUMERO/i.test(items[1]||'')){
@@ -17692,34 +17776,155 @@ async function _parseNexiCartaCredito(arrayBuffer){
       cartaCorrente = cmN ? cmN[1] : '';
       return;
     }
-    if(items[0]==='DETTAGLIO DEI SUOI MOVIMENTI' && items.length===1){ inDettaglio = true; return; }
-    if(inDettaglio && items[0]==='Data' && items[1]==='Descrizione') return;
-    if(items[0]==='TOTALE SPESE'){ inDettaglio = false; return; }
-
-    if(inDettaglio && items.length>=3){
-      var dataISO = _dataBreveNexi(items[0]);
-      if(dataISO){
-        var importoStr = items[items.length-1];
-        if(reImportoNexi.test(importoStr)){
-          var importo = _pIta(importoStr);
-          var descrizione = items.slice(1, items.length-1).join(' ').trim();
-          // Id stabile e deterministico (data+importo+descrizione+carta), con
-          // dedup per eventuali transazioni realmente identiche nello stesso
-          // giorno — stesso schema già usato per i movimenti banca.
-          var idBase = 'nexi_'+dataISO+'_'+importo.toFixed(2)+'_'+(cartaCorrente||'xxxx')+'_'+descrizione.replace(/[^a-z0-9]/gi,'').slice(0,30).toLowerCase();
-          var n = (_idUsatiCartaCount[idBase]||0); _idUsatiCartaCount[idBase]=n+1;
-          var idFinale = n>0 ? idBase+'_dup'+n : idBase;
-          risultato.transazioni.push({
-            id: idFinale, data: dataISO, descrizione: descrizione, importo: importo,
-            titolare: titolareCorrente||'', cartaUltime4: cartaCorrente||'',
-            tipo: importo<0?'reso':'acquisto', abbinata:false, fatturaId:null, fatturaLabel:'', ignorata:false
-          });
-        }
+    if(items[0]==='DETTAGLIO DEI SUOI MOVIMENTI' && items.length===1){
+      _chiudiMovimento(); descSospese = [];
+      inDettaglio = true; col = null;
+      // Se il dettaglio della stessa carta continua su una pagina nuova, si
+      // prosegue la stessa sezione (il suo TOTALE SPESE arriva alla fine).
+      var ultima = risultato.sezioni[risultato.sezioni.length-1];
+      if(ultima && ultima.dichiarato===null && ultima.titolare===(titolareCorrente||'') && ultima.carta===(cartaCorrente||'')){
+        sezione = ultima;
+      } else {
+        sezione = { titolare: titolareCorrente||'', carta: cartaCorrente||'', letto: 0, dichiarato: null };
+        risultato.sezioni.push(sezione);
       }
+      return;
     }
+    if(inDettaglio && items[0]==='Data' && items[1]==='Descrizione'){
+      var pos = items._pos || [];
+      var hE = pos.find(function(it){ return /^Importo in Euro$/i.test(it.t); });
+      var hV = pos.find(function(it){ return /^Importo in altre valute$/i.test(it.t); });
+      col = hE ? { euroX: hE.x, euroXf: hE.xf, valutaX: hV ? hV.x : Infinity } : null;
+      return;
+    }
+    if(items[0]==='TOTALE SPESE'){
+      _chiudiMovimento(); descSospese = [];
+      if(sezione && items[1]) sezione.dichiarato = _importoConSegno(items[1]);
+      inDettaglio = false; return;
+    }
+    if(!inDettaglio) return;
+
+    var c = _colonne(items);
+    var testo = items.join(' ');
+    if(c.data){
+      _chiudiMovimento();
+      var desc = c.desc.join(' ').trim();
+      if(!desc){
+        // Descrizione stampata poco sopra la data (spese in valuta): si
+        // prende la riga sospesa più vicina, sulla stessa pagina, entro 7
+        // punti (le righe distano ~11,5 punti, quindi non può essere quella
+        // del movimento prima).
+        var vicina = descSospese.filter(function(s){ return s.pag===items._pag && s.y - items._y > 0 && s.y - items._y <= 7; }).pop();
+        if(vicina) desc = vicina.testo;
+      }
+      descSospese = [];
+      cur = { data: c.data, descrizione: desc, importo: c.euro, testo: testo };
+      return;
+    }
+    // Riga senza data
+    if(c.euro!==null){
+      // Importo andato a capo su una riga sua: appartiene al movimento in corso
+      // se questo non ne ha ancora uno; altrimenti è un importo orfano.
+      if(cur && cur.importo===null){
+        cur.importo = c.euro;
+        if(!cur.descrizione && c.desc.length) cur.descrizione = c.desc.join(' ').trim();
+        cur.testo += ' | ' + testo;
+      } else {
+        risultato.righeNonLette.push(testo);
+      }
+      return;
+    }
+    // Solo descrizione: o è la descrizione del prossimo movimento (valuta),
+    // o una nota del movimento in corso (es. commissione di conversione),
+    // che non cambia gli importi.
+    descSospese.push({ testo: c.desc.join(' ').trim(), y: items._y, pag: items._pag });
   });
+  _chiudiMovimento();
 
   return risultato;
+}
+
+// ── QUADRATURA ESTRATTO CARTA: un solo calcolo (v10.57.0) ──
+// Usato sia all'import sia nel "Riepilogo addebiti per mese", così le due
+// schermate danno sempre lo stesso numero. Identità contabile dell'estratto:
+//   addebito sul c/c = residuo mese precedente + spese + bollo − residuo finale
+// Il residuo precedente negativo è un credito che arriva dal mese prima
+// (marzo 2026: 1.119,15 + 2,00 − 721,65 = 399,50); il residuo finale è ciò che
+// non viene addebitato adesso (positivo) o il credito che passa al mese dopo
+// (negativo: resi più grandi delle spese → addebito 0). Resi, storni e
+// riaccrediti stanno già dentro le spese, col segno meno.
+function _cartaQuadratura(spese, r){
+  r = r || {};
+  var tondo = function(x){ return Math.round((+x||0)*100)/100; };
+  var q = {
+    spese: tondo(spese), bollo: tondo(r.bollo), residuoPrec: tondo(r.residuoPrec), residuoFin: tondo(r.residuoFin),
+    dichiarato: (r.dichiarato===null || r.dichiarato===undefined || r.dichiarato==='') ? null : tondo(r.dichiarato)
+  };
+  q.atteso = tondo(q.spese + q.bollo + q.residuoPrec - q.residuoFin);
+  q.diff = q.dichiarato===null ? null : tondo(q.atteso - q.dichiarato);
+  q.quadra = q.dichiarato===null ? null : Math.abs(q.diff) < 0.005;
+  return q;
+}
+// Mese dell'estratto: data stampata in alto; se manca, il mese prima
+// dell'addebito (Nexi addebita il 15 del mese dopo); se manca anche quella,
+// il mese dell'ultimo movimento.
+function _cartaMeseEstratto(res){
+  if(res.dataEstratto) return res.dataEstratto.slice(0,7);
+  if(res.dataAddebito){
+    var a = +res.dataAddebito.slice(0,4), m = +res.dataAddebito.slice(5,7) - 1;
+    if(m < 1){ m = 12; a--; }
+    return a + '-' + String(m).padStart(2,'0');
+  }
+  return res.transazioni.map(function(t){ return t.data; }).sort().pop().slice(0,7);
+}
+// Tutti i controlli dell'import, ognuno con la sua spiegazione.
+function _cartaControlliImport(res){
+  var somma = Math.round(res.transazioni.reduce(function(s,t){ return s+t.importo; },0)*100)/100;
+  var q = _cartaQuadratura(somma, { bollo: res.impostaBollo, residuoPrec: res.residuoMesePrecedente, residuoFin: res.residuoFinale, dichiarato: res.totaleAddebitoCC });
+  var problemi = [];
+  (res.sezioni||[]).forEach(function(s){
+    if(s.dichiarato!==null && Math.abs(s.letto - s.dichiarato) >= 0.005){
+      problemi.push('Carta …' + (s.carta||'?') + (s.titolare ? ' (' + s.titolare + ')' : '') + ': lette ' + fmt(s.letto) + ', il PDF dice TOTALE SPESE ' + fmt(s.dichiarato) + ' (differenza ' + fmt(s.letto - s.dichiarato) + ').');
+    }
+  });
+  if(res.questoMeseHaSpeso!==null && Math.abs(somma - res.questoMeseHaSpeso) >= 0.005){
+    problemi.push('Spese lette ' + fmt(somma) + ', il PDF dice «Questo mese ha speso» ' + fmt(res.questoMeseHaSpeso) + '.');
+  }
+  if(q.quadra===false){
+    problemi.push('Addebito calcolato ' + fmt(q.atteso) + ', il PDF dice ' + fmt(q.dichiarato) + ' (differenza ' + fmt(q.diff) + ').');
+  }
+  (res.righeNonLette||[]).forEach(function(t){ problemi.push('Riga non riconosciuta: «' + t + '»'); });
+  var dettaglio = [
+    'Spese lette (' + res.transazioni.length + ' movimenti, resi compresi): ' + fmt(q.spese),
+    'Imposta di bollo: ' + fmt(q.bollo)
+  ];
+  if(q.residuoPrec) dettaglio.push('Residuo dal mese prima: ' + fmt(q.residuoPrec) + (q.residuoPrec < 0 ? ' (credito)' : ''));
+  if(q.residuoFin) dettaglio.push('Residuo a fine estratto: ' + fmt(q.residuoFin) + (q.residuoFin < 0 ? ' (credito che passa al mese dopo)' : ' (non addebitato ora)'));
+  dettaglio.push('Addebito calcolato: ' + fmt(q.atteso));
+  if(q.dichiarato!==null) dettaglio.push('Addebito scritto nel PDF: ' + fmt(q.dichiarato));
+  return {
+    ok: !problemi.length, q: q, somma: somma, problemi: problemi, dettaglio: dettaglio,
+    testo: '⚠️ L\'estratto carta non quadra.\n\n' + problemi.join('\n') + '\n\n' + dettaglio.join('\n')
+  };
+}
+// Avviso che si risolve sulla stessa schermata: prima di salvare, scelta
+// esplicita tra "Annulla" (non salva niente) e "Salva comunque".
+function _cartaChiediSalvataggio(ctrl){
+  return new Promise(function(res){
+    var o = document.createElement('div');
+    o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px';
+    var h = '<div style="background:var(--bg);border-radius:16px;max-width:460px;width:100%;max-height:85vh;overflow:auto;padding:18px">'
+      + '<div style="font-size:16px;font-weight:700;margin-bottom:10px">⚠️ L\'estratto carta non quadra</div>';
+    ctrl.problemi.forEach(function(p){ h += '<div style="font-size:13px;line-height:1.45;margin-bottom:8px;padding:8px 10px;border-radius:10px;background:var(--surface2);color:#c0392b">' + esc(p) + '</div>'; });
+    h += '<div style="font-size:12px;line-height:1.5;color:var(--ink2);margin:8px 0">' + ctrl.dettaglio.map(esc).join('<br>') + '</div>'
+      + '<div style="font-size:12px;color:var(--ink3);margin:6px 0 12px">Confronta con il PDF. Se salvi comunque, potrai toglierlo dopo con «Elimina un estratto Nexi caricato per errore».</div>'
+      + '<div style="display:flex;gap:8px"><button id="cartaQNo" style="flex:1;padding:12px;border-radius:12px;border:none;background:var(--blue);color:#fff;font-family:inherit;font-weight:700;font-size:14px">Annulla</button>'
+      + '<button id="cartaQSi" style="flex:1;padding:12px;border-radius:12px;border:1px solid var(--sep);background:var(--surface2);color:var(--ink);font-family:inherit;font-weight:600;font-size:14px">Salva comunque</button></div></div>';
+    o.innerHTML = h; document.body.appendChild(o);
+    function fine(v){ try{ document.body.removeChild(o); }catch(e){} res(v); }
+    o.querySelector('#cartaQNo').onclick = function(){ fine(false); };
+    o.querySelector('#cartaQSi').onclick = function(){ fine(true); };
+  });
 }
 
 async function onCartaPDFSelected(input){
@@ -17735,25 +17940,21 @@ async function onCartaPDFSelected(input){
 
     if(!res.transazioni.length) throw new Error('Nessuna transazione trovata — controlla che sia un estratto conto Nexi');
 
-    // Controllo di quadratura (stesso principio dell'estratto banca, v9.30.9):
-    // somma transazioni + imposta di bollo + eventuale debito residuo dal mese
-    // precedente deve tornare esatto al TOTALE ADDEBITO SUL SUO C/C dichiarato
-    // nel documento stesso. Il residuo è FONDAMENTALE — senza sommarlo, ogni
-    // mese con un residuo diverso da zero risultava (a torto) "non quadrato".
-    var _somma = Math.round(res.transazioni.reduce(function(s,t){return s+t.importo;},0)*100)/100;
-    var _atteso = Math.round((_somma + (res.impostaBollo||0) + (res.residuoMesePrecedente||0))*100)/100;
-    var _quadraturaMsg = '';
-    if(res.totaleAddebitoCC !== null){
-      var _diff = Math.round((_atteso - res.totaleAddebitoCC)*100)/100;
-      if(Math.abs(_diff) > 0.02){
-        _quadraturaMsg = '⚠️ ATTENZIONE — l\'estratto carta non quadra.\n\n'
-          + 'Transazioni lette: ' + _somma.toFixed(2).replace('.',',') + '€\n'
-          + 'Imposta di bollo: ' + (res.impostaBollo||0).toFixed(2).replace('.',',') + '€\n'
-          + (res.residuoMesePrecedente ? ('Debito residuo mese precedente: ' + res.residuoMesePrecedente.toFixed(2).replace('.',',') + '€\n') : '')
-          + 'Totale calcolato: ' + _atteso.toFixed(2).replace('.',',') + '€\n'
-          + 'Totale addebito dichiarato: ' + res.totaleAddebitoCC.toFixed(2).replace('.',',') + '€\n'
-          + 'Differenza: ' + _diff.toFixed(2).replace('.',',') + '€\n\n'
-          + 'Probabile causa: il parser non ha letto correttamente una o più righe (es. più carte/titolari nello stesso estratto). Controlla il PDF originale prima di fidarti di questo import.';
+    // Chiave dell'estratto = mese della data stampata in alto ("Milano, 30
+    // Settembre 2026" → 2026-09). Prima era il mese del primo movimento: gli
+    // estratti di luglio e agosto 2026 partivano entrambi a luglio e il
+    // secondo ha cancellato il riepilogo del primo.
+    var _meseImport = _cartaMeseEstratto(res);
+    res.transazioni.forEach(function(t){ t.estratto = _meseImport; });
+
+    var _ctrl = _cartaControlliImport(res);
+    var _quadraturaMsg = _ctrl.ok ? '' : _ctrl.testo;
+    if(!_ctrl.ok){
+      if(info) info.textContent = '⚠️ L\'estratto non quadra: scegli se salvarlo';
+      var _salva = await _cartaChiediSalvataggio(_ctrl);
+      if(!_salva){
+        if(info) info.textContent = 'Import annullato: non è stato salvato niente.';
+        return;
       }
     }
 
@@ -17763,8 +17964,7 @@ async function onCartaPDFSelected(input){
       // Salva anche il riepilogo dichiarato dal PDF (08/08, richiesto da
       // Valerio: prima questi due numeri si vedevano solo una volta
       // nell'avviso a schermo e poi si perdevano — impossibile ricostruirli
-      // dopo senza riaprire ogni PDF). mese = mese del primo movimento letto.
-      var _meseImport = res.transazioni[0].data.slice(0,7);
+      // dopo senza riaprire ogni PDF). mese = mese dell'estratto (v10.57.0).
       try{
         // Copia del PDF (15/09, richiesta di Valerio — stesso motivo del
         // gemello per l'estratto banca): salvata nello stesso riepilogo
@@ -17816,8 +18016,8 @@ async function onCartaPDFSelected(input){
         ? (' — addebito sul c/c: '+fmt(res.totaleAddebitoCC)+(res.dataAddebito?' il '+_fmtDataBreveCarta(res.dataAddebito):''))
         : '';
       if(_quadraturaMsg){
-        if(info) info.textContent = '⚠️ ' + res.transazioni.length + ' transazioni salvate — ma L\'ESTRATTO NON QUADRA (vedi avviso)';
-        alert(_quadraturaMsg);
+        // Già mostrato e confermato con "Salva comunque" prima di salvare.
+        if(info) info.textContent = '⚠️ ' + res.transazioni.length + ' transazioni salvate, ma l\'estratto NON quadra (differenza ' + fmt(_ctrl.q.diff||0) + '). Per toglierlo: «Elimina un estratto Nexi caricato per errore».';
       } else if(res.totaleAddebitoCC !== null){
         if(info) info.textContent = '✓ ' + res.transazioni.length + ' transazioni salvate — quadratura verificata ✓' + _addebitoInfo;
         toast('✓ ' + res.transazioni.length + ' transazioni — quadra al centesimo');
@@ -18031,7 +18231,10 @@ async function _renderRiepilogoStoricoCarta(){
   var sommaPerMese = {};
   var resiPerMese = {};
   _cartaMovimenti.forEach(function(m){
-    var k = m.data.slice(0,7);
+    // v10.57.0: ogni movimento conta nel SUO estratto (l'estratto di agosto
+    // contiene anche spese del 31/07). Il mese di calendario resta solo per
+    // movimenti vecchi senza estratto.
+    var k = m.estratto || m.data.slice(0,7);
     if((m.importo||0) < 0){
       resiPerMese[k] = (resiPerMese[k]||0) + (m.importo||0);
     } else {
@@ -18046,8 +18249,9 @@ async function _renderRiepilogoStoricoCarta(){
     var acquisti = Math.round((sommaPerMese[r.mese]||0)*100)/100;
     var resi = Math.round((resiPerMese[r.mese]||0)*100)/100; // già negativo
     var somma = Math.round((acquisti + resi)*100)/100;
-    var atteso = Math.round((somma + (r.imposta_bollo||0) + (r.residuo_mese_precedente||0))*100)/100;
-    var quadra = r.totale_addebito_cc!=null && Math.abs(atteso - r.totale_addebito_cc) < 0.02;
+    var _q = _cartaQuadratura(somma, { bollo: r.imposta_bollo, residuoPrec: r.residuo_mese_precedente, residuoFin: r.residuo_finale, dichiarato: r.totale_addebito_cc });
+    var atteso = _q.atteso;
+    var quadra = _q.quadra===true;
     html += '<div style="font-size:11px;padding:6px 0;border-top:1px solid var(--sep)">';
     html += '<div style="font-weight:600;margin-bottom:2px">'+esc(r.mese)+' '+(r.totale_addebito_cc!=null?(quadra?'✓':'⚠️'):'')+'</div>';
     // Dare/avere mostrati SEMPRE separati, anche quando non c'è nessun reso
@@ -18057,6 +18261,7 @@ async function _renderRiepilogoStoricoCarta(){
       + (resi<0 ? ' · Resi/storni: <span style="color:#c0392b">'+fmt(resi)+'</span>' : '')
       + ' · bollo '+fmt(r.imposta_bollo||0)
       + (r.residuo_mese_precedente ? (' '+(r.residuo_mese_precedente<0?'−':'+')+' residuo '+fmt(Math.abs(r.residuo_mese_precedente))) : '')
+      + (_q.residuoFin ? (' '+(_q.residuoFin<0?'+':'−')+' residuo finale '+fmt(Math.abs(_q.residuoFin))) : '')
       + ' = <b>'+fmt(atteso)+'</b> calcolato</div>';
     html += '<div style="color:'+(r.totale_addebito_cc==null?'var(--ink3)':(quadra?'#1a7a3a':'#c0392b'))+'">'
       + (r.totale_addebito_cc!=null ? 'Dichiarato nel PDF: <b>'+fmt(r.totale_addebito_cc)+'</b>'+(r.data_addebito?' il '+_fmtDataBreveCarta(r.data_addebito):'') : 'Totale dichiarato non disponibile per questo mese')
@@ -18698,7 +18903,7 @@ async function _apriEliminaEstrattoCarta(){
   sheet.style.cssText = 'background:var(--bg);border-radius:20px 20px 0 0;width:100%;max-width:500px;max-height:85vh;overflow-y:auto;display:flex;flex-direction:column;animation:slideUp .3s cubic-bezier(.32,.72,0,1);padding:20px';
   sheet.innerHTML =
     '<div style="font-size:17px;font-weight:700;margin-bottom:4px">🗑️ Elimina un estratto carta</div>'
-    + '<div style="font-size:12px;color:var(--ink3);margin-bottom:14px">Scegli il mese da eliminare — l\'operazione non si può annullare.</div>'
+    + '<div style="font-size:12px;color:var(--ink3);margin-bottom:14px">Scegli il mese dell\'estratto, cioè quello della data scritta in alto nel PDF (es. «30 Settembre 2026» → settembre). L\'operazione non si può annullare.</div>'
     + '<input type="month" id="cartaDelMese" value="'+esc(meseDefault)+'" style="width:100%;padding:10px;border:1.5px solid var(--sep);border-radius:10px;font-size:14px;font-family:inherit;background:var(--surface2);margin-bottom:12px;-webkit-appearance:none">'
     + '<button id="cartaDelVerifica" onclick="_verificaEliminaEstrattoCarta()" style="width:100%;padding:12px;border:none;border-radius:10px;background:var(--blue);color:#fff;font-family:inherit;font-size:14px;font-weight:600;cursor:pointer;margin-bottom:10px">Verifica cosa verrà eliminato</button>'
     + '<div id="cartaDelRiepilogo"></div>'
@@ -18708,6 +18913,16 @@ async function _apriEliminaEstrattoCarta(){
   document.body.appendChild(mo);
 }
 
+// v10.57.0: si elimina un ESTRATTO, non un mese di calendario (l'estratto di
+// agosto contiene spese del 31/07). Per movimenti vecchi senza estratto vale
+// il mese della data, con fine mese calcolata (prima "-31" faceva fallire
+// settembre, aprile, giugno e novembre: il database rifiuta il 31/09).
+function _cartaFiltroEstratto(mese){
+  var a = +mese.slice(0,4), m = +mese.slice(5,7) + 1;
+  if(m > 12){ m = 1; a++; }
+  var dopo = a + '-' + String(m).padStart(2,'0') + '-01';
+  return 'movimenti_carta?or=(estratto.eq.'+mese+',and(estratto.is.null,data.gte.'+mese+'-01,data.lt.'+dopo+'))';
+}
 async function _verificaEliminaEstrattoCarta(){
   var mese = (document.getElementById('cartaDelMese')||{}).value||'';
   var riep = document.getElementById('cartaDelRiepilogo');
@@ -18716,7 +18931,7 @@ async function _verificaEliminaEstrattoCarta(){
 
   var righe;
   try{
-    righe = await sbFetch('movimenti_carta?data=gte.'+mese+'-01&data=lte.'+mese+'-31&select=id,data,importo,descrizione,abbinata,fattura_id,fattura_label');
+    righe = await sbFetchAll(_cartaFiltroEstratto(mese)+'&select=id,data,importo,descrizione,abbinata,fattura_id,fattura_label');
   }catch(e){
     riep.innerHTML = '<div style="color:var(--red);font-size:13px">Errore nella verifica: '+esc(e.message||e)+'</div>';
     return;
@@ -18752,7 +18967,7 @@ async function _eliminaEstrattoCartaConfermato(mese){
   var btn = document.getElementById('cartaDelBtnFinale');
   if(btn){ btn.disabled = true; btn.textContent = '⏳ Eliminazione in corso...'; }
   try{
-    var righe = await sbFetch('movimenti_carta?data=gte.'+mese+'-01&data=lte.'+mese+'-31&select=id,fattura_id,abbinata');
+    var righe = await sbFetchAll(_cartaFiltroEstratto(mese)+'&select=id,fattura_id,abbinata');
     // Prima si "sganciano" le fatture eventualmente collegate a queste
     // transazioni — solo quelle il cui riconciliazione.movId punta esattamente
     // a QUESTO movimento carta (mai tocca una fattura riconciliata per un altro
@@ -18777,9 +18992,10 @@ async function _eliminaEstrattoCartaConfermato(mese){
       }
     }
     // Poi si eliminano le righe vere e proprie su Supabase
-    await sbFetch('movimenti_carta?data=gte.'+mese+'-01&data=lte.'+mese+'-31', {method:'DELETE'});
-    // E si aggiorna la copia in memoria/locale
-    _cartaMovimenti = _cartaMovimenti.filter(function(m){ return m.data.indexOf(mese)!==0; });
+    await sbFetch(_cartaFiltroEstratto(mese), {method:'DELETE'});
+    // E si aggiorna la copia in memoria/locale (stesso criterio del filtro)
+    var _idTolti = {}; righe.forEach(function(r){ _idTolti[r.id] = 1; });
+    _cartaMovimenti = _cartaMovimenti.filter(function(m){ return !_idTolti[m.id]; });
     _salvaCartaLocale();
     var mo = document.getElementById('cartaDelMo');
     if(mo) mo.remove();
