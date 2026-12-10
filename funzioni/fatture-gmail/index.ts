@@ -5,6 +5,8 @@
 // Regole deterministiche: nessuna AI. Il collegamento a una fattura già presente si fa solo su riferimenti
 // verificabili (P.IVA + numero, oppure data + importo al centesimo con una sola fattura): lo fa il database
 // con fatture_gmail_ricollega(), all'arrivo e ogni volta che entra una fattura nel registro.
+// v4.1 (10/12/2026): il testo dei PDF viene ripulito dal carattere nullo e dalle coppie surrogate spaiate,
+// che il database rifiuta («unsupported Unicode escape sequence»): prima certi PDF davano errore e non venivano salvati.
 // v4 (10/12/2026): lettura più precisa (numero anche dal nome del file, data vera di MongoDB, totali in colonna,
 // P.I.), pagamento scritto nel documento (SumUp lo trattiene, «PAID …»), niente autofattura se l'IVA è già
 // addebitata con l'OSS, avviso nella campanella di Fatture, «giro» (lo script segnala che ha girato) e
@@ -289,6 +291,11 @@ async function ricevi(body: any) {
     pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
     ...(oss ? { operazione_estera: 'nessuna' } : {}),
   };
+  // il database rifiuta il carattere nullo e le coppie surrogate spaiate che certi PDF contengono nel testo
+  for (const k of Object.keys(riga)) {
+    const v = (riga as any)[k];
+    if (typeof v === 'string') (riga as any)[k] = v.replace(/\u0000/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+  }
   const ins = await db.from('fatture_gmail').insert(riga).select('id').single();
   if (ins.error) {
     if ((ins.error as any).code === '23505') return json({ ok: true, esito: 'già ricevuta' });
