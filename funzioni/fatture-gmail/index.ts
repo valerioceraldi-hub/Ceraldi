@@ -5,6 +5,10 @@
 // Regole deterministiche: nessuna AI. Il collegamento a una fattura già presente si fa solo su riferimenti
 // verificabili (P.IVA + numero, oppure data + importo al centesimo con una sola fattura): lo fa il database
 // con fatture_gmail_ricollega(), all'arrivo e ogni volta che entra una fattura nel registro.
+// v5 (10/12/2026): euro addebitati letti dalla ricevuta («416,60 € addebitati»), intestatario del documento
+// («Indirizzo di fatturazione …»), cambi ufficiali BCE (tabella cambi_bce, caricati all'arrivo e con l'azione
+// «cambi») per controllare l'autofattura e i pagamenti in valuta. Lo scarto dei documenti non intestati a
+// Ceraldi Group Srl e il controllo dell'autofattura li fa il database (fatture_gmail_ricollega, fatture_gmail_af_calcola).
 // v4.2 (10/12/2026): importo = totale e non subtotale (prima «Subtotale 500» batteva «Totale 475» dopo lo sconto),
 // fornitore dal PDF per le mail che inoltri da solo (anche da ceraldicontabilita@), «Pagamento di … effettuato in data …».
 // v4.1 (10/12/2026): il testo dei PDF viene ripulito dal carattere nullo e dalle coppie surrogate spaiate,
@@ -210,6 +214,36 @@ function fornitoreDalPdf(testo: string): string | null {
   return null;
 }
 
+// v5: a chi è intestato il documento (solo da mostrare: la regola usa la P.IVA o «Ceraldi Group»)
+function intestatarioDalPdf(testo: string): string | null {
+  const m = testo.match(/(?:indirizzo\s+di\s+fatturazione|fatturare\s+a|fatturato\s+a|intestat[oa]\s+a|intestatario|bill(?:ed)?\s+to|invoice\s+to|sold\s+to|rechnungsempf[äa]nger)\s*:?[ \t]*\n?((?:[ \t]*\n)*[^\n]{2,80})/i);
+  if (!m) return null;
+  const r = m[1].trim().replace(/\s+/g, ' ');
+  return /@|^\d|^(italia|italy)$/i.test(r) ? null : r.slice(0, 80);
+}
+// v5: quanti euro sono stati addebitati, se la ricevuta lo scrive («416,60 € addebitati», «€416.60 charged»)
+function euroAddebitati(testo: string): number | null {
+  const pats = [
+    /([0-9][0-9.,]*)\s*(?:€|EUR)\s+(?:addebitat[io]|charged|abgebucht)/i,
+    /(?:€|EUR)\s*([0-9][0-9.,]*)\s+(?:addebitat[io]|charged|was\s+charged)/i,
+    /(?:addebitat[io]|charged)\s+(?:€|EUR)\s*([0-9][0-9.,]*)/i,
+  ];
+  for (const p of pats) { const m = testo.match(p); if (m) { const n = parseNumero(m[1]); if (n !== null && n > 0) return n; } }
+  return null;
+}
+// v5: cambi ufficiali BCE (1 EUR = tasso valuta) dal servizio dati della Banca Centrale Europea, in CSV
+function leggiCsvBce(csv: string): { data: string; tasso: number }[] {
+  const righe = csv.split(/\r?\n/).filter((r) => r.trim());
+  if (righe.length < 2) return [];
+  const campi = (r: string) => { const o: string[] = []; let c = '', q = false; for (const ch of r) { if (ch === '"') q = !q; else if (ch === ',' && !q) { o.push(c); c = ''; } else c += ch; } o.push(c); return o; };
+  const h = campi(righe[0]).map((x) => x.trim().toUpperCase());
+  const iD = h.indexOf('TIME_PERIOD'), iV = h.indexOf('OBS_VALUE');
+  if (iD < 0 || iV < 0) return [];
+  const out: { data: string; tasso: number }[] = [];
+  for (const r of righe.slice(1)) { const c = campi(r); const d = (c[iD] || '').trim(), v = Number((c[iV] || '').trim()); if (/^\d{4}-\d{2}-\d{2}$/.test(d) && v > 0) out.push({ data: d, tasso: v }); }
+  return out;
+}
+
 function nomeFornitore(mittente: string, dominio: string): string | null {
   if (inoltroTuo(mittente)) return null;
   let n = String(mittente || '').replace(/<[^>]*>/g, '').replace(/"/g, '').trim();
@@ -227,6 +261,24 @@ async function testoPdf(bytes: Uint8Array): Promise<string> {
   const pdf = await getDocumentProxy(new Uint8Array(bytes));
   const { text } = await extractText(pdf, { mergePages: false });
   return (text as string[]).join('\n');
+}
+
+// carica i cambi BCE dei 10 giorni fino alla data (fine settimana e festivi: vale l'ultimo giorno lavorativo)
+async function caricaCambi(valuta: string | null, data: string | null): Promise<number> {
+  const v = String(valuta || '').toUpperCase();
+  if (!/^[A-Z]{3}$/.test(v) || v === 'EUR' || !/^\d{4}-\d{2}-\d{2}$/.test(String(data || ''))) return 0;
+  const { data: gia } = await db.from('cambi_bce').select('data').eq('valuta', v).eq('data', data).limit(1);
+  if (gia && gia.length) return 0;
+  const da = new Date(new Date(data + 'T12:00:00Z').getTime() - 10 * 86400000).toISOString().slice(0, 10);
+  const url = 'https://data-api.ecb.europa.eu/service/data/EXR/D.' + v + '.EUR.SP00.A?startPeriod=' + da + '&endPeriod=' + data + '&format=csvdata';
+  const r = await fetch(url, { headers: { Accept: 'text/csv' } });
+  if (r.status === 404) return 0;   // nessun cambio in quei giorni
+  if (!r.ok) throw new Error('BCE ' + r.status);
+  const righe = leggiCsvBce(await r.text()).map((x) => ({ valuta: v, data: x.data, tasso: x.tasso }));
+  if (!righe.length) return 0;
+  const { error } = await db.from('cambi_bce').upsert(righe, { onConflict: 'valuta,data' });
+  if (error) throw new Error(error.message);
+  return righe.length;
 }
 
 /* ───────────── azioni ───────────── */
@@ -301,6 +353,7 @@ async function ricevi(body: any) {
     testo: testo.slice(0, 20000), fattura_id: null,
     data_ricezione: dataRicezione,
     pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
+    importo_eur: valuta && valuta !== 'EUR' ? euroAddebitati(testo) : null, intestatario: intestatarioDalPdf(testo),
     ...(oss ? { operazione_estera: 'nessuna' } : {}),
   };
   // il database rifiuta il carattere nullo e le coppie surrogate spaiate che certi PDF contengono nel testo
@@ -308,6 +361,8 @@ async function ricevi(body: any) {
     const v = (riga as any)[k];
     if (typeof v === 'string') (riga as any)[k] = v.replace(/\u0000/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
   }
+  // il cambio BCE del giorno serve al database per il controllo dell'autofattura (se la BCE non risponde, si riprova dall'app)
+  if (estera && valuta && valuta !== 'EUR' && dataDoc) { try { await caricaCambi(valuta, dataDoc); } catch (_) { /* non blocca l'arrivo */ } }
   const ins = await db.from('fatture_gmail').insert(riga).select('id').single();
   if (ins.error) {
     if ((ins.error as any).code === '23505') return json({ ok: true, esito: 'già ricevuta' });
@@ -350,7 +405,7 @@ async function rileggi(req: Request, prova: boolean) {
   const { data: puo } = await utente.rpc('ceraldi_puo', { p_app: 'fatture', p_scrittura: true });
   if (puo !== true) return json({ errore: 'Serve il permesso di modifica su Fatture' }, 403);
   const { data: righe, error } = await db.from('fatture_gmail')
-    .select('id,mittente,fornitore,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi')
+    .select('id,mittente,fornitore,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi,pagata_il,pagamento_rilevato,importo_eur,intestatario')
     .in('stato', ['da_leggere', 'attesa_sdi']).is('corretta_il', null).not('testo', 'is', null).limit(500);
   if (error) return json({ errore: error.message }, 500);
   let cambiate = 0; const anteprima: any[] = [];
@@ -363,6 +418,7 @@ async function rileggi(req: Request, prova: boolean) {
       importo: trovaImporto(testo), valuta, piva_fornitore: ids.esteri[0] || ids.it[0] || null,
       intestata_ceraldi: intestataCeraldi(testo), pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
       categoria: estera ? 'estera' : (intestataCeraldi(testo) ? 'ceraldi' : 'altro'),
+      importo_eur: valuta && valuta !== 'EUR' ? euroAddebitati(testo) : null, intestatario: intestatarioDalPdf(testo),
     };
     if (inoltroTuo(String(r.mittente || ''))) { const fp = fornitoreDalPdf(testo); if (fp) nuovo.fornitore = fp; }
     if (estera && serveAutofattura(testo) === 'oss' && r.operazione_estera === 'da_definire') nuovo.operazione_estera = 'nessuna';
@@ -370,11 +426,26 @@ async function rileggi(req: Request, prova: boolean) {
     Object.keys(nuovo).forEach((k) => { const v = nuovo[k]; if (v !== null && v !== undefined && String(v) !== String((r as any)[k] ?? '')) diversi[k] = v; });
     if (!Object.keys(diversi).length) continue;
     if (prova) { anteprima.push({ id: r.id, prima: Object.fromEntries(Object.keys(diversi).map((k) => [k, (r as any)[k] ?? null])), dopo: diversi }); continue; }
+    if (estera && valuta && valuta !== 'EUR') { try { await caricaCambi(valuta, String(nuovo.data_doc || r.data_doc || '')); } catch (_) { /* si riprova */ } }
     const u = await db.from('fatture_gmail').update(diversi).eq('id', r.id); if (!u.error) cambiate++;
   }
   if (prova) return json({ ok: true, prova: true, lette: (righe || []).length, anteprima });
   const { data: col } = await db.rpc('fatture_gmail_ricollega', { p_solo_id: null });
   return json({ ok: true, lette: (righe || []).length, cambiate, ricollegate: col || 0 });
+}
+
+// cambi BCE mancanti per i documenti in valuta (app con permesso su Fatture, o script con il token), poi ricalcolo
+async function cambi(body: any) {
+  const ids = (Array.isArray(body.ids) ? body.ids : []).map(Number).filter((n: number) => n > 0).slice(0, 60);
+  let q = db.from('fatture_gmail').select('id,valuta,data_doc').eq('categoria', 'estera').neq('valuta', 'EUR').not('data_doc', 'is', null);
+  if (ids.length) q = q.in('id', ids);
+  const { data: righe, error } = await q.limit(200);
+  if (error) return json({ errore: error.message }, 500);
+  const coppie = [...new Set((righe || []).map((r: any) => String(r.valuta || '').toUpperCase() + '|' + String(r.data_doc).slice(0, 10)))].slice(0, 40);
+  let caricati = 0; const errori: string[] = [];
+  for (const c of coppie) { const [v, d] = c.split('|'); try { caricati += await caricaCambi(v, d); } catch (e) { errori.push(v + ' ' + d + ': ' + String((e as Error).message || e)); } }
+  const { data: n } = await db.rpc('fatture_gmail_af_ricalcola', { p_ids: (righe || []).map((r: any) => r.id) });
+  return json({ ok: true, coppie: coppie.length, caricati, ricalcolate: n || 0, errori });
 }
 
 async function pdfUrl(req: Request, body: any) {
@@ -397,11 +468,19 @@ Deno.serve(async (req: Request) => {
       const { data } = await db.from('app_segreti').select('valore').eq('chiave', 'utenze_gmail_token').maybeSingle();
       if (!(data && data.valore && tok === data.valore)) return json({ errore: 'non autorizzato' }, 401);
       if (body.azione === 'giro') return await giro(body);
+      if (body.azione === 'cambi') return await cambi(body);
       if (body.azione !== 'ricevi') return json({ errore: 'azione non consentita' }, 401);
       return await ricevi(body);
     }
     if (body.azione === 'pdf_url') return await pdfUrl(req, body);
     if (body.azione === 'rileggi') return await rileggi(req, !!body.prova);
+    if (body.azione === 'cambi') {
+      const auth = req.headers.get('authorization') || '';
+      const utente = createClient(URL_SB, ANON, { global: { headers: { Authorization: auth } } });
+      const { data: puo } = await utente.rpc('ceraldi_puo', { p_app: 'fatture', p_scrittura: false });
+      if (puo !== true) return json({ errore: 'non autorizzato' }, 403);
+      return await cambi(body);
+    }
     return json({ errore: 'azione sconosciuta' }, 400);
   } catch (e) {
     return json({ errore: String((e as Error).message || e) }, 500);
