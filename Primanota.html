@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.62.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.63.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -43694,7 +43694,7 @@ setTimeout(function(){ try{ _utCardRiepilogo(); }catch(e){} }, 4000);
      numero e data della fattura citati nell'XML, imponibile = importo in valuta al cambio BCE. Se non torna,
      scegli tu: va bene così / da correggere / collega un'altra autofattura.
    ══════════════════════════════════════════════════════════════════════════ */
-var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {}, cand: {}, cambiChiesti: false };
+var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {}, cand: {}, cambiChiesti: false, riletti: false, f: { q: '', per: '', ord: 'data' } };
 var FE_COLS = 'id,autofattura_id,ricevuto_il,nome_file,mittente,dominio,oggetto,email_data,stato,categoria,motivo,intestata_ceraldi,fornitore,piva_fornitore,numero,data_doc,importo,valuta,fattura_id,gestita_il,operazione_estera,data_ricezione,scadenza_autofattura,autofattura_inviata_il,doppione_di,pagamento_rilevato,pagata_il,corretta_il,importo_eur,intestatario,da_chiarire,af_esito,af_esito_il,af_manuale,af_controllo';
 var FE_TIPI = [['td17', 'TD17', 'Servizi', 'servizi o abbonamenti da un fornitore estero (UE o fuori UE)'], ['td18', 'TD18', 'Beni UE', 'merce comprata da un fornitore di un paese UE'], ['td19', 'TD19', 'Beni extra UE', 'merce da fuori UE già in Italia (art. 17 c.2)'], ['nessuna', 'Non serve', 'Non serve', 'il fornitore ha già messo l\'IVA (es. sportello OSS) o non è un acquisto']];
 var FE_WEBMAIL = ['gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'yahoo.com', 'yahoo.it', 'icloud.com', 'libero.it', 'virgilio.it', 'pec.it', 'legalmail.it', 'email.it'];
@@ -43808,6 +43808,22 @@ function feLettura(){
 // certo = stesso importo nella stessa valuta al centesimo (in euro, o in dollari dall'estratto Nexi)
 // in valuta: stessi euro scritti nella ricevuta (certo) → stessi dollari dall'estratto Nexi (certo) →
 // importo compatibile col cambio BCE del giorno (la carta addebita da 1% in meno a 8% in più) → stesso periodo
+// un movimento già spiegato non può aver pagato una fattura estera: già collegato a documenti, stipendio (Presenze
+// o Riconciliazione), categoria fissata o riconosciuta (tasse, giroconti, carta, mutuo…). Stesse regole della Riconciliazione.
+function feMovSpiegato(m, fonte){
+  if(m.abbinata || m.ignorata) return 'già collegato';
+  var key = ricMovKey(m.id), id = String(m.id);
+  try{ var q = ricIndice().quoteMov[key]; if(q && q.assegnato > 0.009 && !(q.libero > 0.009)) return 'già collegato a ' + (q.docs && q.docs.length > 1 ? q.docs.length + ' fatture' : 'una fattura'); }catch(e){}
+  var bs = fonte === 'banca' && window._bonificiStipendioMap ? window._bonificiStipendioMap[m.id] : null;
+  if(bs) return 'stipendio di ' + bs.nome;
+  var ctx = RICV.ctx;
+  if(ctx){
+    var st = ctx.stip[id] || ctx.stip[key]; if(st && st.length) return 'stipendio di ' + st[0].nome;
+    var c = ctx.cat[id] || ctx.cat[key]; if(c && c.cat && RICV_CAT[c.cat]) return RICV_CAT[c.cat][0].toLowerCase();
+  }
+  var A = ricvCategoriaAuto(ricvMov(m, fonte), ctx);
+  return A && A.cat ? A.come : null;
+}
 function feCandidati(r){
   var imp = +r.importo || 0, val = r.valuta || 'EUR', cent = Math.round(imp * 100);
   var centRic = Math.round((+r.importo_eur || 0) * 100), K = r.af_controllo || {}, att = +K.atteso || 0;
@@ -43815,10 +43831,11 @@ function feCandidati(r){
   var dal = ricvPiuGiorni(rif, -7), al = ricvPiuGiorni(rif, 45);
   var tutti = [].concat((_cartaMovimenti || []).map(function(m){ return { m: m, fonte: 'carta', conto: 'Carta Nexi' + (m.cartaUltime4 ? ' ' + m.cartaUltime4 : '') }; }),
     (_bancaMovimenti || []).filter(function(m){ return +m.importo < 0; }).map(function(m){ return { m: m, fonte: 'banca', conto: m.banca || 'Banca' }; }));
-  var out = [];
+  var out = [], esclusi = [];
   tutti.forEach(function(x){
     var m = x.m, d = String(m.data || '').slice(0, 10);
     if(m.abbinata || m.ignorata || d < dal || d > al) return;
+    var spiegato = feMovSpiegato(m, x.fonte);
     var eur = Math.abs(+m.importo || 0), perche = null, certo = false;
     if(val === 'EUR' && cent > 0 && Math.round(eur * 100) === cent){ perche = 'stesso importo'; certo = true; }
     else if(val === 'EUR' && cent > 0 && Math.abs(Math.round(eur * 100) - cent) <= 10){ perche = 'differenza ' + fmt(Math.abs(eur - imp)); }
@@ -43827,10 +43844,12 @@ function feCandidati(r){
     else if(val !== 'EUR' && att > 0 && !m.valuta && eur >= att * 0.99 && eur <= att * 1.08 && Math.abs(_feGiorniTra(d, rif)) <= 5){ perche = 'importo compatibile col cambio'; }
     else if(val !== 'EUR' && !(att > 0) && Math.abs(_feGiorniTra(d, rif)) <= 3 && !m.valuta){ perche = 'stesso periodo'; }
     if(!perche) return;
+    if(spiegato){ esclusi.push({ m: m, fonte: x.fonte, perche: spiegato }); return; }
     out.push({ key: ricMovKey(m.id), m: m, fonte: x.fonte, conto: x.conto, data: d, eur: eur, perche: perche, certo: certo, dist: Math.abs(_feGiorniTra(d, rif)), cambio: val !== 'EUR' && imp > 0 ? eur / imp : null });
   });
   out.sort(function(a, b){ return (b.certo - a.certo) || (a.dist - b.dist); });
-  return out.slice(0, 6);
+  out = out.slice(0, 6); out.esclusi = esclusi;
+  return out;
 }
 function _feGiorniTra(a, b){ return Math.round((new Date(String(a).slice(0, 10) + 'T12:00:00') - new Date(String(b).slice(0, 10) + 'T12:00:00')) / 86400000); }
 // tipo di autofattura già usato per lo stesso fornitore (stessa P.IVA): lo stesso fornitore fa sempre la stessa cosa
@@ -43881,6 +43900,15 @@ async function feApri(vista){
   }catch(e){ bd.innerHTML = '<div class="sk-avviso ko">Non riesco a leggere l\'elenco: ' + esc(e.message || e) + '</div>'; return; }
   feElenco();
   feCambiMancanti();
+  feRiletturaAuto();
+}
+// quando la lettura dei PDF migliora, i documenti non corretti a mano si rileggono da soli (una volta per apertura dell'app)
+function feRiletturaAuto(){
+  if(FE.riletti) return; FE.riletti = true;
+  feChiama({ azione: 'rileggi', auto: true }).then(async function(j){
+    if(!j || j.errore || !(j.cambiate || j.ricollegate)) return;
+    await feCarica(true); feElenco(); feAggiornaFiscale();
+  }).catch(function(){});
 }
 // fatture in valuta senza il cambio BCE del giorno (la BCE non rispondeva all'arrivo): lo chiedo una volta per apertura dell'app
 function feCambiMancanti(){
@@ -43894,36 +43922,89 @@ function feCambiMancanti(){
     if(FE.aperta && document.getElementById('feSch')) feDisegnaScheda(FE.aperta);
   }).catch(function(){});
 }
+// i tre passi di una fattura estera, in breve, per l'elenco (stessa regola della scheda: fePassi)
+function feStatiChips(r){
+  var P = fePassi(r);
+  var reg = P.reg ? ['ok', '✓ Registrata'] : ['warn', 'Da registrare'];
+  var pag = P.pag ? ['ok', '✓ Pagata'] : (r.pagamento_rilevato === 'trattenuta_sumup' ? ['info', 'Trattenuta SumUp'] : ['warn', 'Da pagare']);
+  var af = ({ na: ['nd', 'Autofattura: non serve'], ok: ['ok', '✓ Autofattura'], verifica: ['warn', 'Autofattura da controllare'], correggere: ['ko', 'Autofattura da correggere'], inviata: ['info', 'Autofattura dal commercialista'] })[P.af];
+  if(!af){ var g = _feGiorni(r.scadenza_autofattura); af = [g !== null && g <= 3 ? 'ko' : 'warn', 'Autofattura da fare' + (r.scadenza_autofattura ? ' entro il ' + _feD(r.scadenza_autofattura) : '')]; }
+  return '<span class="fe-stati">' + pnChip(reg) + pnChip(pag) + pnChip(af) + '</span>';
+}
+// filtri dell'elenco: periodo (data del documento, o di arrivo se non letta), ricerca per testo o importo
+function _fePeriodo(per){
+  var d = new Date(), y = d.getFullYear(), m = d.getMonth();
+  var iso = function(a, b, c){ return a + '-' + ('0' + (b + 1)).slice(-2) + '-' + ('0' + c).slice(-2); };
+  var fineMese = function(a, b){ return new Date(a, b + 1, 0).getDate(); };
+  if(per === 'mese') return [iso(y, m, 1), iso(y, m, fineMese(y, m))];
+  if(per === 'mesePrec'){ var pm = m === 0 ? 11 : m - 1, py = m === 0 ? y - 1 : y; return [iso(py, pm, 1), iso(py, pm, fineMese(py, pm))]; }
+  if(per === 'tre'){ var t = new Date(y, m - 2, 1); return [iso(t.getFullYear(), t.getMonth(), 1), iso(y, m, fineMese(y, m))]; }
+  if(per === 'anno') return [y + '-01-01', y + '-12-31'];
+  if(per === 'annoPrec') return [(y - 1) + '-01-01', (y - 1) + '-12-31'];
+  return null;
+}
+function feNelFiltro(r){
+  var F = FE.f, P = _fePeriodo(F.per);
+  if(P){ var d = String(r.data_doc || r.email_data || r.ricevuto_il || '').slice(0, 10); if(!d || d < P[0] || d > P[1]) return false; }
+  var q = String(F.q || '').trim(); if(!q) return true;
+  var imp = /^[\d\s.,€]+$/.test(q) ? ricImportoCercato(q) : null;
+  if(imp !== null) return [r.importo, r.importo_eur].some(function(v){ return v != null && Math.abs(Math.abs(+v) - imp) < 0.02; });
+  var testo = [r.fornitore, r.dominio, r.mittente, r.numero, r.nome_file, r.oggetto, r.piva_fornitore, r.intestatario].join(' ').toLowerCase();
+  return q.toLowerCase().split(/\s+/).every(function(w){ return testo.indexOf(w) >= 0; });
+}
 function feElenco(){
   var mo = document.getElementById('feOv'); if(!mo) return;
   var bd = mo.querySelector('.pn-sh-bd');
-  var gr = { dafare: [], attesa: [], fatte: [], archivio: [] };
-  FE.righe.forEach(function(r){ gr[feGruppo(r)].push(r); });
   var L = feLettura(), af = feAutofattureDaFare(), h = '';
   // la posta: quando ha letto l'ultima volta e il pulsante per leggere adesso
   h += '<div class="sk-riga" style="margin-bottom:10px"><div class="sk-riga-m"><b>' + (L.ferma ? '⚠️ La lettura della posta è ferma' : '✉️ Posta letta ' + (L.giorni === 0 ? 'oggi' : L.giorni === 1 ? 'ieri' : 'il ' + _feD(L.ultimo))) + '</b>' +
        '<small>' + (L.ferma ? (L.ultimo ? 'Ultima lettura il ' + _feD(L.ultimo) + '. ' : '') + 'Premi «Leggi adesso». Se non riparte, aggiorna lo script: <a href="#" onclick="_utGmail();return false">istruzioni</a>.' : 'Ogni mattina lo script legge la casella della società e porta qui i PDF.' + (L.segnale ? '' : ' <a href="#" onclick="_utGmail();return false">Aggiorna lo script</a> per avere l\'avviso se si ferma.')) + '</small></div>' +
        '<button class="sk-btn sm' + (L.ferma ? ' prim' : '') + '" onclick="feLeggiOra(this)">Leggi adesso</button></div>';
   if(af.length && af[0].giorni <= 10) h += '<div class="sk-avviso' + (af[0].giorni <= 3 ? ' ko' : '') + '" style="margin:0 0 10px"><b>Autofattura da far fare:</b> ' + af.filter(function(a){ return a.giorni <= 10; }).slice(0, 3).map(function(a){ return '<a href="#" onclick="feScheda(' + a.r.id + ');return false" style="color:inherit">' + esc(a.r.fornitore || 'fornitore') + '</a> ' + _feQuando(a.giorni); }).join(' · ') + '</div>';
-  h += '<div class="pa-seg" style="margin:0 0 12px">' + [['dafare', 'Da fare'], ['attesa', 'In attesa'], ['fatte', 'Fatte'], ['archivio', 'Archivio']].map(function(v){
-    return '<button class="' + (FE.vista === v[0] ? 'on' : '') + '" onclick="FE.vista=\'' + v[0] + '\';feElenco()">' + v[1] + (gr[v[0]].length ? ' ' + gr[v[0]].length : '') + '</button>';
-  }).join('') + '</div>';
-  var spiega = { dafare: 'Qui solo quello che aspetta te: fatture estere da registrare, pagare o mandare al commercialista, e documenti di cui decidere cosa sono.', attesa: 'Non devi fare niente: aspettiamo l\'autofattura dal commercialista o la fattura italiana dal SdI. Arrivate, si chiudono da sole.', fatte: 'Fatture estere complete (registrate, pagate, autofattura fatta) e documenti già nel registro.', archivio: 'Doppioni, documenti che non sono fatture e mittenti ignorati. Nulla è cancellato: puoi rimetterli.' };
-  h += '<div class="an-intro" style="margin-top:0">' + spiega[FE.vista] + '</div>';
-  var lista = gr[FE.vista].slice().sort(function(a, b){
-    if(FE.vista === 'dafare'){ var ea = a.categoria === 'estera' ? 0 : 1, eb = b.categoria === 'estera' ? 0 : 1; if(ea !== eb) return ea - eb; }
-    return String(b.email_data || b.ricevuto_il || '').localeCompare(String(a.email_data || a.ricevuto_il || ''));
-  });
-  if(!lista.length) h += '<div class="an-vuoto"><b>' + (FE.vista === 'dafare' ? 'Niente da fare' : 'Niente qui') + '</b>' + (FE.vista === 'dafare' ? 'Quando arriva una fattura estera in posta te la porto qui.' : '') + '</div>';
-  else lista.slice(0, 150).forEach(function(r){
-    var t = feProssimo(r);
-    h += '<button class="sk-riga tap" onclick="feScheda(' + r.id + ')"><span class="sk-riga-m"><b>' + esc(r.fornitore || r.dominio || 'Mittente sconosciuto') + '</b>' +
-      '<small>' + (r.numero ? 'n. ' + esc(r.numero) + ' · ' : '') + (r.data_doc ? _feD(r.data_doc) : 'data non letta') + (r.categoria !== 'estera' && FE.vista === 'dafare' ? ' · ' + esc(r.nome_file || '') : '') + '</small></span>' +
-      '<span class="sk-chips"><span class="sk-riga-v">' + _feImp(r.importo, r.valuta) + '</span>' + pnChip(t) + '</span></button>';
-  });
-  if(FE.vista === 'dafare' || FE.vista === 'attesa') h += '<div class="pa-nota">Le fatture italiane non vanno registrate da qui: arrivano dal SdI e si collegano da sole. Una fattura estera entra nel registro solo quando la confermi tu.</div>';
+  // filtri: restano fissi mentre scrivi (si ridisegna solo l'elenco sotto)
+  var F = FE.f;
+  h += '<div class="fe-filtri"><input id="feCerca" type="search" placeholder="Cerca fornitore, numero, file o importo" value="' + esc(F.q) + '" oninput="FE.f.q=this.value;feElencoLista()">' +
+       '<select onchange="FE.f.per=this.value;feElencoLista()" aria-label="Periodo">' + [['', 'Tutte le date'], ['mese', 'Questo mese'], ['mesePrec', 'Mese scorso'], ['tre', 'Ultimi 3 mesi'], ['anno', 'Quest\'anno'], ['annoPrec', 'Anno scorso']].map(function(o){ return '<option value="' + o[0] + '"' + (F.per === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>' +
+       '<select onchange="FE.f.ord=this.value;feElencoLista()" aria-label="Ordine">' + [['data', 'Più recenti'], ['imp', 'Importo più alto'], ['forn', 'Fornitore A-Z']].map(function(o){ return '<option value="' + o[0] + '"' + (F.ord === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select></div>';
+  h += '<div id="feLista"></div>';
   h += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px"><button class="sk-btn sm" onclick="feRileggi(this)">Rileggi i documenti</button><button class="sk-btn sm" onclick="feValuteArchivio(this)">Valute dagli estratti Nexi</button></div>';
   bd.innerHTML = h;
+  feElencoLista();
+}
+function feElencoLista(){
+  var box = document.getElementById('feLista'); if(!box) return;
+  var gr = { dafare: [], attesa: [], fatte: [], archivio: [] }, filtro = !!(String(FE.f.q || '').trim() || FE.f.per), h = '';
+  FE.righe.forEach(function(r){ if(feNelFiltro(r)) gr[feGruppo(r)].push(r); });
+  h += '<div class="pa-seg" style="margin:0 0 12px">' + [['dafare', 'Da fare'], ['attesa', 'In attesa'], ['fatte', 'Fatte'], ['archivio', 'Archivio']].map(function(v){
+    return '<button class="' + (FE.vista === v[0] ? 'on' : '') + '" onclick="FE.vista=\'' + v[0] + '\';feElencoLista()">' + v[1] + (gr[v[0]].length ? ' ' + gr[v[0]].length : '') + '</button>';
+  }).join('') + '</div>';
+  var spiega = { dafare: 'Qui solo quello che aspetta te: fatture estere da registrare, pagare o mandare al commercialista, e documenti di cui decidere cosa sono.', attesa: 'Non devi fare niente: aspettiamo l\'autofattura dal commercialista o la fattura italiana dal SdI. Arrivate, si chiudono da sole.', fatte: 'Fatture estere complete (registrate, pagate, autofattura fatta) e documenti già nel registro.', archivio: 'Doppioni e documenti che non sono fatture (scontrini, bonifici, solleciti, bolle…), con il motivo. Nulla è cancellato: puoi rimetterli.' };
+  if(!filtro) h += '<div class="an-intro" style="margin-top:0">' + spiega[FE.vista] + '</div>';
+  var ord = FE.f.ord, lista = gr[FE.vista].slice().sort(function(a, b){
+    if(ord === 'imp') return (Math.abs(+b.importo_eur || +b.importo || 0)) - (Math.abs(+a.importo_eur || +a.importo || 0));
+    if(ord === 'forn') return String(a.fornitore || a.dominio || '').localeCompare(String(b.fornitore || b.dominio || ''), 'it');
+    if(FE.vista === 'dafare'){ var ea = a.categoria === 'estera' ? 0 : 1, eb = b.categoria === 'estera' ? 0 : 1; if(ea !== eb) return ea - eb; }
+    return String(b.data_doc || b.email_data || b.ricevuto_il || '').localeCompare(String(a.data_doc || a.email_data || a.ricevuto_il || ''));
+  });
+  // totali della lista, per valuta (le fatture in valuta non si sommano agli euro)
+  if(lista.length){
+    var tot = {}; lista.forEach(function(r){ if(r.importo == null || r.doppione_di) return; var v = r.valuta || 'EUR'; tot[v] = (tot[v] || 0) + (+r.importo || 0); });
+    var vs = Object.keys(tot).sort(function(a, b){ return a === 'EUR' ? -1 : b === 'EUR' ? 1 : a.localeCompare(b); });
+    h += '<div class="fe-tot"><span>' + lista.length + (lista.length === 1 ? ' documento' : ' documenti') + (filtro ? ' trovati' : '') + '</span><b>' + (vs.length ? vs.map(function(v){ return _feImp(Math.round(tot[v] * 100) / 100, v); }).join(' + ') : '') + '</b></div>';
+  }
+  if(!lista.length) h += '<div class="an-vuoto"><b>' + (filtro ? 'Nessun documento con questi filtri' : FE.vista === 'dafare' ? 'Niente da fare' : 'Niente qui') + '</b>' + (filtro ? '<a href="#" onclick="FE.f={q:\'\',per:\'\',ord:FE.f.ord};feElenco();return false">Togli i filtri</a>' : FE.vista === 'dafare' ? 'Quando arriva una fattura estera in posta te la porto qui.' : '') + '</div>';
+  else lista.slice(0, 200).forEach(function(r){
+    var estera = r.categoria === 'estera', chiusa = r.stato === 'scartata' || r.stato === 'ignorata';
+    var sotto = (r.numero ? 'n. ' + esc(r.numero) + ' · ' : '') + (r.data_doc ? _feD(r.data_doc) : 'data non letta');
+    if(chiusa) sotto += '<br>' + esc(String(r.motivo || (r.stato === 'ignorata' ? 'mittente ignorato' : 'non è una fattura')).replace(/^scartata: /, '').split(' · ')[0]);
+    else if(!estera && r.stato === 'da_leggere') sotto += ' · ' + esc(r.nome_file || '');
+    h += '<button class="sk-riga tap" onclick="feScheda(' + r.id + ')"><span class="sk-riga-m"><b>' + esc(r.fornitore || r.dominio || 'Mittente sconosciuto') + '</b>' +
+      '<small>' + sotto + '</small>' + (estera && !chiusa ? feStatiChips(r) : '') + '</span>' +
+      '<span class="sk-chips"><span class="sk-riga-v">' + _feImp(r.importo, r.valuta) + '</span>' + (estera && !chiusa ? '' : pnChip(feProssimo(r))) + '</span></button>';
+  });
+  if(lista.length > 200) h += '<div class="pa-nota">Mostro i primi 200: usa la ricerca o il periodo per trovare gli altri.</div>';
+  if(FE.vista === 'dafare' || FE.vista === 'attesa') h += '<div class="pa-nota">Le fatture italiane non vanno registrate da qui: arrivano dal SdI e si collegano da sole. Una fattura estera entra nel registro solo quando la confermi tu.</div>';
+  box.innerHTML = h;
 }
 
 /* ══ SCHEDA ══ */
@@ -43952,6 +44033,7 @@ function feDisegnaScheda(id){
     h += feSchedaNonEstera(r);
     if(r.stato === 'da_leggere') piede = '<div class="sk-btns" style="margin:0"><button class="sk-btn prim" onclick="feDecidi(' + id + ',\'estera\')">È una fattura estera</button><button class="sk-btn" onclick="feDecidi(' + id + ',\'italiana\')">Fattura italiana</button><button class="sk-btn" onclick="feDecidi(' + id + ',\'scarta\')">Non è una fattura</button></div>';
   } else {
+    if(!P.pag && !RICV.ctx && !RICV.inCarica && typeof ricvCaricaContesto === 'function') ricvCaricaContesto().then(function(){ var rr = feRiga(id); if(rr && FE.sel[id] && !feCandidati(rr).some(function(c){ return c.key === FE.sel[id]; })) FE.sel[id] = undefined; if(FE.aperta === id && document.getElementById('feSch')) feDisegnaScheda(id); }).catch(function(){});
     var _h2 = feSchedaPasso2(r, P);   // decide anche il movimento proposto
     var sel = FE.sel[id] && feCandidati(r).find(function(c){ return c.key === FE.sel[id]; });
     if(!P.reg) piede = '<button class="sk-btn prim big" onclick="feRegistra(' + id + ',this)">' + (sel ? 'Registra e collega il pagamento' : (r.pagamento_rilevato === 'trattenuta_sumup' ? 'Registra (pagata con trattenuta SumUp)' : 'Registra nel registro')) + '</button>';
@@ -44002,11 +44084,12 @@ function feSchedaPasso2(r, P){
   if(FE.sel[r.id] === undefined){ var cert = C.filter(function(x){ return x.certo; }); FE.sel[r.id] = cert.length === 1 ? cert[0].key : null; }
   var sel = FE.sel[r.id];
   if(r.pagata_il) c += '<div class="an-intro" style="margin:0 4px 8px">Nel documento risulta pagata il <b>' + _feD(r.pagata_il) + '</b>.</div>';
+  if(C.esclusi && C.esclusi.length) c += '<div class="an-intro" style="margin:0 4px 8px">Non propongo ' + (C.esclusi.length === 1 ? '1 movimento' : C.esclusi.length + ' movimenti') + ' con importo simile perché ' + (C.esclusi.length === 1 ? 'è' : 'sono') + ' già spiegat' + (C.esclusi.length === 1 ? 'o' : 'i') + ': ' + C.esclusi.slice(0, 3).map(function(e){ return '<b>' + esc(ricvTitolo(ricvMov(e.m, e.fonte))) + '</b> ' + fmt(Math.abs(+e.m.importo || 0)) + ' (' + esc(e.perche) + ')'; }).join(', ') + (C.esclusi.length > 3 ? '…' : '') + '.</div>';
   if(!C.length) c += '<div class="sk-riga"><span class="sk-riga-m"><b>Nessun movimento trovato</b><small>' + (r.valuta && r.valuta !== 'EUR' ? 'È in ' + esc(r.valuta) + ': in carta trovo l\'addebito solo se l\'estratto Nexi riporta l\'importo in ' + esc(r.valuta) + ' (carica l\'estratto del mese o usa «Valute dagli estratti Nexi»).' : 'Nessun addebito di ' + fmt(r.importo) + ' su carta o banca vicino alla data. Carica l\'estratto del mese, oppure registrala e collegala dopo da Cassa → Riconciliazione.') + '</small></span></div>';
   else {
     c += C.map(function(x){
       var on = sel === x.key;
-      return '<button class="sk-riga tap fe-mov' + (on ? ' on' : '') + '" onclick="feSelPag(' + r.id + ',\'' + esc(x.key) + '\')"><span class="fe-radio"></span><span class="sk-riga-m"><b>' + esc(ricvBello(String(x.m.descrizione || '')).slice(0, 44)) + '</b><small>' + esc(x.conto) + ' · ' + _feD(x.data) + ' · ' + (x.certo ? '<b style="color:var(--pn-ok)">' + esc(x.perche) + '</b>' : esc(x.perche)) + (x.m.valuta && !x.certo ? ' · ' + _feImp(x.m.importoValuta, x.m.valuta) : '') + (x.cambio ? '<br>cambio della carta: 1 ' + esc(r.valuta) + ' = ' + x.cambio.toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' + (r.af_controllo && r.af_controllo.cambio ? ' · BCE ' + (1 / r.af_controllo.cambio).toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' : '') : '') + '</small></span><span class="sk-riga-v">' + fmt(x.eur) + '</span></button>';
+      return '<button class="sk-riga tap fe-mov' + (on ? ' on' : '') + '" onclick="feSelPag(' + r.id + ',\'' + esc(x.key) + '\')"><span class="fe-radio"></span><span class="sk-riga-m"><b>' + esc(ricvTitolo(ricvMov(x.m, x.fonte))) + '</b><small>' + (x.fonte === 'banca' ? esc(String(x.m.descrizione || '').replace(/\s+/g, ' ').slice(0, 90)) + '<br>' : '') + esc(x.conto) + ' · ' + _feD(x.data) + ' · ' + (x.certo ? '<b style="color:var(--pn-ok)">' + esc(x.perche) + '</b>' : esc(x.perche)) + (x.m.valuta && !x.certo ? ' · ' + _feImp(x.m.importoValuta, x.m.valuta) : '') + (x.cambio ? '<br>cambio della carta: 1 ' + esc(r.valuta) + ' = ' + x.cambio.toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' + (r.af_controllo && r.af_controllo.cambio ? ' · BCE ' + (1 / r.af_controllo.cambio).toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' : '') : '') + '</small></span><span class="sk-riga-v">' + fmt(x.eur) + '</span></button>';
     }).join('');
     c += '<div class="an-intro" style="margin:6px 4px 0">' + (sel ? 'Il movimento scelto si collega alla fattura con la Riconciliazione: lo vedrai anche in Cassa.' : 'Tocca il movimento giusto. ' + (C.some(function(x){ return x.certo; }) ? 'Quello verde ha lo stesso importo al centesimo.' : (r.valuta && r.valuta !== 'EUR' ? 'Nessuno è sicuro al centesimo: la carta usa un cambio suo, di solito 1-5% peggiore di quello BCE. Scegli quello della data giusta solo se sei sicuro.' : 'Nessuno ha lo stesso importo esatto: scegli solo se sei sicuro.'))) + '</div>';
   }
@@ -44228,7 +44311,7 @@ async function feInviata(id, annulla){
 }
 async function feDecidi(id, cosa){
   var r = feRiga(id); if(!r) return;
-  var campi = cosa === 'estera' ? { categoria: 'estera' } : cosa === 'italiana' ? { stato: 'attesa_sdi' } : { stato: 'scartata', gestita_il: new Date().toISOString() };
+  var campi = cosa === 'estera' ? { categoria: 'estera' } : cosa === 'italiana' ? { stato: 'attesa_sdi', categoria: 'italiana' } : { stato: 'scartata', gestita_il: new Date().toISOString() };
   if(cosa !== 'scarta' && r.intestata_ceraldi === false) campi.da_chiarire = 'tenuta';   // l'hai deciso tu: la regola «non intestata» non la scarta
   try{
     await fePatch(id, campi);
@@ -44472,6 +44555,11 @@ html:not([data-theme="dark"]){--ink3:#6C6C70;--pn-ok:#1a7a3a;--pn-warn:#9a5300;-
 
 /* P0.3 — scheda: «Pagata» e accanto lo stato in banca */
 .sk-chips{display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.fe-stati{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.fe-stati .pn-chip{font-size:10.5px;padding:2px 7px}
+.fe-filtri{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}.fe-filtri input{flex:1 1 100%;min-width:0}.fe-filtri select{flex:1 1 40%;min-width:0}
+.fe-filtri input,.fe-filtri select{box-sizing:border-box;padding:9px 11px;border-radius:12px;border:.5px solid var(--ds-hair,var(--sep));background:var(--surface);font:inherit;font-size:15px;color:var(--ink)}
+.fe-filtri input:focus,.fe-filtri select:focus{outline:none;box-shadow:0 0 0 4px rgba(10,132,255,.14)}
+.fe-tot{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:0 4px 8px;font-size:13px;opacity:.75}.fe-tot b{font-variant-numeric:tabular-nums}
 
 /* P0.7 — Riconciliazione: intestazione e scelta del conto (queste classi non
    avevano nessuno stile). I colori di ogni conto restano quelli di prima. */
