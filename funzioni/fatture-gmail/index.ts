@@ -5,6 +5,10 @@
 // Regole deterministiche: nessuna AI. Il collegamento a una fattura già presente si fa solo su riferimenti
 // verificabili (P.IVA + numero, oppure data + importo al centesimo con una sola fattura): lo fa il database
 // con fatture_gmail_ricollega(), all'arrivo e ogni volta che entra una fattura nel registro.
+// v4.2 (10/12/2026): importo = totale e non subtotale (prima «Subtotale 500» batteva «Totale 475» dopo lo sconto),
+// fornitore dal PDF per le mail che inoltri da solo (anche da ceraldicontabilita@), «Pagamento di … effettuato in data …».
+// v4.1 (10/12/2026): il testo dei PDF viene ripulito dal carattere nullo e dalle coppie surrogate spaiate,
+// che il database rifiuta («unsupported Unicode escape sequence»): prima certi PDF davano errore e non venivano salvati.
 // v4 (10/12/2026): lettura più precisa (numero anche dal nome del file, data vera di MongoDB, totali in colonna,
 // P.I.), pagamento scritto nel documento (SumUp lo trattiene, «PAID …»), niente autofattura se l'IVA è già
 // addebitata con l'OSS, avviso nella campanella di Fatture, «giro» (lo script segnala che ha girato) e
@@ -106,7 +110,7 @@ function trovaImporto(testo: string): number | null {
   const paid = testo.match(/^PAID\s+[A-Za-z]{3,9}\s+\d{1,2},\s+20\d{2}\s+((?:[$€£]?\s*[0-9][0-9.,]*\s*){2,6})$/im);
   if (paid) { const v = paid[1].trim().split(/\s+(?=[$€£]?\d)/); const n = parseNumero(v[v.length - 1].replace(/[^0-9.,']/g, '')); if (n !== null && n > 0) return n; }
   // l'importo deve stare sulla STESSA riga dell'etichetta (prima «Somma totale:\n1.135,00» prendeva il subtotale)
-  const re = /(?:importo\s+(?:fattura|totale|da\s+pagare|dovuto)|totale(?:[ \t]+(?:fattura|documento|da[ \t]+pagare|complessivo|iva[ \t]+inclusa))?|total(?:[ \t]+(?:due|amount|eur|usd|incl[^\d\n]{0,12}))?|amount[ \t]+(?:due|paid)|grand[ \t]+total|balance[ \t]+due|gesamtbetrag|rechnungsbetrag)[ \t]*[:\-]?[ \t]*(?:€|EUR|\$|USD|£|GBP|CHF)?[ \t]*([0-9][0-9.,']{0,14}[0-9])/gi;
+  const re = /\b(?:importo\s+(?:fattura|totale|da\s+pagare|dovuto)|totale(?:[ \t]+(?:fattura|documento|da[ \t]+pagare|complessivo|iva[ \t]+inclusa))?|total(?:[ \t]+(?:due|amount|eur|usd|incl[^\d\n]{0,12}))?|amount[ \t]+(?:due|paid)|grand[ \t]+total|balance[ \t]+due|gesamtbetrag|rechnungsbetrag)[ \t]*[:\-]?[ \t]*(?:€|EUR|\$|USD|£|GBP|CHF)?[ \t]*([0-9][0-9.,']{0,14}[0-9])/gi;
   let best: number | null = null, m: RegExpExecArray | null;
   while ((m = re.exec(testo))) { const n = parseNumero(m[1]); if (n !== null && n < 10_000_000 && (best === null || n > best)) best = n; }
   return best;
@@ -154,6 +158,7 @@ function pagamentoRilevato(testo: string): string | null {
 function pagatoIl(testo: string): string | null {
   const a = testo.match(/^PAID\s+([A-Za-z]{3,9}\s+\d{1,2},\s+20\d{2})/im); if (a) return primaData(a[1]);
   const b = testo.match(/pagamento\s*\([^)]*\)\s*:\s*(\d{1,2}[.\/]\d{1,2}[.\/]20\d{2})/i); if (b) return primaData(b[1]);
+  const c = testo.match(/pagamento\s+di\s+[0-9.,]+\s*[A-Z]{3}\s+effettuato\s+in\s+data\s+(\d{1,2}\s+[A-Za-zàù]{3,9}\.?\s+20\d{2})/i); if (c) return primaData(c[1]);
   return null;
 }
 // serve l'autofattura? NO se il fornitore ha già addebitato l'IVA con lo sportello OSS (vendita «a privato»)
@@ -193,7 +198,16 @@ function dominioDi(mittente: string): string {
 
 // La mail l'hai mandata tu (inoltro alla casella della società): il mittente non è il fornitore.
 function inoltroTuo(mittente: string): boolean {
-  return /ceraldigroupsrl@gmail\.com|valerio\.ceraldi@gmail\.com/i.test(String(mittente || '')) || /^\s*"?ceraldi"?\s*</i.test(String(mittente || ''));
+  return /ceraldigroupsrl@gmail\.com|valerio\.ceraldi@gmail\.com|ceraldicontabilita@gmail\.com/i.test(String(mittente || '')) || /^\s*"?ceraldi"?\s*</i.test(String(mittente || ''));
+}
+
+// v4.2: mail inoltrata da te: il fornitore è la ragione sociale scritta nel PDF (nome in maiuscolo + forma societaria,
+// es. «EMERGENT LABS INC»). Se non c'è, resta vuoto e lo scegli tu nell'app.
+function fornitoreDalPdf(testo: string): string | null {
+  const re = /\b([A-Z][A-Z0-9&.'\-]*(?:\s+[A-Z0-9&.'\-]+){0,4}\s+(?:INC\.?|LLC|LTD\.?|LIMITED|GMBH|B\.V\.|BV|S\.A\.|SAS|SARL|OY|CORP\.?|CORPORATION|S\.R\.L\.|SRL|S\.P\.A\.|SPA|AB|AG|PLC))(?![A-Za-z0-9])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(testo))) if (!/CERALDI/.test(m[1])) return m[1].trim().slice(0, 120);
+  return null;
 }
 
 function nomeFornitore(mittente: string, dominio: string): string | null {
@@ -257,7 +271,7 @@ async function ricevi(body: any) {
   const dataDoc = trovaDataTutto(testo, nome);
   const importo = trovaImporto(testo);
   const pivaForn = ids.esteri[0] || ids.it[0] || null;
-  const fornitore = nomeFornitore(em.mittente, dominio);
+  const fornitore = nomeFornitore(em.mittente, dominio) || (inoltroTuo(em.mittente) ? fornitoreDalPdf(testo) : null);
 
   const motivi: string[] = [];
   if (scarto) motivi.push('scartata: ' + scarto);
@@ -289,6 +303,11 @@ async function ricevi(body: any) {
     pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
     ...(oss ? { operazione_estera: 'nessuna' } : {}),
   };
+  // il database rifiuta il carattere nullo e le coppie surrogate spaiate che certi PDF contengono nel testo
+  for (const k of Object.keys(riga)) {
+    const v = (riga as any)[k];
+    if (typeof v === 'string') (riga as any)[k] = v.replace(/\u0000/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+  }
   const ins = await db.from('fatture_gmail').insert(riga).select('id').single();
   if (ins.error) {
     if ((ins.error as any).code === '23505') return json({ ok: true, esito: 'già ricevuta' });
@@ -331,7 +350,7 @@ async function rileggi(req: Request, prova: boolean) {
   const { data: puo } = await utente.rpc('ceraldi_puo', { p_app: 'fatture', p_scrittura: true });
   if (puo !== true) return json({ errore: 'Serve il permesso di modifica su Fatture' }, 403);
   const { data: righe, error } = await db.from('fatture_gmail')
-    .select('id,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi')
+    .select('id,mittente,fornitore,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi')
     .in('stato', ['da_leggere', 'attesa_sdi']).is('corretta_il', null).not('testo', 'is', null).limit(500);
   if (error) return json({ errore: error.message }, 500);
   let cambiate = 0; const anteprima: any[] = [];
@@ -345,6 +364,7 @@ async function rileggi(req: Request, prova: boolean) {
       intestata_ceraldi: intestataCeraldi(testo), pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
       categoria: estera ? 'estera' : (intestataCeraldi(testo) ? 'ceraldi' : 'altro'),
     };
+    if (inoltroTuo(String(r.mittente || ''))) { const fp = fornitoreDalPdf(testo); if (fp) nuovo.fornitore = fp; }
     if (estera && serveAutofattura(testo) === 'oss' && r.operazione_estera === 'da_definire') nuovo.operazione_estera = 'nessuna';
     const diversi: Record<string, unknown> = {};
     Object.keys(nuovo).forEach((k) => { const v = nuovo[k]; if (v !== null && v !== undefined && String(v) !== String((r as any)[k] ?? '')) diversi[k] = v; });
