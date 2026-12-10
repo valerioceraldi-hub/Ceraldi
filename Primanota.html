@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.60.1</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.61.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -3405,6 +3405,24 @@ function dbToApp(r){
 // il costo della fattura estera, che non passa dal SdI. NON si paga: il pagamento sta sulla fattura estera
 // originale (carta, PayPal, bonifico). Il database la segna da sola (pagamento «autofattura», nessuna scadenza).
 function isAutofattura(f){ return !!f && (/^TD(1[6-9]|2[0-3]|27|28)$/.test(String(f.tipoDocumento || f.tipo_documento || '')) || f.pagamento === 'autofattura'); }
+// v10.61.0 — QUANTO PESA UNA FATTURA COME SPESA. Un calcolo = una funzione: ogni somma di spesa dell'app passa da qui.
+// L'autofattura non è una spesa in più: se la fattura estera è nel registro il costo lo porta lei (0); se manca,
+// vale il suo imponibile (l'IVA integrata non costa: sta a debito e a credito). Ogni altro documento: il suo importo.
+function importoSpesa(f){
+  if(!f) return 0;
+  if(!isAutofattura(f)) return +f.importo || 0;
+  var id = f.fatturaCollegataId != null ? String(f.fatturaCollegataId) : '';
+  if(id && (typeof fatture !== 'undefined' ? fatture : []).some(function(x){ return String(x.id) === id && !x.deletedAt; })) return 0;
+  if(f.totaleImponibile != null && !isNaN(+f.totaleImponibile)) return +f.totaleImponibile;
+  return Math.round(((+f.importo || 0) - ivaIntegrata(f)) * 100) / 100;
+}
+// IVA di un'autofattura: va a credito (registro acquisti) E a debito (integrazione), quindi nel saldo si annulla.
+// 0 per ogni altro documento. Usata da tutte le liquidazioni IVA dell'app.
+function ivaIntegrata(f){
+  if(!isAutofattura(f) || !f.ivaBreakdown) return 0;
+  var t = 0; Object.keys(f.ivaBreakdown).forEach(function(k){ t += +((f.ivaBreakdown[k] || {}).imposta) || 0; });
+  return Math.round(t * 100) / 100;
+}
 function appToDB(f){
   return {
     id:f.id, tipo:f.tipo||'fattura', fornitore:f.fornitore, numero:f.numero||'',
@@ -5899,7 +5917,7 @@ function aggiornaHeroCard(){
   const meseStr = ora.toISOString().slice(0,7);
   const meseLbl = ora.toLocaleDateString('it-IT',{month:'long',year:'numeric'});
   const fattureMese = fatture.filter(f=>f.data&&f.data.startsWith(meseStr)&&f.tipo!=='ddt');
-  const totaleMese = fattureMese.reduce((s,f)=>s+(f.importo||0),0);
+  const totaleMese = fattureMese.reduce((s,f)=>s+importoSpesa(f),0);
   const oggi = ora.toISOString().slice(0,10);
   // 19/09: le note di credito non si pagano (sono un credito) — escluse dai conteggi
   // v10.45.0 (audit P0.1): i numeri della Home sono quelli dei filtri del Registro
@@ -6585,7 +6603,7 @@ function _feAzzera(){
 }
 function updRiep(){
   const rows=getFiltered();
-  const sum=t=>rows.filter(f=>!t||f.pagamento===t).reduce((s,f)=>s+(f.importo||0),0);
+  const sum=t=>rows.filter(f=>!t||f.pagamento===t).reduce((s,f)=>s+importoSpesa(f),0);
   document.getElementById('totAll').textContent=fmt(sum(''));
   document.getElementById('totC').textContent=fmt(sum('contanti'));
   document.getElementById('totB').textContent=fmt(sum('bonifico'));
@@ -6887,11 +6905,11 @@ function esportaPDF(){
   // stessi dati, mai più disallineato — e le card dei totali si calcolano da
   // sole su ogni metodo di pagamento davvero presente tra le fatture
   // esportate, non da un elenco fisso che può restare indietro di nuovo.
-  const tot=rows.reduce((s,f)=>s+(f.importo||0),0);
+  const tot=rows.reduce((s,f)=>s+importoSpesa(f),0);
   const etichetteMetodo = {contanti:'Contanti',bonifico:'Bonifico',assegno:'Assegno',carta:'Carta',sdd:'SDD'};
   const metodiPresenti = [...new Set(rows.map(f=>f.pagamento||'—'))].sort();
   const cardMetodi = metodiPresenti.map(m=>{
-    const totM = rows.filter(f=>(f.pagamento||'—')===m).reduce((s,f)=>s+(f.importo||0),0);
+    const totM = rows.filter(f=>(f.pagamento||'—')===m).reduce((s,f)=>s+importoSpesa(f),0);
     return `<div class="rb"><div class="rl">${esc(etichetteMetodo[m]||m||'Non specificato')}</div><div class="rv">${fmtN(totM)}</div></div>`;
   }).join('');
   const dRows=rows.map((f,i)=>{
@@ -12638,7 +12656,7 @@ function renderFornChart(){
     return true;
   });
   const map={};
-  rows.forEach(f=>{const k=f.fornitore||'—';map[k]=(map[k]||0)+(f.importo||0);});
+  rows.forEach(f=>{const k=f.fornitore||'—';map[k]=(map[k]||0)+importoSpesa(f);});
   const sorted=Object.entries(map).sort((a,b)=>b[1]-a[1]);
   const max=sorted[0]?sorted[0][1]:1;
   const totale = sorted.reduce((s,[,v])=>s+v,0);
@@ -16001,8 +16019,8 @@ function renderChiusuraMese(){
     const nome = f.fornitore || '—';
     if(!perFornitore[nome]) perFornitore[nome] = {count:0, totale:0, conXml:0, senzaXml:0, imponibile:0, imposta:0};
     perFornitore[nome].count++;
-    perFornitore[nome].totale += (f.importo||0);
-    totTot += (f.importo||0);
+    perFornitore[nome].totale += importoSpesa(f);
+    totTot += importoSpesa(f);
 
     // "Ha XML" = ha il file XML collegato (xmlGithubPath o fatturaAllegata)
     const hasXml = !!(f.xmlGithubPath || (f.fatturaAllegata && f.fatturaAllegata !== '__github__' && f.fatturaAllegata.length > 100) || f.hasAllegata);
@@ -16151,12 +16169,12 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
   const fattNc = fatt.filter(f=>f.tipo==='nota_credito');
   const fattNormali = fatt.filter(f=>f.tipo!=='nota_credito');
 
-  const totFatt = fattNormali.reduce((s,f)=>s+(f.importo||0),0);
+  const totFatt = fattNormali.reduce((s,f)=>s+importoSpesa(f),0);
   const totNc = fattNc.reduce((s,f)=>s+(f.importo||0),0);
-  const totPagato = fattPagate.reduce((s,f)=>s+(f.importo||0),0);
+  const totPagato = fattPagate.reduce((s,f)=>s+importoSpesa(f),0);
   const totDaPagare = fattDaPagare.reduce((s,f)=>s+(f.importo||0),0);
 
-  const sumByMet = (m)=>fattPagate.filter(f=>f.pagamento===m).reduce((s,f)=>s+(f.importo||0),0);
+  const sumByMet = (m)=>fattPagate.filter(f=>f.pagamento===m).reduce((s,f)=>s+importoSpesa(f),0);
   const totContanti = sumByMet('contanti');
   const totBonifico = sumByMet('bonifico');
   const totAssegno = sumByMet('assegno');
@@ -16185,7 +16203,9 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
   },0);
   const ivaCreditoNetta = totIvaAcq - totNcIva;
   const ivaImponibileVendite = totCorr/1.10;
-  const ivaDebito = totCorr - ivaImponibileVendite;
+  const ivaDebitoCorr = totCorr - ivaImponibileVendite;
+  const ivaDebitoAf = fattNormali.reduce((s,f)=>s+ivaIntegrata(f),0); // v10.61.0: autofatture, a debito e a credito
+  const ivaDebito = ivaDebitoCorr + ivaDebitoAf;
   const ivaSaldo = ivaDebito - ivaCreditoNetta;
   // 28/09 — il saldo del mese da solo non dice se si versa: conta il credito
   // riportato dai mesi prima. Stesso calcolo dell'export "Per il commercialista".
@@ -16248,8 +16268,9 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
     ['Totale versato', '', totVers],
     [],
     ['IVA'],
-    ['IVA a debito (corrispettivi 10%)', '', ivaDebito],
+    ['IVA a debito (corrispettivi 10%)', '', ivaDebitoCorr],
     ['  Imponibile vendite', '', ivaImponibileVendite],
+    ...(ivaDebitoAf ? [['IVA a debito da autofatture (la stessa è anche a credito)', '', ivaDebitoAf]] : []),
     ['IVA a credito (acquisti)', '', totIvaAcq],
     ['  - Note di credito', '', -totNcIva],
     ['IVA a credito netta', '', ivaCreditoNetta],
@@ -16298,7 +16319,7 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
     grp.forEach(f=>{
       sheet3.push([f.dataPag||f.data||'', f.fornitore||'', f.numero||'', f.importo||0, metodo, f.assegno||'', f.note||'']);
     });
-    const tot = grp.reduce((s,f)=>s+(f.importo||0),0);
+    const tot = grp.reduce((s,f)=>s+importoSpesa(f),0);
     sheet3.push(['','','Subtotale '+metodo, tot, '','','']);
     sheet3.push([]);
   });
@@ -16316,7 +16337,7 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
     const tc = c.totale_corrispettivi||c.totaleCorrispettivi||0;
     sheet4.push([c.data, tc, c.cassa||0, c.pos||0, tc/1.10, tc-tc/1.10, c.note||'']);
   });
-  sheet4.push(['TOTALE', totCorr, totCassaInc, totPosInc, ivaImponibileVendite, ivaDebito, '']);
+  sheet4.push(['TOTALE', totCorr, totCassaInc, totPosInc, ivaImponibileVendite, ivaDebitoCorr, '']);
   const ws4 = XLSX.utils.aoa_to_sheet(sheet4);
   ws4['!cols'] = [{wch:11},{wch:18},{wch:11},{wch:11},{wch:14},{wch:11},{wch:25}];
   XLSX.utils.book_append_sheet(wb, ws4, 'Corrispettivi');
@@ -16343,7 +16364,8 @@ async function _esportaXlsxPeriodo(fatt, chMese, versMese, meseLbl, filename, so
     [],
     ['IVA A DEBITO (corrispettivi)'],
     ['Aliquota','Imponibile','Imposta'],
-    ['10%', ivaImponibileVendite, ivaDebito],
+    ['10%', ivaImponibileVendite, ivaDebitoCorr],
+    ...(ivaDebitoAf ? [['Autofatture (integrazione)', '', ivaDebitoAf]] : []),
     ['Totale debito','', ivaDebito],
     [],
     ['IVA A CREDITO (acquisti XML)'],
@@ -16445,7 +16467,7 @@ function renderSaldoIva(){
     fattMp.forEach(f => {
       if(f.ivaBreakdown) Object.values(f.ivaBreakdown).forEach(v => { ivaCreditoMp += v.imposta||0; });
     });
-    const saldoMp = ivaDebitoMp - ivaCreditoMp + creditoRiportato;
+    const saldoMp = ivaDebitoMp + fattMp.reduce((s,f)=>s+ivaIntegrata(f),0) - ivaCreditoMp + creditoRiportato;
     if(saldoMp < 0) creditoRiportato = Math.abs(saldoMp); // credito da riportare
     else creditoRiportato = 0; // debito: si azzera
   });
@@ -16454,7 +16476,7 @@ function renderSaldoIva(){
   const chiusureMese = chiusure.filter(c => c.data && c.data.startsWith(mese));
   const totCorr = chiusureMese.reduce((s,c)=>s+(c.totale_corrispettivi || c.totaleCorrispettivi || ((c.iva22||0)+(c.iva10||0)+(c.iva4||0))), 0);
   const impDebito = totCorr / 1.10;
-  const ivaDebito = totCorr - impDebito;
+  const ivaDebito = totCorr - impDebito + fatture.filter(f => f.tipo !== 'ddt' && f.data && f.data.startsWith(mese)).reduce((s,f)=>s+ivaIntegrata(f),0);
 
   // IVA a CREDITO dalle fatture XML del mese
   const fattMese = fatture.filter(f => f.tipo !== 'ddt' && f.data && f.data.startsWith(mese));
@@ -16549,7 +16571,7 @@ function _renderSaldoAnno(anno, meseCorrente){
     const label = new Date(anno, m-1, 1).toLocaleString('it-IT',{month:'long'});
     const chM = (typeof chiusure!=='undefined'?chiusure:[]).filter(c=>c.data&&c.data.startsWith(mp));
     const corrM = chM.reduce((s,c)=>s+(c.totale_corrispettivi||c.totaleCorrispettivi||0),0);
-    const ivaDebM = corrM - corrM/1.10;
+    const ivaDebM = corrM - corrM/1.10 + fatture.filter(f=>f.tipo!=='ddt'&&f.data&&f.data.startsWith(mp)).reduce((s,f)=>s+ivaIntegrata(f),0);
     const fattM = fatture.filter(f=>f.tipo!=='ddt'&&f.data&&f.data.startsWith(mp)&&f.ivaBreakdown&&Object.keys(f.ivaBreakdown).length);
     let ivaCredM=0;
     fattM.forEach(f=>{ Object.values(f.ivaBreakdown).forEach(v=>{ ivaCredM+=v.imposta||0; }); });
@@ -16903,7 +16925,7 @@ setTimeout(()=>{ try{ verificaFattureSenzaXml(); }catch(e){} }, 5000);
 function _aggiornaSpesaAnno(){
   var anno = new Date().getFullYear();
   var tot = fatture.filter(function(f){return f.tipo!=='ddt'&&f.data&&f.data.startsWith(String(anno));})
-    .reduce(function(s,f){return s+(f.importo||0);},0);
+    .reduce(function(s,f){return s+importoSpesa(f);},0);
   var el = document.getElementById('spesaAnnoVal');
   if(el) el.textContent = fmt(tot);
 }
@@ -16970,7 +16992,11 @@ function renderRegistroIva(){
   html += '<div><div style="font-size:10px;color:var(--blue);opacity:.7">Fatture</div><div style="font-size:16px;font-weight:700;color:var(--blue)">'+fp.length+'</div></div>';
   html += '<div><div style="font-size:10px;color:var(--blue);opacity:.7">Tot. doc.</div><div style="font-size:16px;font-weight:700;color:var(--blue)">'+fmt(totDoc)+'</div></div>';
   html += '<div><div style="font-size:10px;color:var(--blue);opacity:.7">IVA credito</div><div style="font-size:16px;font-weight:700;color:var(--blue)">'+fmt(totIva)+'</div></div>';
-  html += '</div></div>';
+  html += '</div>';
+  // v10.61.0: le autofatture stanno qui (IVA a credito) e anche a debito nella liquidazione: si annullano
+  var _rivAf = fp.filter(isAutofattura), _rivAfIva = _rivAf.reduce(function(s,f){ return s+ivaIntegrata(f); },0);
+  if(_rivAf.length) html += '<div style="font-size:11.5px;color:var(--blue);margin-top:8px;line-height:1.4">Di cui <b>'+_rivAf.length+(_rivAf.length===1?' autofattura':' autofatture')+'</b> con IVA '+fmt(_rivAfIva)+': la stessa IVA va anche a debito nella liquidazione, quindi non cambia quanto versi.</div>';
+  html += '</div>';
   
   var bdKeys = Object.keys(bd).sort(function(a,b){return parseInt(b)-parseInt(a);});
   if(bdKeys.length){
@@ -17005,7 +17031,7 @@ function renderRegistroIva(){
     if(bdf) Object.keys(bdf).forEach(function(k){ impT+=bdf[k].imponibile||0; ivaT+=bdf[k].imposta||0; });
     html += '<div class="riv-doc'+(nc?' riv-nc':'')+'">'+
       '<div class="riv-doc-hd"><div class="riv-doc-t"><b>'+esc(f.fornitore||'—')+'</b>'+
-        '<span>'+(nc?'Nota di credito · ':'')+'N° '+esc(f.numero||'—')+' · '+_anData(f.data)+'</span></div>'+
+        '<span>'+(nc?'Nota di credito · ':'')+(isAutofattura(f)?'Autofattura '+esc(f.tipoDocumento||'')+' · ':'')+'N° '+esc(f.numero||'—')+' · '+_anData(f.data)+'</span></div>'+
         '<div class="riv-doc-i">'+(nc?'−':'')+fmt(Math.abs(f.importo||0))+'</div></div>';
     if(bdf){
       html += '<table class="riv-al"><tr><th>Aliquota</th><th>Imponibile</th><th>Imposta</th></tr>';
@@ -17072,7 +17098,11 @@ function _ivaMese(mese){
   var ivaDi=function(f){ var t=0; Object.keys(f.ivaBreakdown).forEach(function(k){ t+=f.ivaBreakdown[k].imposta||0; }); return t; };
   var credito=0, ncIva=0;
   conXml.forEach(function(f){ if(f.tipo==='nota_credito') ncIva+=ivaDi(f); else credito+=ivaDi(f); });
-  return { mese:mese, corr:corr, debito:Math.round(debito*100)/100,
+  // v10.61.0: l'IVA delle autofatture sta a credito (sopra) E a debito (integrazione): nel saldo si annulla
+  var debitoAf=fm.reduce(function(s,f){ return s+ivaIntegrata(f); },0);
+  debito+=debitoAf;
+  return { mese:mese, corr:corr, debito:Math.round(debito*100)/100, debitoAf:Math.round(debitoAf*100)/100,
+           nAf:fm.filter(function(f){ return ivaIntegrata(f)>0; }).length,
            creditoLordo:Math.round(credito*100)/100, ncIva:Math.round(ncIva*100)/100,
            credito:Math.round((credito-ncIva)*100)/100,
            nFatture:conXml.filter(function(f){return f.tipo!=='nota_credito';}).length,
@@ -17175,10 +17205,11 @@ function renderLiquidazione(){
   html += '</div>';
   
   html += '<div style="background:var(--red-light);border-radius:10px;padding:12px;margin-bottom:8px">';
-  html += '<div style="display:flex;justify-content:space-between;align-items:center"><span style="font-weight:700;font-size:13px;color:var(--red)">IVA a debito (corrispettivi)</span>';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center"><span style="font-weight:700;font-size:13px;color:var(--red)">IVA a debito'+(V.debitoAf?'':' (corrispettivi)')+'</span>';
   html += '<span style="font-weight:800;font-size:17px;color:var(--red)">'+fmt(ivaDeb)+'</span></div>';
   var _daAliq = ((typeof chiusure!=='undefined'?chiusure:[])||[]).some(function(ch){ return ch.data && String(ch.data).indexOf(mese)===0 && (ch.iva10>0||ch.iva22>0||ch.iva4>0); });
-  html += '<div style="font-size:11px;color:var(--red);opacity:.8;margin-top:4px">Corrispettivi '+fmt(totCorr)+(_daAliq?' · calcolata sulle aliquote del registratore':' · stimata al 10% (le aliquote non sono nei dati)')+'</div>';
+  html += '<div style="font-size:11px;color:var(--red);opacity:.8;margin-top:4px">Corrispettivi '+fmt(totCorr)+(V.debitoAf?' → '+fmt(ivaDeb-V.debitoAf):'')+(_daAliq?' · calcolata sulle aliquote del registratore':' · stimata al 10% (le aliquote non sono nei dati)')+'</div>';
+  if(V.debitoAf) html += '<div style="font-size:11px;color:var(--red);opacity:.8;margin-top:2px">Autofatture ('+V.nAf+') → '+fmt(V.debitoAf)+' · è la stessa IVA che trovi anche a credito: si annulla</div>';
   html += '</div>';
   
   html += '<div style="background:var(--green-light);border-radius:10px;padding:12px;margin-bottom:8px">';
@@ -17187,7 +17218,7 @@ function renderLiquidazione(){
   if(totNcIva>0){
     html += '<div style="font-size:11px;color:#1a7a3a;opacity:.8;margin-top:4px">📋 Note di credito detratte: −'+fmt(totNcIva)+'</div>';
   }
-  html += '<div style="font-size:11px;color:#1a7a3a;opacity:.75;margin-top:4px">'+fattOk.length+' fatture con XML' + (senzaXml?' · ⚠️ '+senzaXml+' senza XML escluse':'') + '</div>';
+  html += '<div style="font-size:11px;color:#1a7a3a;opacity:.75;margin-top:4px">'+fattOk.length+' fatture con XML' + (V.debitoAf?' · comprese '+fmt(V.debitoAf)+' delle autofatture':'') + (senzaXml?' · ⚠️ '+senzaXml+' senza XML escluse':'') + '</div>';
   html += '</div>';
 
   // Credito che arriva dai mesi precedenti: si vede da dove nasce e si può
@@ -28243,7 +28274,7 @@ function _crCerca(q){
   // Fornitori (con numero di fatture e totale)
   if(imp===null && !dt){
     var perF={};
-    F.forEach(function(f){ var n=f.fornitore||''; if(!n) return; var k=_crTesto(n); if(!perF[k]) perF[k]={nome:n, n:0, tot:0, daPagare:0}; perF[k].n++; perF[k].tot+=(f.importo||0); if((f.stato==='da_pagare'||f.stato==='parziale') && contaInDaPagare(f)) perF[k].daPagare++; });
+    F.forEach(function(f){ var n=f.fornitore||''; if(!n) return; var k=_crTesto(n); if(!perF[k]) perF[k]={nome:n, n:0, tot:0, daPagare:0}; perF[k].n++; perF[k].tot+=importoSpesa(f); if((f.stato==='da_pagare'||f.stato==='parziale') && contaInDaPagare(f)) perF[k].daPagare++; });
     ris.fornitori=Object.keys(perF).map(function(k){ return perF[k]; }).filter(function(x){ return contieneTutte(x.nome); }).sort(function(a,b){ return b.n-a.n; });
   }
   // Fatture
@@ -28487,7 +28518,7 @@ function _grDati(){
   for(var i=11;i>=0;i--){ var d=new Date(oggi.getFullYear(), oggi.getMonth()-i, 1); mesi.push({k:d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'), m:d.getMonth(), a:d.getFullYear(), acq:0, nFat:0, inc:0, giorni:0}); }
   var idx={}; mesi.forEach(function(x,i){ idx[x.k]=i; });
   var F=(typeof fatture!=='undefined'?fatture:[]);
-  F.forEach(function(f){ if(f.tipo==='ddt'||!f.data) return; var i=idx[String(f.data).slice(0,7)]; if(i===undefined) return; mesi[i].acq+=(f.importo||0); mesi[i].nFat++; });
+  F.forEach(function(f){ if(f.tipo==='ddt'||!f.data) return; var i=idx[String(f.data).slice(0,7)]; if(i===undefined) return; mesi[i].acq+=importoSpesa(f); mesi[i].nFat++; });
   var C=(typeof chiusure!=='undefined'?chiusure:[]);
   var perGiorno=[[],[],[],[],[],[],[]];
   C.forEach(function(c){
@@ -28499,7 +28530,7 @@ function _grDati(){
   });
   // fornitori (ultimi 12 mesi)
   var dal=mesi[0].k+'-01', perF={};
-  F.forEach(function(f){ if(f.tipo==='ddt'||!f.data||String(f.data)<dal) return; var n=f.fornitore||'—'; var k=n.toLowerCase().replace(/[^a-z0-9]/g,''); if(!perF[k]) perF[k]={nome:n, tot:0, n:0}; perF[k].tot+=(f.importo||0); perF[k].n++; });
+  F.forEach(function(f){ if(f.tipo==='ddt'||!f.data||String(f.data)<dal) return; var n=f.fornitore||'—'; var k=n.toLowerCase().replace(/[^a-z0-9]/g,''); if(!perF[k]) perF[k]={nome:n, tot:0, n:0}; perF[k].tot+=importoSpesa(f); perF[k].n++; });
   var forn=Object.keys(perF).map(function(k){ return perF[k]; }).sort(function(a,b){ return b.tot-a.tot; });
   var totAcq=mesi.reduce(function(s,x){ return s+x.acq; },0);
   var gs=perGiorno.map(function(a,i){ return {g:['Lun','Mar','Mer','Gio','Ven','Sab','Dom'][i], media:a.length?a.reduce(function(s,v){return s+v;},0)/a.length:0, n:a.length}; });
@@ -28738,7 +28769,7 @@ function _sfRender(){
   var oggi=new Date().toISOString().slice(0,10);
   var dal=new Date(); dal.setMonth(dal.getMonth()-11); dal.setDate(1); var dalK=dal.toISOString().slice(0,7);
   var fatt=F.filter(function(f){ return f.tipo!=='nota_credito'; }), nc=F.filter(function(f){ return f.tipo==='nota_credito'; });
-  var spesa12=F.filter(function(f){ return String(f.data||'').slice(0,7)>=dalK; }).reduce(function(s,f){ return s+(f.importo||0); },0);
+  var spesa12=F.filter(function(f){ return String(f.data||'').slice(0,7)>=dalK; }).reduce(function(s,f){ return s+importoSpesa(f); },0);
   var aperte=fatt.filter(function(f){ return (f.stato==='da_pagare'||f.stato==='parziale') && contaInDaPagare(f); });
   var residuo=aperte.reduce(function(s,f){ return s+Math.max(0,(f.importo||0)-(f.stato==='parziale'?(f.parzPagato||0):0)); },0);
   var scadute=aperte.filter(function(f){ return f.scadenza && f.scadenza<oggi; });
@@ -28748,7 +28779,7 @@ function _sfRender(){
   var primo=F.length?F[F.length-1].data:'';
   // andamento 12 mesi
   var mesi=[]; for(var i=11;i>=0;i--){ var d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-i); mesi.push({k:d.toISOString().slice(0,7), m:d.getMonth(), v:0}); }
-  F.forEach(function(f){ var mm=mesi.find(function(x){ return x.k===String(f.data||'').slice(0,7); }); if(mm) mm.v+=(f.importo||0); });
+  F.forEach(function(f){ var mm=mesi.find(function(x){ return x.k===String(f.data||'').slice(0,7); }); if(mm) mm.v+=importoSpesa(f); });
   var maxM=Math.max.apply(null, mesi.map(function(x){ return x.v; }).concat([1]));
   var barre=mesi.map(function(x,i){ var tip='<b>'+_GR_MESI[x.m]+' '+x.k.slice(0,4)+'</b><div>Spesa <span>'+fmt(x.v)+'</span></div>'; return '<div class="gr-vcol gr-hit" data-tip="'+esc(tip)+'" onclick="_grTip(this,this.dataset.tip)"><div class="gr-vtrack"><div class="gr-vbar gr-vbar-top" style="height:'+(x.v>0?Math.max(3,x.v/maxM*100):0)+'%;animation-delay:'+(i*30)+'ms;width:70%"></div></div><div class="gr-vlab" style="font-size:9px">'+_GR_MESI[x.m].charAt(0)+'</div></div>'; }).join('');
   // nomi diversi con la stessa P.IVA
@@ -29532,8 +29563,8 @@ function _ceDati(dal, al){
   (typeof fatture!=='undefined'?fatture:[]).forEach(function(f){
     if(f.tipo==='ddt' || !dentro(f.data)) return;
     var cat=_ceCatDi(f.fornitore)||'_nc';
-    perCat[cat]=(perCat[cat]||0)+(+f.importo||0);
-    var fk=cat+'|'+(f.fornitore||'—'); perForn[fk]=(perForn[fk]||0)+(+f.importo||0);
+    perCat[cat]=(perCat[cat]||0)+importoSpesa(f);
+    var fk=cat+'|'+(f.fornitore||'—'); perForn[fk]=(perForn[fk]||0)+importoSpesa(f);
     if(cat==='_nc') nonClass[f.fornitore||'—']=1;
     nFatt++;
   });
@@ -29679,7 +29710,7 @@ function _ceClLista(){
     var nome=f.fornitore||'—', k=_sfKey(nome);
     var x=M[k]||(M[k]={k:k, nomi:{}, n:0, tot:0, ultima:'', piva:''});
     x.nomi[nome]=(x.nomi[nome]||0)+1;
-    x.n++; x.tot+=(+f.importo||0);
+    x.n++; x.tot+=importoSpesa(f);
     if(String(f.data||'')>x.ultima) x.ultima=String(f.data||'');
     if(f.piva && !x.piva) x.piva=String(f.piva);
   });
@@ -30027,7 +30058,7 @@ function _fsControlli(mk){
   var nonRic=movs.filter(function(x){ if(!(x.importo<0) || x.abbinata || x.ignorata) return false; var k=_ceMovCat(x); return k==='bonifico'||k==='assegno'||k==='sdd'; }).length;
   var aperte=fatt.filter(function(f){ return f.tipo!=='nota_credito' && (f.stato==='da_pagare'||f.stato==='parziale') && contaInDaPagare(f); });
   return {mk:mk, fatt:fatt, conXml:conXml, senzaXml:senzaXml, ch:ch, mancanti:mancanti, giorniMese:giorniMese, movs:movs, ultimoMov:ultimoMov, bancaCompleta:bancaCompleta, nonRic:nonRic, aperte:aperte,
-    corr:ch.reduce(function(s,c){ return s+(+c.totale_corrispettivi||0); },0), totFatt:fatt.reduce(function(s,f){ return s+(+f.importo||0); },0)};
+    corr:ch.reduce(function(s,c){ return s+(+c.totale_corrispettivi||0); },0), totFatt:fatt.reduce(function(s,f){ return s+importoSpesa(f); },0)};
 }
 var _fsMeseSel=null;
 function _fsPacchettoApri(mk){
@@ -30387,7 +30418,10 @@ function _ecCostruisci(o){
       // integrazione IVA: acquisti UE / da estero e reverse charge interno
       var rc={imp:0, k:[]}, estero=X&&X.ced_paese&&X.ced_paese!=='IT';
       Object.keys(perAl).forEach(function(k){ if(/^N6/.test(k) || (estero && (/^N[237]/.test(k) || (!perAl[k].nat && !perAl[k].iva)))){ rc.imp+=perAl[k].imp; rc.k.push(k); } });
-      if(rc.imp>0.005){
+      var _afDi=rc.imp>0.005 ? F.find(function(x){ return isAutofattura(x) && String(x.fatturaCollegataId||'')===String(f.id); }) : null;
+      if(rc.imp>0.005 && _afDi){
+        avvisi.push({liv:3, tipo:'Integrazione IVA fatta', testo:etich+': autofattura '+(_afDi.numero||'')+' del '+_ecGg(_afDi.data)+' ('+(_afDi.tipoDocumento||'')+') già nel registro.'});
+      } else if(rc.imp>0.005){
         var tdI=estero ? (X.ced_paese && /^(AT|BE|BG|CY|HR|DK|EE|FI|FR|DE|GR|IE|LV|LT|LU|MT|NL|PL|PT|CZ|RO|SK|SI|ES|SE|HU)$/.test(X.ced_paese) ? 'TD18 (beni da paese UE) o TD17 (servizi dall\'estero)' : 'TD17 (servizi) o TD19 (beni) da paese extra UE') : 'TD16 (reverse charge interno)';
         integrazioni.push({data:f.data, forn:f.fornitore||'', num:num, paese:estero?X.ced_paese:'IT', imp:_ecR2(rc.imp), iva22:_ecR2(rc.imp*0.22), td:tdI});
         avvisi.push({liv:2, tipo:'Integrazione IVA (reverse charge)', testo:etich+': '+fmt(rc.imp)+' senza IVA ('+rc.k.join(', ')+')'+(estero?' da fornitore '+X.ced_paese:' in inversione contabile')+': serve il documento integrativo '+tdI+' con l\'IVA (al 22%: '+fmt(rc.imp*0.22)+'), da registrare sia a debito sia a credito. Effetto zero sul saldo ma obbligatorio, entro il 15 del mese dopo il ricevimento.'});
@@ -30426,7 +30460,7 @@ function _ecCostruisci(o){
       }
       if(_af && !righe.length) return;
       add({data:f.data, causale:_af?'AF':(nc?'NC':'FA'), causDescr:_af?('Autofattura '+((X&&X.td)||f.tipoDocumento||'')+(_orig?' di '+(_orig.fornitore||'')+' n. '+(_orig.numero||''):' (fattura estera non nel registro)')):(nc?'Nota di credito ricevuta':'Fattura di acquisto'), doc:{data:f.data, num:num}, controparte:f.fornitore, piva:(X&&(X.ced_piva||X.ced_cf))||f.piva||'', descr:(nc?'NC ':'Fatt. ')+num+' '+(f.fornitore||''), righe:righe, fid:f.id});
-      regIva.push({id:f.id, data:f.data, num:num, forn:f.fornitore||'', piva:(X&&(X.ced_piva||X.ced_cf))||f.piva||'', paese:(X&&X.ced_paese)||'', td:(X&&X.td)||(nc?'TD04':'TD01'), nc:nc, tot:nc?-tot:tot, rit:rit, dovuto:dovuto, ivaD:ivaD, perAl:perAl, xml:fonte==='xml', fonte:fonte, pag:f.pagamento||'', stato:f.stato||''});
+      regIva.push({id:f.id, af:_af, data:f.data, num:num, forn:f.fornitore||'', piva:(X&&(X.ced_piva||X.ced_cf))||f.piva||'', paese:(X&&X.ced_paese)||'', td:(X&&X.td)||(nc?'TD04':'TD01'), nc:nc, tot:nc?-tot:tot, rit:rit, dovuto:dovuto, ivaD:ivaD, perAl:perAl, xml:fonte==='xml', fonte:fonte, pag:f.pagamento||'', stato:f.stato||''});
     });
   }
 
@@ -30631,7 +30665,8 @@ function _ecLiquidazione(G){
   var d=new Date(o.dal.slice(0,7)+'-01T12:00:00'), fineMk=o.al.slice(0,7);
   var meseOggi=oggiK.slice(0,7);
   while(ord.length<240){ var mk=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); if(mk>fineMk || mk>meseOggi) break; ord.push(mk); mesi[mk]={deb:0, cred:0, credCassa:0}; d.setMonth(d.getMonth()+1); }
-  G.regIva.forEach(function(r){ var x=mesi[String(r.data).slice(0,7)]; if(!x) return; var iva=0; Object.keys(r.perAl).forEach(function(a){ iva+=(r.perAl[a].iva||0)-(r.perAl[a].ivaD||0); }); x.cred+= r.nc ? -iva : iva; });
+  G.regIva.forEach(function(r){ var x=mesi[String(r.data).slice(0,7)]; if(!x) return; var iva=0; Object.keys(r.perAl).forEach(function(a){ iva+=(r.perAl[a].iva||0)-(r.perAl[a].ivaD||0); }); x.cred+= r.nc ? -iva : iva;
+    if(r.af) x.deb+=iva; }); // v10.61.0: autofattura = IVA a credito e a debito (integrazione), nel saldo si annulla
   (G.ivaCassa||[]).forEach(function(c){ var x=mesi[String(c.data).slice(0,7)]; if(x){ x.cred+=c.iva; x.credCassa+=c.iva; } });
   G.regCorr.forEach(function(r){ var x=mesi[String(r.data).slice(0,7)]; if(!x) return; r.al.forEach(function(a){ x.deb+=a.iva; }); });
   var cop={}; (G.copertura||[]).forEach(function(c){ cop[c.mese]=c; });
@@ -31497,7 +31532,7 @@ function _fnDati(){
   (fatture||[]).forEach(function(f){
     if(f.tipo==='ddt' || !f.fornitore) return;
     var x=m[f.fornitore]=m[f.fornitore]||{nome:f.fornitore, n:0, spesa:0, res:0, scad:0, ultima:'', metodi:{}};
-    if(String(f.data||'')>=dal){ x.spesa+=(+f.importo||0); x.n++; }
+    if(String(f.data||'')>=dal){ x.spesa+=importoSpesa(f); x.n++; }
     if(f.tipo!=='nota_credito' && (f.stato==='da_pagare'||f.stato==='parziale') && contaInDaPagare(f)){ var r=Math.max(0,Math.abs(+f.importo||0)-(f.stato==='parziale'?(+f.parzPagato||0):0)); x.res+=r; if(f.scadenza && f.scadenza<oggiK) x.scad++; }
     if(String(f.data||'')>x.ultima) x.ultima=String(f.data||'');
     if(f.pagamento) x.metodi[f.pagamento]=(x.metodi[f.pagamento]||0)+1;
@@ -36802,7 +36837,7 @@ function _renderListaVero(){
   filt.forEach(function(f){
     if(f.tipo === 'ddt') return;
     if(f.tipo === 'nota_credito'){ T.nc += Math.abs(f.importo || 0); return; }
-    T.doc += Math.abs(f.importo || 0);
+    T.doc += Math.abs(importoSpesa(f));
     var A = pnAperto(f); if(A){ if(A.residuo){ T.resta += A.residuo; T.nRes++; } A.scadenze.forEach(function(x){ if(x.data < oggi){ T.scaduto += x.residuo; T.nScad++; } }); }
   });
   var cnt = document.getElementById('listaCount');
