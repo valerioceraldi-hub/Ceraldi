@@ -108,10 +108,11 @@ begin
          where id = g.id;
         g.fattura_id := fid;
         cambiati := cambiati + 1;
-      elsif g.stato = 'da_leggere' and coalesce(g.categoria, '') <> 'estera'
+      elsif g.stato = 'da_leggere' and coalesce(g.categoria, '') <> 'estera' and coalesce(g.intestata_ceraldi, true)
             and public.fatt_norm_piva(g.piva_fornitore) ~ '^[0-9]{11}$' and public.fatt_norm_piva(g.piva_fornitore) <> piva_ceraldi
             and (public.fatt_norm_num(g.numero) <> '' or coalesce(g.importo, 0) > 0) then
-        -- e) fornitore italiano con numero o importo: la fattura arriva dal SdI, non si importa a mano
+        -- e) fornitore italiano, documento intestato alla società, con numero o importo: arriva dal SdI.
+        --    (un documento NON intestato alla società, es. una bolletta personale, resta da decidere a te)
         update public.fatture_gmail set stato = 'attesa_sdi',
                motivo = coalesce(motivo, '') || ' · fornitore italiano: la fattura arriva dal SdI, non si importa a mano'
          where id = g.id;

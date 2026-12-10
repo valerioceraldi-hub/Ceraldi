@@ -127,7 +127,9 @@ function trovaNumero(testo: string): string | null {
   pats.splice(0, 0,
     new RegExp('fattura\\s+elettronica\\s+(?:numero|n\\.?)\\s*' + T, 'i'),
     new RegExp('^(?:fattura|invoice|rechnung|factura)[ \\t]+([A-Z0-9][A-Z0-9\\-\\/_.]{4,29})[ \\t]*$', 'im'),
-    new RegExp('numero[ \\t]+fattura[^\\n]*\\n[ \\t]*([A-Z0-9][A-Z0-9\\-\\/_.]{4,29})', 'i'));
+    new RegExp('numero[ \\t]+fattura[^\\n]*\\n[ \\t]*([A-Z0-9][A-Z0-9\\-\\/_.]{4,29})', 'i'),
+    // «nr. FPR 31/26 del 10/08/2026»: sezionale e numero separati da uno spazio
+    new RegExp('\\b(?:nr|n|num)\\.?[ \\t]*([A-Z]{1,5}[ \\t]\\d{1,6}\\/\\d{2,4})[ \\t]+del\\b', 'i'));
   for (const p of pats) {
     const m = testo.match(p);
     if (m) { const c = m[1].replace(/[.\-\/_]+$/, ''); if (/\d/.test(c) && !/^\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}$/.test(c) && !/^20\d{2}$/.test(c)) return c; }

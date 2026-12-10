@@ -22,6 +22,7 @@ const CHAT_DEFAULT = "5441779658";
 const KEY = "fatture_riepilogo_cfg";
 const LINK_APP = "https://valerioceraldi-hub.github.io/Ceraldi/Primanota.html#scadenze";
 const LINK_RIC = "https://valerioceraldi-hub.github.io/Ceraldi/Primanota.html#ricorrenti";
+const LINK_ESTERE = "https://valerioceraldi-hub.github.io/Ceraldi/Primanota.html#estere";
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -173,6 +174,18 @@ async function componi() {
   if (vecchieVere.length) t += `
 \u23F3 Scadute da tempo e ancora da pagare: ${eur(tot(vecchieVere))} (${vecchieVere.length})
 `;
+  try {
+    const af = (await autofattureDaFare()).filter((x) => x.scadenza_autofattura <= tra14);
+    if (af.length) {
+      t += `
+\u{1F9FE} <b>Autofatture da far fare</b> (fatture estere)
+`;
+      af.slice(0, 8).forEach((x) => t += `\u2022 entro il ${gg(x.scadenza_autofattura)} \u2014 <b>${esc(x.fornitore || x.dominio || "fornitore estero")}</b>${x.numero ? " n. " + esc(x.numero) : ""}${x.scadenza_autofattura < oggi ? " \u26A0\uFE0F scaduta" : ""}
+`);
+    }
+  } catch (e) {
+    console.error("riepilogo, autofatture:", e);
+  }
   const fisc = scadenzeFiscali(oggi, 14);
   if (fisc.length) {
     t += `
@@ -325,6 +338,24 @@ async function avvisiRicorrenti(oggi, cfg) {
   }));
   return out;
 }
+// v10.61.0 (10/12/2026): autofatture da far fare per le fatture estere arrivate in posta (fatture_gmail).
+// Stessa regola dell'app (feAutofattureDaFare): estera, non doppione, autofattura non arrivata, non mandata, serve.
+async function autofattureDaFare() {
+  const r = await fetch(`${SB_URL}/rest/v1/fatture_gmail?select=id,fornitore,dominio,numero,data_doc,scadenza_autofattura&categoria=eq.estera&stato=in.(da_leggere,importata,gia_in_registro)&doppione_di=is.null&autofattura_id=is.null&autofattura_inviata_il=is.null&operazione_estera=neq.nessuna&scadenza_autofattura=not.is.null&order=scadenza_autofattura.asc`, { headers: H });
+  const righe = await r.json().catch(() => []);
+  return Array.isArray(righe) ? righe : [];
+}
+async function avvisiAutofatture(oggi) {
+  const out = [];
+  (await autofattureDaFare()).forEach((x) => {
+    const g = Math.round((new Date(x.scadenza_autofattura + "T12:00:00Z").getTime() - new Date(oggi + "T12:00:00Z").getTime()) / 864e5);
+    if (g > 3) return;
+    out.push({ id: "fe:" + x.id, tipo: "autofattura", data: x.scadenza_autofattura, residuo: 0, autofattura: true,
+      chiave: "af|" + x.id + "|" + (g < 0 ? "scaduta" : g === 0 ? "oggi" : "vicina"),
+      frase: `Autofattura ${esc(x.fornitore || x.dominio || "fornitore estero")}${x.numero ? " n. " + esc(x.numero) : ""}: ${g < 0 ? "scaduta da " + -g + " giorni" : g === 0 ? "scade oggi" : "entro il " + gg(x.scadenza_autofattura)}. Mandala al commercialista (Fatture \u2192 Fiscale \u2192 Fatture estere).` });
+  });
+  return out;
+}
 function cfgAvvisi(cfg) {
   return Object.assign({ attivo: true, giorni: 3, giorno: true, scaduta: true }, cfg.avvisi || {});
 }
@@ -349,6 +380,11 @@ async function avvisi(body, cfg) {
   } catch (e) {
     console.error("avvisi ricorrenti:", e);
   }
+  try {
+    (await avvisiAutofatture(oggi)).forEach((x) => voci.push(x));
+  } catch (e) {
+    console.error("avvisi autofatture:", e);
+  }
   if (body.prova) return { inviato: false, attivo: A.attivo, oggi, voci, prossimi };
   if (body.auto && A.attivo === false) return { inviato: false, motivo: "avvisi spenti" };
   const log = Object.assign({}, cfg.avvisi_log || {});
@@ -358,14 +394,15 @@ async function avvisi(body, cfg) {
   const tot = scR2(nuove.reduce((s, v) => s + v.residuo, 0));
   const scad = nuove.filter((v) => v.tipo === "scaduta").length;
   const soloRic = nuove.every((v) => v.ricorrente);
-  const titolo = nuove.length === 1 ? nuove[0].tipo === "scaduta" ? "\u26A0\uFE0F Pagamento scaduto" : nuove[0].tipo === "mancato" ? "\u26A0\uFE0F Pagamento ricorrente non arrivato" : nuove[0].tipo === "nuova" ? "\u{1F501} Ho trovato un movimento che si ripete" : nuove[0].tipo === "iban" ? "\u26A0\uFE0F IBAN nuovo" : nuove[0].tipo === "diverso" ? "\u{1F501} Importo diverso dal solito" : "\u{1F4B6} Pagamento in arrivo" : `\u{1F4B6} ${nuove.length} cose da ricordare${tot > 0 ? " \xB7 " + eur(tot) : ""}`;
+  const soloAf = nuove.every((v) => v.autofattura);
+  const titolo = nuove.length === 1 && nuove[0].tipo === "autofattura" ? "\u{1F9FE} Autofattura da far fare" : nuove.length === 1 ? nuove[0].tipo === "scaduta" ? "\u26A0\uFE0F Pagamento scaduto" : nuove[0].tipo === "mancato" ? "\u26A0\uFE0F Pagamento ricorrente non arrivato" : nuove[0].tipo === "nuova" ? "\u{1F501} Ho trovato un movimento che si ripete" : nuove[0].tipo === "iban" ? "\u26A0\uFE0F IBAN nuovo" : nuove[0].tipo === "diverso" ? "\u{1F501} Importo diverso dal solito" : "\u{1F4B6} Pagamento in arrivo" : `\u{1F4B6} ${nuove.length} cose da ricordare${tot > 0 ? " \xB7 " + eur(tot) : ""}`;
   const testo = nuove.map((v) => "\u2022 " + v.frase).join("\n") + (scad && nuove.length > 1 ? `
 (${scad} non ${scad === 1 ? "risulta pagato" : "risultano pagati"})` : "");
   const sis = await segretoSistema();
   const r = await fetch(`${SB_URL}/functions/v1/notifica`, {
     method: "POST",
     headers: { ...H, "x-sistema-secret": sis },
-    body: JSON.stringify({ app: "fatture", tipo: "scadenze", titolo, testo, link: soloRic ? LINK_RIC : LINK_APP, a: "admin", telegram: "presenze_admin", dati: { voci: nuove.map((v) => ({ id: v.id, data: v.data, tipo: v.tipo })) } })
+    body: JSON.stringify({ app: "fatture", tipo: "scadenze", titolo, testo, link: soloRic ? LINK_RIC : soloAf ? LINK_ESTERE : LINK_APP, a: "admin", telegram: "presenze_admin", dati: { voci: nuove.map((v) => ({ id: v.id, data: v.data, tipo: v.tipo })) } })
   });
   const esito = await r.json().catch(() => ({}));
   const ok = r.ok && esito && esito.ok !== false;
