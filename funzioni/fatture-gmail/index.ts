@@ -5,6 +5,13 @@
 // Regole deterministiche: nessuna AI. Il collegamento a una fattura già presente si fa solo su riferimenti
 // verificabili (P.IVA + numero, oppure data + importo al centesimo con una sola fattura): lo fa il database
 // con fatture_gmail_ricollega(), all'arrivo e ogni volta che entra una fattura nel registro.
+// v6 (10/12/2026): «è una fattura?» con regole fisse (classifica): serve un titolo da fattura, il numero, la data,
+// il totale e un emittente diverso da Ceraldi Group. Fuori con il motivo: scontrini POS, bonifici, avvisi e solleciti,
+// bolle, spedizioni, quietanze, pratiche, PDF delle app Ceraldi. Fornitore estero anche dall'indirizzo (USA, Irlanda…).
+// Numero anche dal nome del file («FT 2051»). Totale: etichette e valori in colonna abbinati per posizione e
+// «NETTO A PAGARE» con il valore sulla riga sotto (prima: subtotale prima dello sconto). Ogni documento ricorda la
+// versione della lettura (lettura_versione): quando la lettura migliora, quelli non corretti a mano si rileggono
+// da soli (azione rileggi con auto, chiamata dall'app e dal giro giornaliero dello script).
 // v5 (10/12/2026): euro addebitati letti dalla ricevuta («416,60 € addebitati»), intestatario del documento
 // («Indirizzo di fatturazione …»), cambi ufficiali BCE (tabella cambi_bce, caricati all'arrivo e con l'azione
 // «cambi») per controllare l'autofattura e i pagamenti in valuta. Lo scarto dei documenti non intestati a
@@ -24,6 +31,7 @@ import { createClient } from 'jsr:@supabase/supabase-js@2';
 import { extractText, getDocumentProxy } from 'npm:unpdf@0.12.1';
 
 const BUCKET = 'bollette';
+const LETTURA = 6;   // versione della lettura: quando cambia, i documenti non corretti a mano si rileggono da soli
 const PIVA_CERALDI = Deno.env.get('PIVA_CERALDI') || '04523831214';
 const URL_SB = Deno.env.get('SUPABASE_URL')!;
 const SERVICE = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -58,6 +66,12 @@ const MESI: Record<string, number> = {
   gen: 1, jan: 1, feb: 2, mar: 3, apr: 4, mag: 5, may: 5, giu: 6, jun: 6, lug: 7, jul: 7,
   ago: 8, aug: 8, set: 9, sep: 9, ott: 10, oct: 10, nov: 11, dic: 12, dec: 12,
 };
+
+// v6: caratteri invisibili che certi PDF mettono in mezzo alle parole (glifi dell'area privata Unicode, spazi a
+// larghezza zero): SumUp scrive «MFNRDMC4\uE088202610» e il numero fattura veniva letto a metà («MFNRDMC4»)
+function pulisciTesto(t: string): string {
+  return String(t || '').replace(/[\uE000-\uF8FF\u200B-\u200D\u2060\uFEFF]/g, '');
+}
 
 function parseNumero(s: string): number | null {
   let t = (s || '').replace(/[\s']/g, '');
@@ -113,11 +127,41 @@ function trovaImporto(testo: string): number | null {
   // v4: riga del pagamento già fatto «PAID <data> $subtotale $iva $crediti $totale» (MongoDB): l'importo vero pagato
   const paid = testo.match(/^PAID\s+[A-Za-z]{3,9}\s+\d{1,2},\s+20\d{2}\s+((?:[$€£]?\s*[0-9][0-9.,]*\s*){2,6})$/im);
   if (paid) { const v = paid[1].trim().split(/\s+(?=[$€£]?\d)/); const n = parseNumero(v[v.length - 1].replace(/[^0-9.,']/g, '')); if (n !== null && n > 0) return n; }
+  // v6: «NETTO A PAGARE» / «TOTALE DOCUMENTO» con il valore sulla riga sotto, ed etichette e valori in colonna
+  const col = totaleDaColonne(testo); if (col !== null) return col;
   // l'importo deve stare sulla STESSA riga dell'etichetta (prima «Somma totale:\n1.135,00» prendeva il subtotale)
   const re = /\b(?:importo\s+(?:fattura|totale|da\s+pagare|dovuto)|totale(?:[ \t]+(?:fattura|documento|da[ \t]+pagare|complessivo|iva[ \t]+inclusa))?|total(?:[ \t]+(?:due|amount|eur|usd|incl[^\d\n]{0,12}))?|amount[ \t]+(?:due|paid)|grand[ \t]+total|balance[ \t]+due|gesamtbetrag|rechnungsbetrag)[ \t]*[:\-]?[ \t]*(?:€|EUR|\$|USD|£|GBP|CHF)?[ \t]*([0-9][0-9.,']{0,14}[0-9])/gi;
   let best: number | null = null, m: RegExpExecArray | null;
   while ((m = re.exec(testo))) { const n = parseNumero(m[1]); if (n !== null && n < 10_000_000 && (best === null || n > best)) best = n; }
   return best;
+}
+
+// v6: il totale da pagare quando etichette e valori stanno su righe diverse.
+// Rango: netto a pagare > totale documento/fattura/da pagare, somma totale, importo totale, amount due > totale generico.
+const ETICHETTA_TOT: [RegExp, number][] = [
+  [/^netto\s+a\s+pagare$/i, 3],
+  [/^(totale\s+(documento|fattura|da\s+pagare|a\s+pagare|dovuto|complessivo)|somma\s+totale|importo\s+(totale|dovuto|da\s+pagare)|amount\s+due|balance\s+due|grand\s+total|total\s+due|total\s+amount|gesamtbetrag|rechnungsbetrag)$/i, 2],
+  [/^(totale|total)$/i, 1],
+];
+const RIGA_VALORE = /^-?\s*(?:€|EUR|\$|USD|£|GBP|CHF)?\s*-?([0-9]{1,3}(?:[.' ][0-9]{3})*(?:[.,][0-9]{2})|[0-9]+(?:[.,][0-9]{2}))\s*-?\s*(?:€|EUR|\$|USD|£|GBP|CHF)?$/;
+const RIGA_ETICHETTA = /^[A-Za-zÀ-ÿ'.\s]{2,40}:?$/;
+function totaleDaColonne(testo: string): number | null {
+  const righe = testo.split(/\r?\n/).map((r) => r.trim()).filter((r) => r !== '');
+  const rango = (et: string) => { const e = et.replace(/[:\s]+$/, '').replace(/\s+/g, ' '); for (const [re, n] of ETICHETTA_TOT) if (re.test(e)) return n; return 0; };
+  const valore = (r: string) => { const m = r.match(RIGA_VALORE); if (!m) return null; const n = parseNumero(m[1]); return n !== null && !/-\s*(?:€|EUR|\$|USD)?$|^-/.test(r) ? n : null; };
+  let best: { r: number; v: number } | null = null;
+  const prendi = (r: number, v: number | null) => { if (r > 0 && v !== null && v >= 0 && (!best || r > best.r)) best = { r, v }; };
+  for (let i = 0; i < righe.length; i++) {
+    if (!RIGA_ETICHETTA.test(righe[i])) continue;
+    // blocco di etichette seguito da altrettanti valori (SumUp: Subtotale/Sconto/Totale parziale/IVA/Somma totale)
+    let j = i; while (j < righe.length && RIGA_ETICHETTA.test(righe[j]) && righe[j].length <= 40) j++;
+    const et = righe.slice(i, j), val: (number | null)[] = [];
+    let k = j; while (k < righe.length && RIGA_VALORE.test(righe[k])) { val.push(valore(righe[k]) ?? -1); k++; }
+    if (et.length >= 1 && val.length >= et.length) et.forEach((e, q) => prendi(rango(e), val[q] === -1 ? null : val[q]));
+    else if (val.length) prendi(rango(et[et.length - 1]), val[0] === -1 ? null : val[0]);   // «NETTO A PAGARE» e sotto il valore
+    i = j - 1;
+  }
+  return best ? (best as { r: number; v: number }).v : null;
 }
 
 function trovaNumero(testo: string): string | null {
@@ -137,7 +181,9 @@ function trovaNumero(testo: string): string | null {
     new RegExp('^(?:fattura|invoice|rechnung|factura)[ \\t]+([A-Z0-9][A-Z0-9\\-\\/_.]{4,29})[ \\t]*$', 'im'),
     new RegExp('numero[ \\t]+fattura[^\\n]*\\n[ \\t]*([A-Z0-9][A-Z0-9\\-\\/_.]{4,29})', 'i'),
     // «nr. FPR 31/26 del 10/08/2026»: sezionale e numero separati da uno spazio
-    new RegExp('\\b(?:nr|n|num)\\.?[ \\t]*([A-Z]{1,5}[ \\t]\\d{1,6}\\/\\d{2,4})[ \\t]+del\\b', 'i'));
+    new RegExp('\\b(?:nr|n|num)\\.?[ \\t]*([A-Z]{1,5}[ \\t]\\d{1,6}\\/\\d{2,4})[ \\t]+del\\b', 'i'),
+    // v6: «FATTURA MANUTENZIONE 2051 13/11/2026» (tipo, numero e data sulla stessa riga)
+    new RegExp('\\bfattura(?:[ \\t]+[A-Za-z\\u00C0-\\u00FF]{3,20})?[ \\t]+(\\d{1,10})[ \\t]+\\d{1,2}[\\/.\\-]\\d{1,2}[\\/.\\-]\\d{2,4}', 'i'));
   for (const p of pats) {
     const m = testo.match(p);
     if (m) { const c = m[1].replace(/[.\-\/_]+$/, ''); if (/\d/.test(c) && !/^\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}$/.test(c) && !/^20\d{2}$/.test(c)) return c; }
@@ -148,6 +194,9 @@ function trovaNumero(testo: string): string | null {
 // v4: numero dal testo; se manca, dal nome del file, ma solo se lo stesso codice compare anche nel testo
 function trovaNumeroTutto(testo: string, intestazione: string): string | null {
   const n = trovaNumero(testo); if (n) return n;
+  // v6: nel nome del file «FT 2051 - …», «Fattura_123-A.pdf»: vale se lo stesso numero è anche nel testo
+  const ft = String(intestazione || '').match(/\b(?:FT|FATT(?:URA)?|FAT|INV(?:OICE)?)[\s_.\-n°#]*([A-Z]{0,4}[\-\/]?\d[\dA-Z\/\-]{0,15})/i);
+  if (ft) { const x = ft[1].replace(/[\-\/]+$/, ''); const sx = x.replace(/[\s\-\/]/g, ''); if (new RegExp('(^|[^0-9A-Z])' + x.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&') + '([^0-9A-Z]|$)', 'i').test(testo) || (sx.length >= 5 && testo.replace(/[\s\-\/]/g, '').includes(sx))) return x; }
   const cand = String(intestazione || '').match(/[A-Z0-9][A-Z0-9_\-]{5,29}/gi) || [];
   for (const c of cand) { const x = c.replace(/[_\-]+$/, ''); if (/\d/.test(x) && /[A-Z]|\d{6,}/i.test(x) && !/^20\d{2}(-\d{2}){0,2}$/.test(x) && testo.includes(x)) return x; }
   return trovaNumero(intestazione);
@@ -190,6 +239,9 @@ function identificativiIva(testo: string) {
   const re = /(?:p\.?\s*iva|p\.\s*i\.|partita\s+iva|vat(?:\s*(?:no|number|id|reg(?:istration)?))?|c\.?f\.?)[^0-9A-Z]{0,15}(?:IT)?\s*(\d{11})\b/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(testo))) if (m[1] !== PIVA_CERALDI && !it.includes(m[1])) it.push(m[1]);
+  // v6: «Partita I.V.A. e Codice Fiscale 05531130960» e la P.IVA scritta da sola come «IT05929030657»
+  const re2 = /(?:partita\s+i\.\s*v\.\s*a\.?|codice\s+fiscale)[^0-9\n]{0,30}(?:IT)?\s*(\d{11})\b|\bIT(\d{11})\b/gi;
+  while ((m = re2.exec(testo))) { const x = m[1] || m[2]; if (x !== PIVA_CERALDI && !it.includes(x)) it.push(x); }
   return { esteri, it };
 }
 
@@ -208,7 +260,7 @@ function inoltroTuo(mittente: string): boolean {
 // v4.2: mail inoltrata da te: il fornitore è la ragione sociale scritta nel PDF (nome in maiuscolo + forma societaria,
 // es. «EMERGENT LABS INC»). Se non c'è, resta vuoto e lo scegli tu nell'app.
 function fornitoreDalPdf(testo: string): string | null {
-  const re = /\b([A-Z][A-Z0-9&.'\-]*(?:\s+[A-Z0-9&.'\-]+){0,4}\s+(?:INC\.?|LLC|LTD\.?|LIMITED|GMBH|B\.V\.|BV|S\.A\.|SAS|SARL|OY|CORP\.?|CORPORATION|S\.R\.L\.|SRL|S\.P\.A\.|SPA|AB|AG|PLC))(?![A-Za-z0-9])/g;
+  const re = /\b([A-Z][A-Z0-9&.'\-]*(?:[ \t]+[A-Z0-9&.'\-]+){0,4}[ \t]+(?:INC\.?|LLC|LTD\.?|LIMITED|GMBH|B\.V\.|BV|S\.A\.|SAS|SARL|OY|CORP\.?|CORPORATION|S\.R\.L\.|SRL|S\.P\.A\.|SPA|AB|AG|PLC))(?![A-Za-z0-9])/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(testo))) if (!/CERALDI/.test(m[1])) return m[1].trim().slice(0, 120);
   return null;
@@ -219,7 +271,7 @@ function intestatarioDalPdf(testo: string): string | null {
   const m = testo.match(/(?:indirizzo\s+di\s+fatturazione|fatturare\s+a|fatturato\s+a|intestat[oa]\s+a|intestatario|bill(?:ed)?\s+to|invoice\s+to|sold\s+to|rechnungsempf[äa]nger)\s*:?[ \t]*\n?((?:[ \t]*\n)*[^\n]{2,80})/i);
   if (!m) return null;
   const r = m[1].trim().replace(/\s+/g, ' ');
-  return /@|^\d|^(italia|italy)$/i.test(r) ? null : r.slice(0, 80);
+  return /@|^\d|^(italia|italy)$|^(indirizzo|address|adresse|anschrift)\b/i.test(r) ? null : r.slice(0, 80);
 }
 // v5: quanti euro sono stati addebitati, se la ricevuta lo scrive («416,60 € addebitati», «€416.60 charged»)
 function euroAddebitati(testo: string): number | null {
@@ -252,6 +304,56 @@ function nomeFornitore(mittente: string, dominio: string): string | null {
   return n.slice(0, 120);
 }
 
+// v6: documenti che non sono fatture anche se ne contengono la parola. [regola, motivo, indizi richiesti, forte]
+// forte = fuori sempre; debole = fuori solo se il documento non ha tutto quello che ha una fattura (una fattura
+// Kimbo cita i DDT, una fattura con le coordinate bancarie scrive «beneficiario»: restano fatture).
+const NON_FATTURA_V6: [RegExp, string, number, boolean][] = [
+  [/codice\s+di\s+autorizzazione|id\s+transazione|id\s+terminale|mid\s+acquirente|dati\s+emv|acconsento\s+di\s+pagare|\bcontactless\b|\baid:\s*a0/gi, 'scontrino del POS (pagamento con carta)', 2, true],
+  [/avviso\s+di\s+pagamento|sollecito|promemoria\s+(?:di\s+)?pagamento|payment\s+reminder|partite\s+aperte|estratto\s+partite/gi, 'avviso o sollecito di pagamento: la fattura vera arriva dal SdI', 1, true],
+  [/shipment\s+receipt|lettera\s+di\s+vettura|waybill|ricevuta\s+di\s+spedizione|programma\s+un\s+ritiro/gi, 'ricevuta di spedizione', 1, true],
+  [/pratica\s+\S+\s+protocollat|ricevuta\s+di\s+protocollazione/gi, 'ricevuta di una pratica', 1, true],
+  [/ceraldi\s+(?:fatture|presenze|ordini|richieste)\b/gi, 'documento creato dalle app Ceraldi', 1, true],
+  [/documento\s+di\s+trasporto|\bd\.d\.t\.?(?=\s|$)|\bddt\b|bolla\s+di\s+consegna|riscontro\s+bolle|packing\s+(?:list|slip)|delivery\s+note/gi, 'documento di trasporto (bolla)', 1, false],
+  [/quietanza|ricevuta\s+digitale\s+nr|premio\s+(?:assicurativo|di\s+polizza)/gi, 'quietanza o ricevuta di una polizza (non è una fattura)', 1, false],
+  [/\bordinante\b|\bbeneficiario\b|\bcro\b|\btrn\b|data\s+(?:di\s+)?esecuzione|bonifico\s+(?:sepa|istantaneo|ordinario)|esito\s+(?:dell'?\s*)?operazione|^bonifico_/gim, 'ricevuta di un bonifico', 2, false],
+  [/conferma\s+(?:di\s+)?consegna|consegna\s+ordine/gi, 'conferma di consegna di un ordine', 1, false],
+];
+const PAESI_ESTERI = /\b(united\s+states|stati\s+uniti|u\.s\.a\.|ireland|irlanda|germany|deutschland|germania|netherlands|nederland|paesi\s+bassi|spain|españa|espana|spagna|france|francia|united\s+kingdom|regno\s+unito|luxembourg|lussemburgo|belgium|belgique|belgio|switzerland|schweiz|svizzera|austria|österreich|portugal|portogallo|sweden|svezia|denmark|danimarca|poland|polska|polonia|canada|australia|singapore|hong\s+kong|israel|israele)\b/i;
+// fornitore estero (fattura con autofattura) o italiano (arriva dal SdI)? '' = non si sa
+function origineFornitore(testo: string, ids: { esteri: string[]; it: string[] }, valuta: string | null): 'estera' | 'italiana' | '' {
+  if (ids.esteri.length) return 'estera';
+  if (valuta && valuta !== 'EUR') return 'estera';
+  if (ids.it.length) return 'italiana';
+  if (PAESI_ESTERI.test(testo) || /\bUSA\b/.test(testo) || /reverse\s+charge|vat\s+arises\s+on\s+a\s+reverse/i.test(testo)) return 'estera';
+  // v6: riferimenti che esistono solo nelle fatture italiane (SdI, DPR 633/72, D.Lgs. 127/2015, CONAI)
+  if (/sistema\s+di\s+interscambio|\bSdI\b|D\.?\s*P\.?\s*R\.?\s*633|D\.?\s*LGS\.?\s*127|CO\.?NA\.?I\b|fattura\s+elettronica/i.test(testo)) return 'italiana';
+  return '';
+}
+// è una fattura? 'fattura' | 'scarta' (con il motivo) | 'controlla' (PDF non leggibile: decidi tu)
+function classifica(testo: string, intestazione: string, origine: string): { esito: 'fattura' | 'scarta' | 'controlla'; motivo: string } {
+  const pulito = testo.replace(/\s+/g, '');
+  if (pulito.length < 80) return { esito: 'controlla', motivo: 'PDF senza testo (forse una scansione): guardalo tu' };
+  const testa = intestazione + '\n' + testo.slice(0, 1500);
+  for (const [re, perche] of MAI_FATTURA) if (re.test(testa)) return { esito: 'scarta', motivo: perche };
+  let debole = '';
+  for (const [re, perche, quanti, forte] of NON_FATTURA_V6) {
+    const n = (testa.match(re) || []).length; if (n < quanti) continue;
+    if (forte) return { esito: 'scarta', motivo: perche };
+    if (!debole) debole = perche;
+  }
+  const titolo = /\b(fattura|invoice|tax\s+invoice|rechnung|factura|facture|nota\s+di\s+credito|credit\s+note|parcella)\b/i.test(testo.slice(0, 2500)) || /\bFT[\s_\-]*\d/i.test(intestazione);
+  const manca: string[] = [];
+  if (!titolo) manca.push('la scritta «fattura»');
+  if (!trovaNumeroTutto(testo, intestazione)) manca.push('il numero');
+  if (!trovaDataTutto(testo, intestazione)) manca.push('la data');
+  if (trovaImporto(testo) === null) manca.push('il totale');
+  if (manca.length && debole) return { esito: 'scarta', motivo: debole };
+  if (manca.length >= 2 || !titolo) return { esito: 'scarta', motivo: 'non è una fattura: manca ' + manca.join(', ') };
+  if (manca.length === 1) return { esito: 'controlla', motivo: 'sembra una fattura ma non trovo ' + manca[0] + ': controlla tu' };
+  if (!origine) return { esito: 'controlla', motivo: 'fattura senza P.IVA del fornitore né indirizzo estero: controlla chi l\'ha emessa' };
+  return { esito: 'fattura', motivo: '' };
+}
+
 async function sha(bytes: Uint8Array): Promise<string> {
   const h = await crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
@@ -260,7 +362,7 @@ async function sha(bytes: Uint8Array): Promise<string> {
 async function testoPdf(bytes: Uint8Array): Promise<string> {
   const pdf = await getDocumentProxy(new Uint8Array(bytes));
   const { text } = await extractText(pdf, { mergePages: false });
-  return (text as string[]).join('\n');
+  return pulisciTesto((text as string[]).join('\n'));
 }
 
 // carica i cambi BCE dei 10 giorni fino alla data (fine settimana e festivi: vale l'ultimo giorno lavorativo)
@@ -309,15 +411,15 @@ async function ricevi(body: any) {
   if (!KW_FATTURA.test(contesto)) return json({ ok: true, esito: 'scartata' }); // non sembra una fattura/ricevuta
 
   const numero0 = trovaNumeroTutto(testo, intestazione);
-  let scarto: string | null = null;
-  for (const [re, perche] of MAI_FATTURA) if (re.test(intestazione + '\n' + testo.slice(0, 1500))) { scarto = perche; break; }
-  if (!scarto && NON_FATTURA.test(intestazione + ' ' + testo.slice(0, 600)) && !numero0) scarto = 'non è una fattura (ordine, preventivo o estratto)';
-
   const intestata = intestataCeraldi(testo);
   const ids = identificativiIva(testo);
   const valuta = trovaValuta(testo);
-  const estera = ids.esteri.length > 0 || (valuta !== null && valuta !== 'EUR');
-  const categoria = estera ? 'estera' : (intestata ? 'ceraldi' : 'altro');
+  const orig = origineFornitore(testo, ids, valuta);
+  const estera = orig === 'estera';
+  const categoria = estera ? 'estera' : orig === 'italiana' ? 'italiana' : (intestata ? 'ceraldi' : 'altro');   // v6: 'italiana' = arriva dal SdI
+  const cl = classifica(testo, intestazione, orig);
+  let scarto: string | null = cl.esito === 'scarta' ? cl.motivo : null;
+  if (!scarto && NON_FATTURA.test(intestazione + ' ' + testo.slice(0, 600)) && !numero0) scarto = 'non è una fattura (ordine, preventivo o estratto)';
 
   const numero = numero0;
   const dataDoc = trovaDataTutto(testo, nome);
@@ -335,6 +437,8 @@ async function ricevi(body: any) {
   if (oss) motivi.push('IVA già addebitata dal fornitore (sportello OSS): niente autofattura');
   if (!leggibile) motivi.push('PDF poco leggibile: controlla a mano');
   if (/cessione\s+intracomunitaria|intra-?community\s+supply|innergemeinschaftliche\s+lieferung|reverse\s+charge|autoliquidazione/i.test(testo)) motivi.push('il documento indica operazione intracomunitaria / reverse charge');
+  if (cl.esito === 'controlla') motivi.unshift(cl.motivo);
+  if (orig === 'italiana') motivi.push('fornitore italiano: la fattura arriva dal SdI');
   if (!motivi.length) motivi.push('sembra una fattura/ricevuta');
 
   const attesa = 'fatture_gmail/' + hash + '.pdf';
@@ -354,6 +458,7 @@ async function ricevi(body: any) {
     data_ricezione: dataRicezione,
     pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
     importo_eur: valuta && valuta !== 'EUR' ? euroAddebitati(testo) : null, intestatario: intestatarioDalPdf(testo),
+    lettura_versione: LETTURA,
     ...(oss ? { operazione_estera: 'nessuna' } : {}),
   };
   // il database rifiuta il carattere nullo e le coppie surrogate spaiate che certi PDF contengono nel testo
@@ -393,45 +498,66 @@ async function giro(body: any) {
   const data = { ultimo: new Date().toISOString(), conti, versione: String(body.versione || '').slice(0, 20) };
   const { error } = await db.from('ceraldi_stato_condiviso').upsert({ id: 'fatture_gmail_giro', data }, { onConflict: 'id' });
   if (error) return json({ errore: error.message }, 500);
-  return json({ ok: true });
+  let rilettura: unknown = null;
+  try { rilettura = await rileggiCore({ auto: true }); } catch (e) { rilettura = { errore: String((e as Error).message || e) }; }
+  return json({ ok: true, rilettura });
 }
 
-// rilegge i documenti ancora da gestire con la lettura di oggi (solo utenti con permesso di modifica su Fatture).
-// Non tocca quelli corretti a mano (corretta_il) né quelli già gestiti.
-async function rileggi(req: Request, prova: boolean) {
-  const auth = req.headers.get('authorization') || '';
-  if (!auth) return json({ errore: 'non autorizzato' }, 401);
-  const utente = createClient(URL_SB, ANON, { global: { headers: { Authorization: auth } } });
-  const { data: puo } = await utente.rpc('ceraldi_puo', { p_app: 'fatture', p_scrittura: true });
-  if (puo !== true) return json({ errore: 'Serve il permesso di modifica su Fatture' }, 403);
-  const { data: righe, error } = await db.from('fatture_gmail')
-    .select('id,mittente,fornitore,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi,pagata_il,pagamento_rilevato,importo_eur,intestatario')
-    .in('stato', ['da_leggere', 'attesa_sdi']).is('corretta_il', null).not('testo', 'is', null).limit(500);
-  if (error) return json({ errore: error.message }, 500);
-  let cambiate = 0; const anteprima: any[] = [];
+// rilegge i documenti ancora da gestire con la lettura di oggi. Non tocca quelli corretti a mano (corretta_il)
+// né quelli gestiti; la scelta «è della società / è una fattura» fatta da te (da_chiarire = 'tenuta') resta.
+//   manuale (pulsante «Rileggi i documenti», utente con permesso di modifica): con anteprima (prova)
+//   auto (app all'apertura, giro giornaliero dello script): solo i documenti letti con una versione vecchia
+async function rileggiCore(opz: { prova?: boolean; auto?: boolean; tutti?: boolean }) {
+  let q = db.from('fatture_gmail')
+    .select('id,stato,mittente,fornitore,nome_file,oggetto,testo,numero,data_doc,importo,valuta,piva_fornitore,categoria,operazione_estera,intestata_ceraldi,pagata_il,pagamento_rilevato,importo_eur,intestatario,da_chiarire,motivo,lettura_versione')
+    .in('stato', ['da_leggere', 'attesa_sdi']).is('corretta_il', null).not('testo', 'is', null);
+  if (opz.auto) q = q.lt('lettura_versione', LETTURA);   // i mai riletti (null) li tocca solo la rilettura manuale
+  const { data: righe, error } = await q.limit(500);
+  if (error) return { errore: error.message };
+  let cambiate = 0, scartate = 0; const anteprima: any[] = [];
   for (const r of righe || []) {
-    const testo = String(r.testo || ''), intestazione = String(r.nome_file || '') + ' ' + String(r.oggetto || '');
+    const testo = pulisciTesto(String(r.testo || '')), intestazione = String(r.nome_file || '') + ' ' + String(r.oggetto || '');
     const ids = identificativiIva(testo), valuta = trovaValuta(testo);
-    const estera = ids.esteri.length > 0 || (valuta !== null && valuta !== 'EUR');
+    const orig = origineFornitore(testo, ids, valuta), estera = orig === 'estera';
     const nuovo: Record<string, unknown> = {
       numero: trovaNumeroTutto(testo, intestazione), data_doc: trovaDataTutto(testo, String(r.nome_file || '')),
       importo: trovaImporto(testo), valuta, piva_fornitore: ids.esteri[0] || ids.it[0] || null,
       intestata_ceraldi: intestataCeraldi(testo), pagata_il: pagatoIl(testo), pagamento_rilevato: pagamentoRilevato(testo),
-      categoria: estera ? 'estera' : (intestataCeraldi(testo) ? 'ceraldi' : 'altro'),
+      categoria: estera ? 'estera' : orig === 'italiana' ? 'italiana' : (intestataCeraldi(testo) ? 'ceraldi' : 'altro'),
       importo_eur: valuta && valuta !== 'EUR' ? euroAddebitati(testo) : null, intestatario: intestatarioDalPdf(testo),
     };
     if (inoltroTuo(String(r.mittente || ''))) { const fp = fornitoreDalPdf(testo); if (fp) nuovo.fornitore = fp; }
     if (estera && serveAutofattura(testo) === 'oss' && r.operazione_estera === 'da_definire') nuovo.operazione_estera = 'nessuna';
     const diversi: Record<string, unknown> = {};
     Object.keys(nuovo).forEach((k) => { const v = nuovo[k]; if (v !== null && v !== undefined && String(v) !== String((r as any)[k] ?? '')) diversi[k] = v; });
-    if (!Object.keys(diversi).length) continue;
-    if (prova) { anteprima.push({ id: r.id, prima: Object.fromEntries(Object.keys(diversi).map((k) => [k, (r as any)[k] ?? null])), dopo: diversi }); continue; }
+    // è ancora una fattura? (non se l'hai tenuta tu)
+    if (r.da_chiarire !== 'tenuta') {
+      const cl = classifica(testo, intestazione, orig);
+      if (cl.esito === 'scarta') {   // anche da «attesa SdI»: un sollecito non è la fattura che aspettiamo diversi.stato = 'scartata'; diversi.gestita_il = new Date().toISOString(); diversi.motivo = 'scartata: ' + cl.motivo + ' · ' + String(r.motivo || ''); }
+      else if (cl.esito === 'controlla' && !String(r.motivo || '').startsWith(cl.motivo)) diversi.motivo = cl.motivo + ' · ' + String(r.motivo || '');
+    }
+    if (prova(opz) ) {
+      if (Object.keys(diversi).length) anteprima.push({ id: r.id, prima: Object.fromEntries(Object.keys(diversi).filter((k) => k !== 'gestita_il' && k !== 'motivo').map((k) => [k, (r as any)[k] ?? null])), dopo: Object.fromEntries(Object.keys(diversi).filter((k) => k !== 'gestita_il').map((k) => [k, diversi[k]])) });
+      continue;
+    }
+    diversi.lettura_versione = LETTURA;
     if (estera && valuta && valuta !== 'EUR') { try { await caricaCambi(valuta, String(nuovo.data_doc || r.data_doc || '')); } catch (_) { /* si riprova */ } }
-    const u = await db.from('fatture_gmail').update(diversi).eq('id', r.id); if (!u.error) cambiate++;
+    const u = await db.from('fatture_gmail').update(diversi).eq('id', r.id);
+    if (!u.error && Object.keys(diversi).length > 1) { cambiate++; if (diversi.stato === 'scartata') scartate++; }
   }
-  if (prova) return json({ ok: true, prova: true, lette: (righe || []).length, anteprima });
+  if (prova(opz)) return { ok: true, prova: true, lette: (righe || []).length, anteprima };
   const { data: col } = await db.rpc('fatture_gmail_ricollega', { p_solo_id: null });
-  return json({ ok: true, lette: (righe || []).length, cambiate, ricollegate: col || 0 });
+  return { ok: true, lette: (righe || []).length, cambiate, scartate, ricollegate: col || 0 };
+}
+function prova(o: { prova?: boolean }) { return !!o.prova; }
+async function rileggi(req: Request, body: any) {
+  const auth = req.headers.get('authorization') || '';
+  if (!auth) return json({ errore: 'non autorizzato' }, 401);
+  const utente = createClient(URL_SB, ANON, { global: { headers: { Authorization: auth } } });
+  const { data: puo } = await utente.rpc('ceraldi_puo', { p_app: 'fatture', p_scrittura: true });
+  if (puo !== true) return json({ errore: 'Serve il permesso di modifica su Fatture' }, 403);
+  const r = await rileggiCore({ prova: !!body.prova, auto: !!body.auto });
+  return json(r, (r as any).errore ? 500 : 200);
 }
 
 // cambi BCE mancanti per i documenti in valuta (app con permesso su Fatture, o script con il token), poi ricalcolo
@@ -469,11 +595,17 @@ Deno.serve(async (req: Request) => {
       if (!(data && data.valore && tok === data.valore)) return json({ errore: 'non autorizzato' }, 401);
       if (body.azione === 'giro') return await giro(body);
       if (body.azione === 'cambi') return await cambi(body);
+      if (body.azione === 'rileggi') { const r = await rileggiCore({ prova: !!body.prova, auto: !!body.auto }); return json(r, (r as any).errore ? 500 : 200); }
+      if (body.azione === 'prova_classifica') {   // diagnostica (solo con il token dello script): applica le regole a tutti i documenti e risponde, senza scrivere niente
+        const { data: rr } = await db.from('fatture_gmail').select('id,stato,nome_file,oggetto,testo,numero,importo,fattura_id').not('testo', 'is', null).order('id').limit(1000);
+        return json((rr || []).map((r: any) => { const t = pulisciTesto(String(r.testo || '')), it = String(r.nome_file || '') + ' ' + String(r.oggetto || ''); const ids = identificativiIva(t), v = trovaValuta(t), o = origineFornitore(t, ids, v); const c = classifica(t, it, o);
+          return [r.id, r.stato, c.esito, c.motivo.slice(0, 60), o, trovaNumeroTutto(t, it), trovaImporto(t), r.importo, r.fattura_id ? 'R' : '']; }));
+      }
       if (body.azione !== 'ricevi') return json({ errore: 'azione non consentita' }, 401);
       return await ricevi(body);
     }
     if (body.azione === 'pdf_url') return await pdfUrl(req, body);
-    if (body.azione === 'rileggi') return await rileggi(req, !!body.prova);
+    if (body.azione === 'rileggi') return await rileggi(req, body);
     if (body.azione === 'cambi') {
       const auth = req.headers.get('authorization') || '';
       const utente = createClient(URL_SB, ANON, { global: { headers: { Authorization: auth } } });
