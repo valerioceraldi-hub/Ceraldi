@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.61.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.62.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -29904,8 +29904,9 @@ function _fsPacchettoRender(){
   // v10.61.0: fatture estere arrivate nel mese (servono al commercialista per l'autofattura)
   var _fe=(typeof feDelMese==='function')?feDelMese(C.mk):[];
   if(_fe.length){
-    var _feNo=_fe.filter(function(r){ var P=fePassi(r); return P.af==='no' || !P.reg; });
-    righe.push({b:_feNo.length===0, t:'Fatture estere', d:_fe.length+(_fe.length===1?' arrivata':' arrivate')+' in posta, i PDF sono nel pacchetto'+(_feNo.length?' · <b>'+_feNo.length+' da completare</b> (registrare o far fare l\'autofattura)':' · autofatture a posto')});
+    var _feNo=_fe.filter(function(r){ var P=fePassi(r); return P.af==='no' || P.af==='verifica' || P.af==='correggere' || !P.reg; });
+    var _feCorr=_fe.filter(function(r){ return fePassi(r).af==='correggere'; }).length;
+    righe.push({b:_feNo.length===0, t:'Fatture estere', d:_fe.length+(_fe.length===1?' arrivata':' arrivate')+' in posta, i PDF sono nel pacchetto'+(_feNo.length?' · <b>'+_feNo.length+' da completare</b> (registrare, far fare o controllare l\'autofattura)':' · autofatture a posto')+(_feCorr?' · <b>'+_feCorr+' autofattur'+(_feCorr===1?'a':'e')+' da correggere</b>':'')});
   }
   var pronti=righe.filter(function(r){ return r.b; }).length;
   box.innerHTML=
@@ -29986,7 +29987,7 @@ async function _fsPacchettoCrea(btn){
       'Corrispettivi: '+fmt(C.corr)+' ('+C.ch.length+' giorni di chiusura)\n'+
       'Fatture e note di credito: '+C.fatt.length+' documenti, '+fmt(C.totFatt)+' IVA inclusa\n'+
       'XML originali nella cartella XML: '+nXml+'\n'+
-      (_fe.length?'\nFatture estere arrivate nel mese (PDF nella cartella Fatture_estere): '+_fe.length+'\n'+_fe.map(function(r){ var P=fePassi(r); return ' - '+(r.data_doc||'')+' '+(r.fornitore||'')+' n. '+(r.numero||'—')+' '+_feImp(r.importo,r.valuta)+' · autofattura '+(P.af==='ok'?'fatta ('+(P.a.numero||'')+')':P.af==='na'?'non serve':'DA FARE'+(r.operazione_estera&&r.operazione_estera!=='da_definire'&&r.operazione_estera!=='nessuna'?' ('+r.operazione_estera.toUpperCase()+')':'')+(r.scadenza_autofattura?' entro il '+_feD(r.scadenza_autofattura):'')); }).join('\n')+'\n':'')+
+      (_fe.length?'\nFatture estere arrivate nel mese (PDF nella cartella Fatture_estere): '+_fe.length+'\n'+_fe.map(function(r){ var P=fePassi(r); return ' - '+(r.data_doc||'')+' '+(r.fornitore||'')+' n. '+(r.numero||'—')+' '+_feImp(r.importo,r.valuta)+' · autofattura '+feTestoAf(r,P,true); }).join('\n')+'\n':'')+
       (C.senzaXml.length?'\nDocumenti SENZA XML ('+C.senzaXml.length+'):\n'+C.senzaXml.map(function(f){ return ' - '+(f.data||'')+' '+(f.fornitore||'')+' n. '+(f.numero||'—')+' '+fmt(f.importo); }).join('\n')+'\n':'')+
       (C.mancanti.length?'\nGiorni senza chiusura di cassa: '+C.mancanti.join(', ')+'\n':'')+
       (C.aperte.length?'\nFatture del mese ancora da pagare: '+C.aperte.length+' ('+fmt(C.aperte.reduce(function(s,f){ return s+Math.max(0,(f.importo||0)-(f.stato==='parziale'?(f.parzPagato||0):0)); },0))+')\n':'')+
@@ -43684,9 +43685,17 @@ setTimeout(function(){ try{ _utCardRiepilogo(); }catch(e){} }, 4000);
    dal SdI, doppione, autofattura arrivata. Qui resta solo quello che devi fare tu.
    Ogni fattura estera ha 3 passi: 1 nel registro · 2 pagamento · 3 autofattura.
    Il pagamento si collega con lo stesso motore della Riconciliazione (ricvCollega).
+   v10.62.0 (10/12/2026):
+   • solo documenti intestati a Ceraldi Group Srl: gli altri il database li scarta col motivo; se però c'è
+     un'autofattura che li cita, decidi tu (da_chiarire = 'non_intestata').
+   • pagamenti in valuta: gli euro addebitati scritti nella ricevuta (importo_eur) e il cambio ufficiale BCE
+     del giorno (tabella cambi_bce) trovano l'addebito giusto su carta o banca.
+   • controllo dell'autofattura: lo fa UNA funzione del database (fatture_gmail_af_calcola → af_controllo):
+     numero e data della fattura citati nell'XML, imponibile = importo in valuta al cambio BCE. Se non torna,
+     scegli tu: va bene così / da correggere / collega un'altra autofattura.
    ══════════════════════════════════════════════════════════════════════════ */
-var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {} };
-var FE_COLS = 'id,autofattura_id,ricevuto_il,nome_file,mittente,dominio,oggetto,email_data,stato,categoria,motivo,intestata_ceraldi,fornitore,piva_fornitore,numero,data_doc,importo,valuta,fattura_id,gestita_il,operazione_estera,data_ricezione,scadenza_autofattura,autofattura_inviata_il,doppione_di,pagamento_rilevato,pagata_il,corretta_il';
+var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {}, cand: {}, cambiChiesti: false };
+var FE_COLS = 'id,autofattura_id,ricevuto_il,nome_file,mittente,dominio,oggetto,email_data,stato,categoria,motivo,intestata_ceraldi,fornitore,piva_fornitore,numero,data_doc,importo,valuta,fattura_id,gestita_il,operazione_estera,data_ricezione,scadenza_autofattura,autofattura_inviata_il,doppione_di,pagamento_rilevato,pagata_il,corretta_il,importo_eur,intestatario,da_chiarire,af_esito,af_esito_il,af_manuale,af_controllo';
 var FE_TIPI = [['td17', 'TD17', 'Servizi', 'servizi o abbonamenti da un fornitore estero (UE o fuori UE)'], ['td18', 'TD18', 'Beni UE', 'merce comprata da un fornitore di un paese UE'], ['td19', 'TD19', 'Beni extra UE', 'merce da fuori UE già in Italia (art. 17 c.2)'], ['nessuna', 'Non serve', 'Non serve', 'il fornitore ha già messo l\'IVA (es. sportello OSS) o non è un acquisto']];
 var FE_WEBMAIL = ['gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'yahoo.com', 'yahoo.it', 'icloud.com', 'libero.it', 'virgilio.it', 'pec.it', 'legalmail.it', 'email.it'];
 
@@ -43696,6 +43705,9 @@ function _feNum(v){ if(v === null || v === undefined || v === '') return null; v
 function _feImp(n, val){ if(n === null || n === undefined || n === '') return '—'; return (!val || val === 'EUR') ? fmt(n) : (+n).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + val; }
 function _feD(iso){ return iso ? _utD(String(iso).slice(0, 10)) : '—'; }
 function _feQuando(g){ return g === null ? '' : g < 0 ? 'scaduta da ' + (-g) + (g === -1 ? ' giorno' : ' giorni') : g === 0 ? 'scade oggi' : g === 1 ? 'scade domani' : 'tra ' + g + ' giorni'; }
+// «1 USD = 0,8516 €» (il cambio BCE è scritto come 1 EUR = x USD: qui lo giro per leggerlo in euro)
+function _feCambio(tassoBce, val){ return tassoBce > 0 ? '1 ' + esc(val || '') + ' = ' + (1 / tassoBce).toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' : ''; }
+function _feNonIntestata(r){ return r && r.stato === 'da_leggere' && r.da_chiarire === 'non_intestata'; }
 function _fePiva(s){ return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^[A-Z]{2}(?=[0-9A-Z]{6,})/, ''); }
 
 /* ── dati ── */
@@ -43704,6 +43716,7 @@ async function feCarica(forza){
   if(!forza && FE.ts && Date.now() - FE.ts < 2 * 60000) return;
   FE.inCarica = (async function(){
     FE.righe = (await sbFetchAll('fatture_gmail?select=' + FE_COLS + '&order=ricevuto_il.desc&limit=1000')) || [];
+    FE.cand = {}; FE.candTutte = {};
     try{ var g = await sbFetch('ceraldi_stato_condiviso?id=eq.fatture_gmail_giro&select=data'); FE.giro = (g && g[0] && g[0].data) || null; }catch(e){ FE.giro = null; }
     FE.ts = Date.now();
   })();
@@ -43735,15 +43748,20 @@ function fePagata(f){
   return f.stato === 'pagata';
 }
 function fePassi(r){
-  var f = feFattura(r), a = feAf(r);
-  var P = { estera: r.categoria === 'estera', reg: !!f, f: f, a: a, pag: !!f && fePagata(f) };
-  P.af = r.operazione_estera === 'nessuna' ? 'na' : (a ? 'ok' : (r.autofattura_inviata_il ? 'inviata' : 'no'));
-  P.fatti = (P.reg ? 1 : 0) + (P.pag ? 1 : 0) + (P.af === 'ok' || P.af === 'na' ? 1 : (P.af === 'inviata' ? 0.5 : 0));
-  P.prossimo = !P.reg ? 'registra' : (!P.pag ? 'paga' : (P.af === 'no' ? 'autofattura' : null));
+  var f = feFattura(r), a = feAf(r), K = r.af_controllo || null;
+  var P = { estera: r.categoria === 'estera', reg: !!f, f: f, a: a, pag: !!f && fePagata(f), K: K };
+  // autofattura: na = non serve · ok = collegata e giusta (o confermata da te) · verifica = collegata ma non torna
+  //              correggere = l'hai segnata da correggere · inviata = mandata al commercialista · no = da fare
+  if(r.operazione_estera === 'nessuna') P.af = 'na';
+  else if(a) P.af = r.af_esito === 'da_correggere' ? 'correggere' : ((r.af_esito === 'confermata' || (K && K.stato === 'ok')) ? 'ok' : 'verifica');
+  else P.af = r.autofattura_inviata_il ? 'inviata' : 'no';
+  P.fatti = (P.reg ? 1 : 0) + (P.pag ? 1 : 0) + (P.af === 'ok' || P.af === 'na' ? 1 : (P.af === 'no' ? 0 : 0.5));
+  P.prossimo = !P.reg ? 'registra' : (!P.pag ? 'paga' : (P.af === 'no' ? 'autofattura' : (P.af === 'verifica' ? 'verifica' : null)));
   return P;
 }
 function feGruppo(r){
   if(r.stato === 'scartata' || r.stato === 'ignorata') return 'archivio';
+  if(_feNonIntestata(r)) return 'dafare';
   if(r.categoria !== 'estera'){
     if(r.stato === 'attesa_sdi') return 'attesa';
     if(r.stato === 'gia_in_registro' || r.stato === 'importata') return 'fatte';
@@ -43751,9 +43769,10 @@ function feGruppo(r){
   }
   var P = fePassi(r);
   if(P.prossimo) return 'dafare';
-  return P.af === 'inviata' ? 'attesa' : 'fatte';
+  return P.af === 'inviata' || P.af === 'correggere' ? 'attesa' : 'fatte';
 }
 function feProssimo(r){
+  if(_feNonIntestata(r)) return ['warn', 'Intestata ad altri: decidi'];
   if(r.categoria !== 'estera'){
     if(r.stato === 'attesa_sdi'){ var g = _feGiorni(r.data_doc); return g !== null && g < -15 ? ['ko', 'Non è arrivata dal SdI'] : ['info', 'Arriva dal SdI']; }
     if(r.stato === 'gia_in_registro' || r.stato === 'importata') return ['ok', 'Nel registro'];
@@ -43767,6 +43786,8 @@ function feProssimo(r){
   if(P.prossimo === 'registra') return ['warn', '1 · Da registrare'];
   if(P.prossimo === 'paga') return ['warn', '2 · Collega il pagamento'];
   if(P.prossimo === 'autofattura'){ var gs = _feGiorni(r.scadenza_autofattura); return [gs !== null && gs <= 3 ? 'ko' : 'warn', '3 · Autofattura' + (r.scadenza_autofattura ? ' entro il ' + _feD(r.scadenza_autofattura) : '')]; }
+  if(P.prossimo === 'verifica') return ['warn', '3 · Controlla l\'autofattura'];
+  if(P.af === 'correggere') return ['ko', 'Autofattura da correggere'];
   if(P.af === 'inviata') return ['info', 'Autofattura dal commercialista'];
   return ['ok', 'Completa'];
 }
@@ -43785,8 +43806,11 @@ function feLettura(){
 
 /* ── pagamento: movimenti che possono averla pagata (regole fisse, il collegamento lo confermi tu) ── */
 // certo = stesso importo nella stessa valuta al centesimo (in euro, o in dollari dall'estratto Nexi)
+// in valuta: stessi euro scritti nella ricevuta (certo) → stessi dollari dall'estratto Nexi (certo) →
+// importo compatibile col cambio BCE del giorno (la carta addebita da 1% in meno a 8% in più) → stesso periodo
 function feCandidati(r){
   var imp = +r.importo || 0, val = r.valuta || 'EUR', cent = Math.round(imp * 100);
+  var centRic = Math.round((+r.importo_eur || 0) * 100), K = r.af_controllo || {}, att = +K.atteso || 0;
   var rif = String(r.pagata_il || r.data_doc || '').slice(0, 10); if(!rif) return [];
   var dal = ricvPiuGiorni(rif, -7), al = ricvPiuGiorni(rif, 45);
   var tutti = [].concat((_cartaMovimenti || []).map(function(m){ return { m: m, fonte: 'carta', conto: 'Carta Nexi' + (m.cartaUltime4 ? ' ' + m.cartaUltime4 : '') }; }),
@@ -43798,10 +43822,12 @@ function feCandidati(r){
     var eur = Math.abs(+m.importo || 0), perche = null, certo = false;
     if(val === 'EUR' && cent > 0 && Math.round(eur * 100) === cent){ perche = 'stesso importo'; certo = true; }
     else if(val === 'EUR' && cent > 0 && Math.abs(Math.round(eur * 100) - cent) <= 10){ perche = 'differenza ' + fmt(Math.abs(eur - imp)); }
+    else if(val !== 'EUR' && centRic > 0 && Math.round(eur * 100) === centRic){ perche = 'stessi euro della ricevuta'; certo = true; }
     else if(val !== 'EUR' && m.valuta === val && m.importoValuta != null && Math.round(Math.abs(+m.importoValuta) * 100) === cent){ perche = 'stessi ' + _feImp(imp, val); certo = true; }
-    else if(val !== 'EUR' && Math.abs(_feGiorniTra(d, rif)) <= 3 && !m.valuta){ perche = 'stesso periodo'; }
+    else if(val !== 'EUR' && att > 0 && !m.valuta && eur >= att * 0.99 && eur <= att * 1.08 && Math.abs(_feGiorniTra(d, rif)) <= 5){ perche = 'importo compatibile col cambio'; }
+    else if(val !== 'EUR' && !(att > 0) && Math.abs(_feGiorniTra(d, rif)) <= 3 && !m.valuta){ perche = 'stesso periodo'; }
     if(!perche) return;
-    out.push({ key: ricMovKey(m.id), m: m, fonte: x.fonte, conto: x.conto, data: d, eur: eur, perche: perche, certo: certo, dist: Math.abs(_feGiorniTra(d, rif)) });
+    out.push({ key: ricMovKey(m.id), m: m, fonte: x.fonte, conto: x.conto, data: d, eur: eur, perche: perche, certo: certo, dist: Math.abs(_feGiorniTra(d, rif)), cambio: val !== 'EUR' && imp > 0 ? eur / imp : null });
   });
   out.sort(function(a, b){ return (b.certo - a.certo) || (a.dist - b.dist); });
   return out.slice(0, 6);
@@ -43854,6 +43880,19 @@ async function feApri(vista){
     if(!(_bancaMovimenti || []).length && typeof caricaMovimentiBanca === 'function') await caricaMovimentiBanca();
   }catch(e){ bd.innerHTML = '<div class="sk-avviso ko">Non riesco a leggere l\'elenco: ' + esc(e.message || e) + '</div>'; return; }
   feElenco();
+  feCambiMancanti();
+}
+// fatture in valuta senza il cambio BCE del giorno (la BCE non rispondeva all'arrivo): lo chiedo una volta per apertura dell'app
+function feCambiMancanti(){
+  if(FE.cambiChiesti) return;
+  var ids = FE.righe.filter(function(r){ return r.categoria === 'estera' && r.valuta && r.valuta !== 'EUR' && r.data_doc && +r.importo > 0 && r.stato !== 'scartata' && r.stato !== 'ignorata' && !(r.af_controllo && r.af_controllo.atteso != null); }).map(function(r){ return r.id; });
+  if(!ids.length) return;
+  FE.cambiChiesti = true;
+  feChiama({ azione: 'cambi', ids: ids.slice(0, 60) }).then(async function(j){
+    if(!j || j.errore || !j.caricati) return;
+    await feCarica(true); feElenco();
+    if(FE.aperta && document.getElementById('feSch')) feDisegnaScheda(FE.aperta);
+  }).catch(function(){});
 }
 function feElenco(){
   var mo = document.getElementById('feOv'); if(!mo) return;
@@ -43903,7 +43942,10 @@ function feDisegnaScheda(id){
        '<div class="sk-sub">' + (r.numero ? 'Fattura n. ' + esc(r.numero) : 'Numero non letto') + ' · ' + (r.data_doc ? 'del ' + _feD(r.data_doc) : 'data non letta') + '<br>Arrivata in posta il ' + _feD(r.email_data || r.ricevuto_il) + '</div>' +
        '<div class="sk-imp-r"><div class="sk-imp">' + _feImp(r.importo, r.valuta) + '</div>' + pnChip(feProssimo(r)) + '</div>' +
        '<div class="sk-btns"><button class="sk-btn" onclick="feVediPdf(' + id + ')">📄 Vedi il PDF</button><button class="sk-btn" onclick="feVediMail(' + id + ')">✉️ E-mail</button></div></div>';
-  if(chiusa){
+  if(!chiusa && _feNonIntestata(r)){
+    h += feBloccoIntestata(r);
+    piede = '<div class="sk-btns" style="margin:0"><button class="sk-btn prim" onclick="feIntestata(' + id + ',true,this)">È della società: tienila</button><button class="sk-btn" onclick="feIntestata(' + id + ',false,this)">Non è della società</button></div>';
+  } else if(chiusa){
     h += '<div class="sk-avviso" style="margin-top:12px">' + (r.doppione_di ? '<b>Doppione:</b> la stessa fattura è arrivata anche con un\'altra e-mail. <a href="#" onclick="feScheda(' + r.doppione_di + ');return false" style="color:inherit">Apri l\'altra ›</a>' : (r.stato === 'ignorata' ? 'Mittente ignorato: le sue e-mail non arrivano più qui.' : 'Segnato come <b>non è una fattura</b>.')) + (r.motivo ? '<br><span style="font-weight:500">' + esc(String(r.motivo).replace(/^scartata: /, '')) + '</span>' : '') + '</div>';
     piede = '<button class="sk-btn big" onclick="feRimetti(' + id + ')">Rimetti tra quelli da fare</button>';
   } else if(!estera){
@@ -43917,7 +43959,7 @@ function feDisegnaScheda(id){
     else if(P.af === 'no') piede = '<button class="sk-btn prim big" onclick="feInviata(' + id + ')">✓ L\'ho mandata al commercialista</button>';
     h += feSchedaPasso1(r, P) + _h2 + feSchedaPasso3(r, P);
   }
-  if(!chiusa && r.stato === 'da_leggere') h += '<div class="sk-btns" style="margin-top:18px">' + (estera ? '<button class="sk-btn sm" onclick="feDecidi(' + id + ',\'scarta\')">Non è una fattura</button>' : '') + '<button class="sk-btn sm" onclick="feIgnoraMittente(' + id + ')">Ignora questo mittente</button></div>';
+  if(!chiusa && r.stato === 'da_leggere' && !_feNonIntestata(r)) h += '<div class="sk-btns" style="margin-top:18px">' + (estera ? '<button class="sk-btn sm" onclick="feDecidi(' + id + ',\'scarta\')">Non è una fattura</button>' : '') + '<button class="sk-btn sm" onclick="feIgnoraMittente(' + id + ')">Ignora questo mittente</button></div>';
   if(r.motivo && !chiusa) h += '<div class="pa-nota">Perché è qui: ' + esc(String(r.motivo).replace(/ · /g, ' · ')) + '</div>';
   bd.innerHTML = h; ft.innerHTML = piede; ft.style.display = piede ? '' : 'none';
 }
@@ -43964,25 +44006,86 @@ function feSchedaPasso2(r, P){
   else {
     c += C.map(function(x){
       var on = sel === x.key;
-      return '<button class="sk-riga tap fe-mov' + (on ? ' on' : '') + '" onclick="feSelPag(' + r.id + ',\'' + esc(x.key) + '\')"><span class="fe-radio"></span><span class="sk-riga-m"><b>' + esc(ricvBello(String(x.m.descrizione || '')).slice(0, 44)) + '</b><small>' + esc(x.conto) + ' · ' + _feD(x.data) + ' · ' + (x.certo ? '<b style="color:var(--pn-ok)">' + esc(x.perche) + '</b>' : esc(x.perche)) + (x.m.valuta && !x.certo ? ' · ' + _feImp(x.m.importoValuta, x.m.valuta) : '') + '</small></span><span class="sk-riga-v">' + fmt(x.eur) + '</span></button>';
+      return '<button class="sk-riga tap fe-mov' + (on ? ' on' : '') + '" onclick="feSelPag(' + r.id + ',\'' + esc(x.key) + '\')"><span class="fe-radio"></span><span class="sk-riga-m"><b>' + esc(ricvBello(String(x.m.descrizione || '')).slice(0, 44)) + '</b><small>' + esc(x.conto) + ' · ' + _feD(x.data) + ' · ' + (x.certo ? '<b style="color:var(--pn-ok)">' + esc(x.perche) + '</b>' : esc(x.perche)) + (x.m.valuta && !x.certo ? ' · ' + _feImp(x.m.importoValuta, x.m.valuta) : '') + (x.cambio ? '<br>cambio della carta: 1 ' + esc(r.valuta) + ' = ' + x.cambio.toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' + (r.af_controllo && r.af_controllo.cambio ? ' · BCE ' + (1 / r.af_controllo.cambio).toLocaleString('it-IT', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + ' €' : '') : '') + '</small></span><span class="sk-riga-v">' + fmt(x.eur) + '</span></button>';
     }).join('');
-    c += '<div class="an-intro" style="margin:6px 4px 0">' + (sel ? 'Il movimento scelto si collega alla fattura con la Riconciliazione: lo vedrai anche in Cassa.' : 'Tocca il movimento giusto. ' + (C.some(function(x){ return x.certo; }) ? 'Quello verde ha lo stesso importo al centesimo.' : 'Nessuno ha lo stesso importo esatto: scegli solo se sei sicuro.')) + '</div>';
+    c += '<div class="an-intro" style="margin:6px 4px 0">' + (sel ? 'Il movimento scelto si collega alla fattura con la Riconciliazione: lo vedrai anche in Cassa.' : 'Tocca il movimento giusto. ' + (C.some(function(x){ return x.certo; }) ? 'Quello verde ha lo stesso importo al centesimo.' : (r.valuta && r.valuta !== 'EUR' ? 'Nessuno è sicuro al centesimo: la carta usa un cambio suo, di solito 1-5% peggiore di quello BCE. Scegli quello della data giusta solo se sei sicuro.' : 'Nessuno ha lo stesso importo esatto: scegli solo se sei sicuro.'))) + '</div>';
   }
   if(r.valuta && r.valuta !== 'EUR' && !P.reg){
     var m = sel ? C.find(function(x){ return x.key === sel; }) : null;
-    c += '<div class="fe-form" style="margin-top:8px">' + _feCampo('Addebitato in euro', 'feEur', m ? m.eur : (FE.eur[r.id] != null ? FE.eur[r.id] : ''), 'text', ' inputmode="decimal" oninput="FE.eur[' + r.id + ']=this.value"') + '</div>' +
-         '<div class="an-intro" style="margin:4px 4px 0">Nel registro va l\'importo in euro che ti è stato addebitato' + (m ? ' (preso dal movimento)' : '') + '.</div>';
+    var K2 = r.af_controllo || {}, pre = m ? m.eur : (FE.eur[r.id] != null ? FE.eur[r.id] : (r.importo_eur || K2.atteso || ''));
+    if(typeof pre === 'number') pre = pre.toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
+    c += '<div class="fe-form" style="margin-top:8px">' + _feCampo('Addebitato in euro', 'feEur', pre, 'text', ' inputmode="decimal" oninput="FE.eur[' + r.id + ']=this.value"') + '</div>' +
+         '<div class="an-intro" style="margin:4px 4px 0">Nel registro va l\'importo in euro che ti è stato addebitato' +
+         (m ? ' (preso dal movimento).' : FE.eur[r.id] != null ? '.' : r.importo_eur ? ': è quello scritto nella ricevuta.' : K2.atteso ? '. Per ora c\'è il valore al cambio BCE del ' + _feD(K2.cambio_data) + ' (' + _feCambio(K2.cambio, r.valuta) + '): se ti hanno addebitato un importo diverso, scrivi quello.' : '.') + '</div>';
   }
   return _feSez(2, '', P.reg ? 'Collega il pagamento' : 'Pagamento', c);
 }
 function feSchedaPasso3(r, P){
-  if(P.af === 'ok'){ var a = P.a; return _feSez(3, 'ok', 'Autofattura fatta', '<button class="sk-riga tap" onclick="pnChiudi(\'feSch\');pnChiudi(\'feOv\');apriScheda(' + pnIdJs(a.id) + ')"><span class="sk-riga-m"><b>n. ' + esc(a.numero || '') + ' del ' + _feD(a.data) + ' · ' + esc(a.tipoDocumento || '') + '</b><small>Arrivata dal SdI. Non si paga: serve per l\'IVA, che va a debito e a credito.</small></span><span class="sk-riga-v">' + fmt(a.importo) + ' ›</span></button>'); }
-  var tipo = feTipoSuggerito(r), g = _feGiorni(r.scadenza_autofattura), c = '';
-  if(P.af === 'na') return _feSez(3, 'ok', 'Autofattura: non serve', '<div class="sk-riga"><span class="sk-riga-m"><b>' + (/OSS/.test(r.motivo || '') ? 'Il fornitore ha già messo l\'IVA (sportello OSS)' : 'Segnata come non necessaria') + '</b><small>Se non è così cambia qui sotto.</small></span></div>' + _feTipi(r, tipo));
-  c += '<div class="an-intro" style="margin:0 4px 8px">Una fattura estera non passa dal SdI: il commercialista fa l\'autofattura entro il <b>15 del mese dopo</b> che l\'hai ricevuta. Quando la trasmette la trovo nel registro e chiudo questo passo da solo.</div>';
-  c += _feTipi(r, tipo);
-  if(r.scadenza_autofattura) c += '<div class="sk-riga"><span class="sk-riga-m"><b>' + (P.af === 'inviata' ? 'Mandata il ' + _feD(r.autofattura_inviata_il) : 'Da mandare entro il ' + _feD(r.scadenza_autofattura)) + '</b><small>' + (P.af === 'inviata' ? 'Aspetto l\'autofattura dal SdI.' : _feQuando(g)) + '</small></span>' + (P.af === 'inviata' ? '<button class="sk-btn sm" onclick="feInviata(' + r.id + ',true)">Annulla</button>' : '<span class="pn-chip ' + (g !== null && g <= 3 ? 'ko' : 'warn') + '">' + _feQuando(g) + '</span>') + '</div>';
+  var K = r.af_controllo || {}, a = P.a, g = _feGiorni(r.scadenza_autofattura), c = '';
+  if(P.af === 'na') return _feSez(3, 'ok', 'Autofattura: non serve', '<div class="sk-riga"><span class="sk-riga-m"><b>' + (/OSS/.test(r.motivo || '') ? 'Il fornitore ha già messo l\'IVA (sportello OSS)' : 'Segnata come non necessaria') + '</b><small>Se non è così cambia qui sotto.</small></span></div>' + _feTipi(r, 'nessuna'));
+  if(a){
+    // collegata: mostro l'autofattura e il controllo (una funzione sola nel database: af_controllo)
+    c += '<button class="sk-riga tap" onclick="pnChiudi(\'feSch\');pnChiudi(\'feOv\');apriScheda(' + pnIdJs(a.id) + ')"><span class="sk-riga-m"><b>Autofattura n. ' + esc(a.numero || '') + ' del ' + _feD(a.data) + ' · ' + esc(a.tipoDocumento || '') + '</b><small>Imponibile ' + fmt(K.imponibile != null ? K.imponibile : (a.totaleImponibile != null ? a.totaleImponibile : a.importo)) + '. Non si paga: serve per l\'IVA, che va a debito e a credito.</small></span><span class="sk-riga-v">' + fmt(a.importo) + ' ›</span></button>';
+    c += feControlloAf(r, K);
+    var bottoni = '<button class="sk-btn sm" onclick="feAfScelta(' + r.id + ')">Collega un\'altra autofattura</button>' + (K.numero_ok !== true ? '<button class="sk-btn sm" onclick="feAfScegli(' + r.id + ',null,this)">Non è la sua: scollega</button>' : '');
+    if(P.af === 'ok'){
+      if(r.af_esito === 'confermata' && K.stato !== 'ok') c += '<div class="an-intro" style="margin:6px 4px 0">Il controllo non tornava e hai deciso che va bene così (il ' + _feD(r.af_esito_il) + '). <a href="#" onclick="feAfEsito(' + r.id + ',null);return false">Annulla la scelta</a></div>';
+      return _feSez(3, 'ok', K.stato === 'ok' ? 'Autofattura giusta' : 'Autofattura: va bene così', c + '<div class="sk-btns" style="margin-top:8px">' + bottoni + '</div>');
+    }
+    if(P.af === 'correggere'){
+      c += '<div class="sk-avviso ko" style="margin:8px 0 0"><b>Da correggere.</b> L\'hai segnata il ' + _feD(r.af_esito_il) + '. Chiedi al commercialista un\'autofattura nuova (o una nota di variazione): quando arriva nel registro collegala qui con «Collega un\'altra autofattura».</div>';
+      return _feSez(3, 'meta', 'Autofattura da correggere', c + '<div class="sk-btns" style="margin-top:8px"><button class="sk-btn sm" onclick="feAfScelta(' + r.id + ')">Collega quella corretta</button><button class="sk-btn sm" onclick="feAfEsito(' + r.id + ',\'confermata\')">Va bene così</button></div>');
+    }
+    // verifica: non torna (o non posso controllare): decidi tu
+    c += '<div class="an-intro" style="margin:8px 4px 6px">' + (!K.stato ? 'Non posso controllarla: della fattura manca l\'importo (o la data). Correggili al passo 1, poi la controllo da solo.' : K.stato === 'senza_cambio' ? 'Non riesco a controllare l\'imponibile: manca il cambio BCE del giorno. Riprovo da solo quando apri questa sezione; se resta così, guarda tu i numeri qui sopra.' : K.stato === 'sparita' ? 'L\'autofattura collegata non è più nel registro.' : 'Qualcosa non torna (le righe con ✗). Cosa vuoi fare?') + '</div>';
+    c += '<div class="fe-scelte">' +
+         '<button class="sk-btn" onclick="feAfEsito(' + r.id + ',\'confermata\')"><b>Va bene così</b><small>la differenza ha un motivo (es. cambio di un altro giorno)</small></button>' +
+         '<button class="sk-btn" onclick="feAfEsito(' + r.id + ',\'da_correggere\')"><b>È sbagliata: da correggere</b><small>la segno per il commercialista</small></button>' +
+         '<button class="sk-btn" onclick="feAfScelta(' + r.id + ')"><b>Collega un\'altra autofattura</b><small>scegli tu quella giusta</small></button>' +
+         (K.numero_ok !== true ? '<button class="sk-btn" onclick="feAfScegli(' + r.id + ',null,this)"><b>Non è la sua: scollega</b><small>resta da fare l\'autofattura</small></button>' : '') + '</div>';
+    return _feSez(3, '', 'Controlla l\'autofattura', c);
+  }
+  // non ancora collegata
+  c += '<div class="an-intro" style="margin:0 4px 8px">Una fattura estera non passa dal SdI: il commercialista fa l\'autofattura entro il <b>15 del mese dopo</b> che l\'hai ricevuta. Quando entra nel registro la collego da sola (se cita il numero di questa fattura) e la controllo.</div>';
+  if(K.atteso != null) c += '<div class="sk-riga"><span class="sk-riga-m"><b>Imponibile dell\'autofattura: ' + fmt(K.atteso) + '</b><small>' + (r.valuta && r.valuta !== 'EUR' ? _feImp(r.importo, r.valuta) + ' al cambio BCE del ' + _feD(K.cambio_data) + ' (' + _feCambio(K.cambio, r.valuta) + ')' : 'l\'importo della fattura') + ' · numero da citare: ' + esc(r.numero || '—') + ' del ' + _feD(r.data_doc) + '</small></span></div>';
+  else if(r.valuta && r.valuta !== 'EUR') c += '<div class="sk-riga"><span class="sk-riga-m"><b>Cambio BCE non ancora disponibile</b><small>Lo carico da solo quando apri questa sezione: serve per l\'imponibile in euro.</small></span></div>';
+  c += _feTipi(r, feTipoSuggerito(r));
+  if(r.scadenza_autofattura) c += '<div class="sk-riga"><span class="sk-riga-m"><b>' + (P.af === 'inviata' ? 'Mandata il ' + _feD(r.autofattura_inviata_il) : 'Da mandare entro il ' + _feD(r.scadenza_autofattura)) + '</b><small>' + (P.af === 'inviata' ? 'Aspetto l\'autofattura dal SdI: quando arriva la collego e la controllo.' : 'Il PDF della fattura è anche nel pacchetto per il commercialista.') + '</small></span>' + (P.af === 'inviata' ? '<button class="sk-btn sm" onclick="feInviata(' + r.id + ',true)">Annulla</button>' : '<span class="pn-chip ' + (g !== null && g <= 3 ? 'ko' : 'warn') + '">' + _feQuando(g) + '</span>') + '</div>';
+  var cand = FE.cand[r.id];
+  if(cand === undefined){ feAfCarica(r.id); c += '<div class="an-intro" style="margin:8px 4px 0">Cerco nel registro un\'autofattura già fatta…</div>'; }
+  else if(cand && cand.length){
+    var libere = cand.filter(function(x){ return !x.collegata_a; });
+    if(libere.length) c += '<div class="sk-avviso" style="margin:8px 0 6px"><b>' + (libere.length === 1 ? 'Nel registro c\'è un\'autofattura che può essere di questa fattura.' : 'Nel registro ci sono ' + libere.length + ' autofatture che possono essere di questa fattura.') + '</b> Se è già stata fatta, collegala: la controllo subito.</div>' + libere.slice(0, 3).map(function(x){ return _feRigaCand(r, x); }).join('');
+  }
+  c += '<div style="margin-top:6px"><button class="sk-btn sm" onclick="feAfScelta(' + r.id + ')">È già fatta: scegli l\'autofattura</button></div>';
   return _feSez(3, P.af === 'inviata' ? 'meta' : '', P.af === 'inviata' ? 'Autofattura dal commercialista' : 'Autofattura', c);
+}
+// le righe del controllo, una per verifica: ✓ torna · ✗ non torna · • non controllabile
+function feControlloAf(r, K){
+  if(!K || !K.stato) return '';
+  var riga = function(ok, testo, dett){ return '<div class="fe-ctl ' + (ok === true ? 'ok' : ok === false ? 'ko' : 'nd') + '"><span>' + (ok === true ? '✓' : ok === false ? '✗' : '•') + '</span><div><b>' + testo + '</b>' + (dett ? '<small>' + dett + '</small>' : '') + '</div></div>'; };
+  var h = '';
+  h += riga(K.numero_ok, K.numero_ok === true ? 'Cita questa fattura' : K.numero_ok === false ? 'Cita un\'altra fattura' : 'Non cita il numero della fattura',
+    K.rif ? 'nell\'autofattura: n. ' + esc(K.rif) + (K.numero_ok === false ? ' · questa è la n. ' + esc(r.numero || '—') : '') : 'l\'XML non ha il riferimento alla fattura estera');
+  if(K.data_rif || K.data_ok !== null) h += riga(K.data_ok, K.data_ok === true ? 'Stessa data della fattura' : K.data_ok === false ? 'Data diversa' : 'Data non controllabile',
+    'nell\'autofattura: ' + _feD(K.data_rif) + ' · fattura: ' + _feD(r.data_doc) + (K.data_ok === false && !r.corretta_il ? ' · se la data letta dal PDF è sbagliata, correggila al passo 1' : ''));
+  if(K.valuta && K.valuta !== 'EUR'){
+    if(K.importo_ok === true) h += riga(true, 'Imponibile giusto: ' + fmt(K.imponibile), _feImp(K.importo, K.valuta) + ' al cambio BCE del ' + _feD(K.cambio_ok_data) + ' (' + _feCambio(K.cambio_ok, K.valuta) + ')');
+    else if(K.importo_ok === false) h += riga(false, 'Imponibile ' + fmt(K.imponibile) + ', dovrebbe essere ' + fmt(K.atteso),
+      _feImp(K.importo, K.valuta) + ' al cambio BCE del ' + _feD(K.cambio_data) + ' (' + _feCambio(K.cambio, K.valuta) + ') fa ' + fmt(K.atteso) + '; l\'autofattura usa ' + _feCambio(K.cambio_usato, K.valuta) + ' · differenza ' + fmt(Math.abs(K.imponibile - K.atteso)));
+    else h += riga(null, 'Imponibile ' + fmt(K.imponibile), 'manca il cambio BCE per controllarlo');
+  } else if(K.imponibile != null){
+    h += riga(K.importo_ok, K.importo_ok ? 'Imponibile uguale alla fattura: ' + fmt(K.imponibile) : 'Imponibile ' + fmt(K.imponibile) + ', la fattura è di ' + fmt(K.importo), K.importo_ok ? '' : 'differenza ' + fmt(Math.abs(K.imponibile - K.importo)));
+  }
+  return '<div class="fe-ctls">' + h + '</div>';
+}
+function _feRigaCand(r, x){
+  var K = x.controllo || {}, ok = K.stato === 'ok', segni = [];
+  if(K.numero_ok === true) segni.push('cita questa fattura'); else if(K.numero_ok === false) segni.push('cita la n. ' + esc(K.rif || ''));
+  if(K.importo_ok === true) segni.push('imponibile giusto'); else if(K.importo_ok === false) segni.push('imponibile diverso (' + fmt(K.atteso) + ' atteso)');
+  if(x.stesso_fornitore) segni.push('stesso fornitore');
+  var occ = x.collegata_a && !x.attuale;
+  return '<button class="sk-riga' + (occ ? '' : ' tap') + '"' + (occ ? ' disabled style="opacity:.55"' : ' onclick="feAfScegli(' + r.id + ',' + pnIdJs(x.id) + ',this)"') + '><span class="sk-riga-m"><b>n. ' + esc(x.numero || '') + ' del ' + _feD(x.data) + ' · ' + esc(x.tipo || '') + (x.attuale ? ' (collegata ora)' : '') + '</b><small>' + esc(x.fornitore || '') + (segni.length ? ' · ' + (ok ? '<b style="color:var(--pn-ok)">' + segni.join(' · ') + '</b>' : segni.join(' · ')) : '') + (occ ? ' · già collegata a un\'altra fattura estera' : '') + '</small></span><span class="sk-riga-v">' + fmt(x.imponibile) + (occ ? '' : ' ›') + '</span></button>';
 }
 function _feTipi(r, tipo){
   return '<div class="pa-seg fe-tipi" style="grid-template-columns:repeat(4,1fr);margin:0 0 6px">' + FE_TIPI.map(function(t){ return '<button class="' + (tipo === t[0] ? 'on' : '') + '" onclick="feSalvaTipo(' + r.id + ',\'' + t[0] + '\')">' + t[2] + (t[0] !== 'nessuna' ? '<small>' + t[1] + '</small>' : '') + '</button>'; }).join('') + '</div>' +
@@ -44005,6 +44108,105 @@ function feSchedaNonEstera(r){
 
 /* ══ AZIONI ══ */
 function feSelPag(id, key){ FE.sel[id] = FE.sel[id] === key ? null : key; feDisegnaScheda(id); }   // null = scelta tolta a mano (non si ripropone)
+
+/* ── documento non intestato alla società, ma con un'autofattura: decidi tu ── */
+function feBloccoIntestata(r){
+  var a = feAf(r);
+  var h = '<div class="sk-avviso" style="margin-top:12px"><b>Non è intestata a Ceraldi Group Srl' + (r.intestatario ? ': è intestata a «' + esc(r.intestatario) + '»' : '') + '.</b> Questi documenti li scarto da solo, ma ' +
+          (a ? 'nel registro c\'è già l\'autofattura n. ' + esc(a.numero || '') + ' del ' + _feD(a.data) + ' fatta per questa fattura' : 'nel registro c\'è un\'autofattura dello stesso fornitore') + ': decidi tu.</div>';
+  h += '<div class="an-intro">• <b>È della società</b>: la tengo e prosegui con registrazione, pagamento e controllo dell\'autofattura.<br>• <b>Non è della società</b> (per esempio una spesa personale): va in archivio, puoi sempre rimetterla.' +
+       (a ? '<br><b>Attenzione:</b> se non è della società, l\'autofattura n. ' + esc(a.numero || '') + ' è stata fatta per un acquisto non suo. Resta nel registro: chiedi al commercialista se va stornata.' : '') + '</div>';
+  return h;
+}
+async function feIntestata(id, tieni, btn){
+  var r = feRiga(id); if(!r) return;
+  if(btn) btn.disabled = true;
+  try{
+    if(tieni) await fePatch(id, { da_chiarire: 'tenuta' });
+    else await fePatch(id, { stato: 'scartata', gestita_il: new Date().toISOString(), motivo: 'non è della società (l\'hai deciso tu)' + (r.intestatario ? ', intestata a ' + r.intestatario : '') + ' · ' + (r.motivo || '') });
+    toast(tieni ? '✓ La tengo: ora prosegui con i passi' : 'In archivio' + (feAf(r) ? ': ricordati dell\'autofattura n. ' + (feAf(r).numero || '') : ''), { forza: true });
+    if(tieni) feDisegnaScheda(id); else pnChiudi('feSch');
+    feElenco(); feAggiornaFiscale();
+  }catch(e){ toast('⚠️ Non salvato: ' + String(e.message || e).slice(0, 80)); if(btn) btn.disabled = false; }
+}
+
+/* ── autofattura: candidate, scelta, esito del controllo ── */
+// le autofatture che possono essere di questa fattura, ognuna già controllata dal database (stessa funzione del passo 3)
+async function feAfCarica(id, tutte){
+  FE.candInCorso = FE.candInCorso || {}; FE.candTutte = FE.candTutte || {};
+  var k = id + (tutte ? ':t' : ''); if(FE.candInCorso[k]) return; FE.candInCorso[k] = 1;
+  var lista = null;
+  try{ lista = await sbFetch('rpc/fatture_gmail_af_candidati?p_id=' + encodeURIComponent(id) + '&p_tutte=' + (tutte ? 'true' : 'false')) || []; }catch(e){ lista = null; }
+  delete FE.candInCorso[k];
+  if(tutte) FE.candTutte[id] = lista; else FE.cand[id] = lista;
+  if(document.getElementById('feAfSel')) feAfSceltaDisegna(id);
+  if(FE.aperta === id && document.getElementById('feSch')) feDisegnaScheda(id);
+}
+function feAfScelta(id){
+  var r = feRiga(id); if(!r) return;
+  FE.sceltaTutte = false;
+  pnFoglio('feAfSel', { titolo: 'Scegli l\'autofattura', sotto: esc(r.fornitore || r.dominio || ''), z: 990, alto: true });
+  feAfSceltaDisegna(id);
+  if(FE.cand[id] === undefined) feAfCarica(id);
+}
+function feAfSceltaDisegna(id){
+  var mo = document.getElementById('feAfSel'), r = feRiga(id); if(!mo || !r) return;
+  var bd = mo.querySelector('.pn-sh-bd'), K = r.af_controllo || {};
+  var lista = FE.sceltaTutte ? (FE.candTutte || {})[id] : FE.cand[id];
+  var h = '<div class="an-intro" style="margin-top:0">Fattura n. ' + esc(r.numero || '—') + ' del ' + _feD(r.data_doc) + ' · ' + _feImp(r.importo, r.valuta) +
+          (K.atteso != null && r.valuta && r.valuta !== 'EUR' ? ' = ' + fmt(K.atteso) + ' al cambio BCE' : '') +
+          '.<br>Per ogni autofattura ti dico se cita questa fattura e se l\'imponibile torna: <b style="color:var(--pn-ok)">in verde</b> quelle giuste.</div>';
+  if(lista === undefined) h += '<div class="an-vuoto"><b>Cerco nel registro…</b></div>';
+  else if(lista === null) h += '<div class="sk-avviso ko">Non riesco a leggere le autofatture. <a href="#" onclick="feAfCarica(' + id + (FE.sceltaTutte ? ',true' : '') + ');return false" style="color:inherit">Riprova</a></div>';
+  else {
+    var peso = function(x){ return (x.controllo && x.controllo.stato === 'ok' ? 0 : x.controllo && x.controllo.numero_ok === true ? 1 : 2) + (x.collegata_a && !x.attuale ? 4 : 0); };
+    var ord = lista.slice().sort(function(a, b){ return (peso(a) - peso(b)) || String(b.data).localeCompare(String(a.data)); });
+    h += ord.length ? ord.map(function(x){ return _feRigaCand(r, x); }).join('')
+      : '<div class="an-vuoto"><b>' + (FE.sceltaTutte ? 'Nessuna autofattura nel periodo' : 'Nessuna autofattura di questo fornitore') + '</b>' + (FE.sceltaTutte ? 'Se il commercialista l\'ha già fatta, arriverà dal SdI.' : 'Cerca tra tutte quelle del periodo qui sotto.') + '</div>';
+  }
+  if(!FE.sceltaTutte) h += '<div style="margin-top:12px"><button class="sk-btn sm" onclick="FE.sceltaTutte=true;feAfSceltaDisegna(' + id + ');if(!(FE.candTutte||{})[' + id + '])feAfCarica(' + id + ',true)">Mostra tutte le autofatture del periodo</button></div>';
+  else h += '<div style="margin-top:12px"><button class="sk-btn sm" onclick="FE.sceltaTutte=false;feAfSceltaDisegna(' + id + ')">Solo quelle di questo fornitore</button></div>';
+  bd.innerHTML = h;
+}
+// collega l'autofattura scelta (o nessuna): il database rifà il controllo e sposta il costo (trigger), e «Annulla» la può disfare
+async function feAfScegli(id, afId, btn){
+  var r = feRiga(id); if(!r) return;
+  if(afId === null && !confirm('Scollego l\'autofattura da questa fattura? Il passo 3 torna «da fare» e non la ricollego più da solo.')) return;
+  var a = afId ? pnF(afId) : null, vecchia = feAf(r), citava = !!(r.af_controllo && r.af_controllo.numero_ok === true);
+  if(afId && !a){ toast('⚠️ Autofattura non trovata nel registro: aggiorna la pagina'); return; }
+  var campi = { autofattura_id: afId || null, af_manuale: true };
+  // scollegando: se «mandata il» era la data di quell'autofattura (messa al collegamento), torna da fare
+  if(!afId && vecchia && r.autofattura_inviata_il && String(r.autofattura_inviata_il).slice(0, 10) === String(vecchia.data || '').slice(0, 10)) campi.autofattura_inviata_il = null;
+  if(a && !r.autofattura_inviata_il) campi.autofattura_inviata_il = String(a.data || '').slice(0, 10) || null;
+  if(a && r.operazione_estera === 'da_definire' && /^TD1[789]$/.test(a.tipoDocumento || '')) campi.operazione_estera = a.tipoDocumento.toLowerCase();
+  if(btn) btn.disabled = true;
+  try{
+    await fePatch(id, campi);
+    // il costo lo porta la fattura estera: l'autofattura nuova punta a lei, la vecchia no (come fa il database)
+    if(r.fattura_id){
+      // se l'XML della vecchia cita questa fattura il database la lascia collegata (il documento dice così): idem qui
+      if(vecchia && !citava && String(vecchia.fatturaCollegataId) === String(r.fattura_id)) vecchia.fatturaCollegataId = null;
+      if(a && !a.fatturaCollegataId) a.fatturaCollegataId = r.fattura_id;
+      try{ ricInvalida(); if(typeof renderLista === 'function') renderLista(); }catch(e){}
+    }
+    FE.cand = {}; FE.candTutte = {};
+    pnChiudi('feAfSel');
+    var K = feRiga(id).af_controllo || {};
+    toast(afId ? (K.stato === 'ok' ? '✓ Collegata: l\'autofattura è giusta' : 'Collegata: controlla le righe con ✗') : 'Autofattura scollegata', { forza: true });
+    feDisegnaScheda(id); feElenco(); feAggiornaFiscale();
+  }catch(e){
+    var m = String(e.body || e.message || e);
+    toast('⚠️ ' + (/fatture_gmail_af_unica|23505/.test(m) ? 'Questa autofattura è già collegata a un\'altra fattura estera' : /autofattura del registro/.test(m) ? 'Non è un\'autofattura del registro' : 'Non salvato: ' + m.slice(0, 80)));
+    if(btn) btn.disabled = false;
+  }
+}
+async function feAfEsito(id, esito){
+  try{
+    await fePatch(id, { af_esito: esito, af_esito_il: esito ? new Date().toISOString() : null });
+    toast(esito === 'confermata' ? '✓ Autofattura: va bene così' : esito === 'da_correggere' ? 'Segnata da correggere: la trovi anche nel pacchetto per il commercialista' : 'Scelta annullata', { forza: true });
+    feDisegnaScheda(id); feElenco(); feAggiornaFiscale();
+  }catch(e){ toast('⚠️ Non salvato: ' + String(e.message || e).slice(0, 80)); }
+}
 function _feLeggiCampi(r){
   var v = function(i){ var e = document.getElementById(i); return e ? String(e.value || '').trim() : null; };
   if(!document.getElementById('feF')) return { fornitore: r.fornitore, piva_fornitore: r.piva_fornitore, numero: r.numero, data_doc: r.data_doc, importo: r.importo, valuta: r.valuta || 'EUR' };
@@ -44027,6 +44229,7 @@ async function feInviata(id, annulla){
 async function feDecidi(id, cosa){
   var r = feRiga(id); if(!r) return;
   var campi = cosa === 'estera' ? { categoria: 'estera' } : cosa === 'italiana' ? { stato: 'attesa_sdi' } : { stato: 'scartata', gestita_il: new Date().toISOString() };
+  if(cosa !== 'scarta' && r.intestata_ceraldi === false) campi.da_chiarire = 'tenuta';   // l'hai deciso tu: la regola «non intestata» non la scarta
   try{
     await fePatch(id, campi);
     if(cosa === 'estera' || cosa === 'italiana'){ try{ await sbFetch('rpc/fatture_gmail_ricollega', { method: 'POST', body: JSON.stringify({ p_solo_id: id }) }); }catch(e){} await feCarica(true); }
@@ -44036,7 +44239,10 @@ async function feDecidi(id, cosa){
   }catch(e){ toast('⚠️ ' + String(e.message || e).slice(0, 80)); }
 }
 async function feRimetti(id){
-  try{ await fePatch(id, { stato: 'da_leggere', gestita_il: null, doppione_di: null }); FE.vista = 'dafare'; feDisegnaScheda(id); feElenco(); feAggiornaFiscale(); toast('Rimesso tra quelli da fare', { forza: true }); }
+  var r = feRiga(id);
+  var campi = { stato: 'da_leggere', gestita_il: null, doppione_di: null };
+  if(r && r.intestata_ceraldi === false) campi.da_chiarire = 'tenuta';   // rimessa da te: la regola «non intestata» non la riscarta
+  try{ await fePatch(id, campi); FE.vista = 'dafare'; feDisegnaScheda(id); feElenco(); feAggiornaFiscale(); toast('Rimesso tra quelli da fare', { forza: true }); }
   catch(e){ toast('⚠️ ' + String(e.message || e).slice(0, 80)); }
 }
 async function feIgnoraMittente(id){
@@ -44116,6 +44322,7 @@ async function feRegistra(id, btn){
     await fePatch(id, { stato: 'importata', fattura_id: reg.id, gestita_il: new Date().toISOString() });
     // l'autofattura già arrivata ora punta alla fattura estera: il costo lo porta lei (il database fa lo stesso)
     var af = feAf(r); if(af && !af.fatturaCollegataId) af.fatturaCollegataId = reg.id;
+    FE.cand = {}; FE.candTutte = {};
     try{ ricInvalida(); }catch(e){}
     var collegata = false;
     if(mov){ try{ collegata = await ricvCollega(mov.key, [{ f: reg, quota: Math.abs(+reg.importo || 0) }], { muto: true }); }catch(e){ collegata = false; } }
@@ -44155,7 +44362,7 @@ async function feRileggi(btn){
   if(p.errore){ toast('⚠️ ' + p.errore); return; }
   var n = (p.anteprima || []).length;
   if(!n){ toast('Niente da correggere: i ' + (p.lette || 0) + ' documenti da fare sono già letti al meglio', { forza: true }); return; }
-  var es = p.anteprima.slice(0, 4).map(function(x){ var r = feRiga(x.id); return '• ' + ((r && (r.fornitore || r.dominio)) || '#' + x.id) + ': ' + Object.keys(x.dopo).map(function(k){ return ({ numero: 'numero', data_doc: 'data', importo: 'importo', valuta: 'valuta', piva_fornitore: 'P.IVA', categoria: 'tipo', operazione_estera: 'autofattura', pagata_il: 'pagata il', pagamento_rilevato: 'pagamento', intestata_ceraldi: 'intestazione' })[k] || k; }).join(', '); }).join('\n');
+  var es = p.anteprima.slice(0, 4).map(function(x){ var r = feRiga(x.id); return '• ' + ((r && (r.fornitore || r.dominio)) || '#' + x.id) + ': ' + Object.keys(x.dopo).map(function(k){ return ({ numero: 'numero', data_doc: 'data', importo: 'importo', valuta: 'valuta', piva_fornitore: 'P.IVA', categoria: 'tipo', operazione_estera: 'autofattura', pagata_il: 'pagata il', pagamento_rilevato: 'pagamento', intestata_ceraldi: 'intestazione', importo_eur: 'euro addebitati', intestatario: 'intestatario', fornitore: 'fornitore' })[k] || k; }).join(', '); }).join('\n');
   if(!confirm('Con la lettura nuova cambiano ' + n + ' documenti su ' + p.lette + ':\n\n' + es + (n > 4 ? '\n…e altri ' + (n - 4) : '') + '\n\nAggiorno? (quelli che hai corretto a mano restano come sono)')) return;
   btn.disabled = true; btn.textContent = 'Aggiorno…';
   var j = await feChiama({ azione: 'rileggi' });
@@ -44194,6 +44401,17 @@ async function feValuteArchivio(btn){
   if(document.getElementById('feSch') && FE.aperta) feDisegnaScheda(FE.aperta); feElenco();
 }
 
+// a che punto è l'autofattura, in una riga (scheda del registro, pacchetto per il commercialista)
+function feTestoAf(r, P, perCommercialista){
+  P = P || fePassi(r); var K = r.af_controllo || {};
+  if(P.af === 'ok') return (perCommercialista ? 'fatta (' : 'Autofattura n. ') + esc(P.a.numero || '') + (perCommercialista ? ')' : ' del ' + _feD(P.a.data) + ' (' + esc(P.a.tipoDocumento || '') + ')') + (K.stato === 'ok' ? (perCommercialista ? ', controllata' : ' · giusta') : (perCommercialista ? ', confermata a mano' : ' · confermata da te'));
+  if(P.af === 'verifica') return perCommercialista ? 'DA CONTROLLARE (' + (P.a.numero || '') + ': ' + (K.importo_ok === false ? 'imponibile ' + fmt(K.imponibile) + ' invece di ' + fmt(K.atteso) : K.numero_ok === false ? 'cita un\'altra fattura' : K.data_ok === false ? 'data diversa' : 'manca il cambio') + ')' : 'Autofattura n. ' + esc(P.a.numero || '') + ': da controllare';
+  if(P.af === 'correggere') return perCommercialista ? 'DA CORREGGERE (' + (P.a.numero || '') + (K.importo_ok === false ? ': imponibile ' + fmt(K.imponibile) + ', corretto ' + fmt(K.atteso) : '') + ')' : 'Autofattura n. ' + esc(P.a.numero || '') + ': da correggere';
+  if(P.af === 'na') return perCommercialista ? 'non serve' : 'Autofattura non necessaria';
+  if(P.af === 'inviata') return perCommercialista ? 'mandata il ' + _feD(r.autofattura_inviata_il) : 'Mandata al commercialista il ' + _feD(r.autofattura_inviata_il);
+  return (perCommercialista ? 'DA FARE' + (r.operazione_estera && r.operazione_estera !== 'da_definire' && r.operazione_estera !== 'nessuna' ? ' (' + r.operazione_estera.toUpperCase() + ')' : '') + (K.atteso != null ? ', imponibile ' + fmt(K.atteso) + (r.valuta && r.valuta !== 'EUR' ? ' (cambio BCE del ' + _feD(K.cambio_data) + ')' : '') : '') + (r.scadenza_autofattura ? ' entro il ' + _feD(r.scadenza_autofattura) : '') : 'Autofattura da far fare entro il ' + _feD(r.scadenza_autofattura));
+}
+
 /* ── nella scheda di una fattura del registro: il legame fattura estera ↔ autofattura ── */
 function feBloccoScheda(f){
   if(!f || f.tipo === 'ddt') return '';
@@ -44202,11 +44420,13 @@ function feBloccoScheda(f){
     var o = f.fatturaCollegataId ? pnF(f.fatturaCollegataId) : null, rg = FE.righe.find(function(x){ return String(x.autofattura_id) === String(f.id) && !x.doppione_di; });
     var corpo = o ? '<button class="sk-riga tap" onclick="apriScheda(' + pnIdJs(o.id) + ')"><span class="sk-riga-m"><b>' + esc(o.fornitore || '') + ' n. ' + esc(o.numero || '') + '</b><small>fattura estera del ' + _feD(o.data) + ' · porta il costo e il pagamento</small></span><span class="sk-riga-v">' + fmt(o.importo) + ' ›</span></button>'
       : '<div class="sk-riga"><span class="sk-riga-m"><b>La fattura estera non è nel registro</b><small>' + (rg ? 'È arrivata in posta: registrala per avere costo e pagamento.' : 'Se è arrivata in posta la trovi in Fiscale → Fatture estere.') + '</small></span>' + (rg ? '<button class="sk-btn sm prim" onclick="pnChiudi(\'pnScheda\');feApri();setTimeout(function(){feScheda(' + rg.id + ')},300)">Apri</button>' : '') + '</div>';
+    var Kr = rg && rg.autofattura_id && String(rg.autofattura_id) === String(f.id) ? (rg.af_controllo || {}) : null;
+    if(Kr && Kr.stato) corpo += '<div class="sk-riga"><span class="sk-riga-m"><b>' + (rg.af_esito === 'da_correggere' ? '✗ Segnata da correggere' : Kr.stato === 'ok' ? '✓ Controllata: è giusta' : rg.af_esito === 'confermata' ? '✓ Non tornava, confermata da te' : '⚠️ Da controllare') + '</b><small>' + (Kr.importo_ok === false ? 'imponibile ' + fmt(Kr.imponibile) + ', al cambio BCE sarebbe ' + fmt(Kr.atteso) : Kr.numero_ok === false ? 'cita un\'altra fattura' : 'numero, data e imponibile confrontati con la fattura estera') + '</small></span><button class="sk-btn sm" onclick="pnChiudi(\'pnScheda\');feApri();setTimeout(function(){feScheda(' + rg.id + ')},300)">Apri</button></div>';
     return pnSez('Fattura estera', corpo);
   }
   if(!r || r.categoria !== 'estera') return '';
   var P = fePassi(r);
-  var testo = P.af === 'ok' ? 'Autofattura n. ' + esc(P.a.numero || '') + ' del ' + _feD(P.a.data) + ' (' + esc(P.a.tipoDocumento || '') + ')' : P.af === 'na' ? 'Autofattura non necessaria' : P.af === 'inviata' ? 'Mandata al commercialista il ' + _feD(r.autofattura_inviata_il) : 'Autofattura da far fare entro il ' + _feD(r.scadenza_autofattura);
+  var testo = feTestoAf(r, P, false);
   return pnSez('Fattura estera', '<button class="sk-riga tap" onclick="pnChiudi(\'pnScheda\');feApri();setTimeout(function(){feScheda(' + r.id + ')},300)"><span class="sk-riga-m"><b>' + testo + '</b><small>Passi fatti: ' + Math.floor(P.fatti) + ' su 3 · apri per i dettagli</small></span><span class="sk-riga-v">›</span></button>');
 }
 
@@ -44428,6 +44648,19 @@ html[data-theme="dark"] .rv-g-cassa{color:#b59cff}
 .fe-mov .fe-radio{width:20px;height:20px;border-radius:99px;border:2px solid var(--ds-hair,var(--sep));flex-shrink:0;box-sizing:border-box}
 .fe-mov.on{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue) inset}
 .fe-mov.on .fe-radio{border:6px solid var(--blue)}
+.fe-ctls{margin:8px 0 2px;border-radius:14px;background:var(--surface);box-shadow:0 0 0 .5px var(--ds-hair,var(--sep)) inset;overflow:hidden}
+.fe-ctl{display:flex;gap:10px;align-items:flex-start;padding:9px 12px;border-top:.5px solid var(--ds-hair,var(--sep))}
+.fe-ctl:first-child{border-top:0}
+.fe-ctl>span{width:20px;height:20px;border-radius:99px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;margin-top:1px}
+.fe-ctl.ok>span{background:var(--pn-ok-bg);color:var(--pn-ok)}
+.fe-ctl.ko>span{background:var(--pn-ko-bg);color:var(--pn-ko)}
+.fe-ctl.nd>span{background:var(--pn-nd-bg);color:var(--pn-nd)}
+.fe-ctl b{display:block;font-size:14px;font-weight:700;color:var(--ink)}
+.fe-ctl small{display:block;font-size:12px;color:var(--ink3);line-height:1.4;margin-top:1px}
+.fe-scelte{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.fe-scelte .sk-btn{display:flex;flex-direction:column;align-items:flex-start;text-align:left;height:auto;padding:10px 12px;white-space:normal;line-height:1.25}
+.fe-scelte .sk-btn small{font-size:11.5px;font-weight:500;color:var(--ink3);margin-top:2px}
+@media (max-width:360px){.fe-scelte{grid-template-columns:1fr}}
 @media (max-width:360px){.fe-form{grid-template-columns:1fr}}
 </style>
 </body>
