@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.68.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.69.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -44024,7 +44024,7 @@ setTimeout(function(){ try{ _utCardRiepilogo(); }catch(e){} }, 4000);
      numero e data della fattura citati nell'XML, imponibile = importo in valuta al cambio BCE. Se non torna,
      scegli tu: va bene così / da correggere / collega un'altra autofattura.
    ══════════════════════════════════════════════════════════════════════════ */
-var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {}, cand: {}, cambiChiesti: false, riletti: false, f: { q: '', per: '', ord: 'data' } };
+var FE = { righe: [], ts: 0, inCarica: null, vista: 'dafare', giro: null, sel: {}, eur: {}, modifica: {}, cand: {}, cambi: {}, cambiChiesti: false, riletti: false, f: { q: '', per: '', ord: 'data' } };
 var FE_COLS = 'id,autofattura_id,ricevuto_il,nome_file,mittente,dominio,oggetto,email_data,stato,categoria,motivo,intestata_ceraldi,fornitore,piva_fornitore,numero,data_doc,importo,valuta,fattura_id,gestita_il,operazione_estera,data_ricezione,scadenza_autofattura,autofattura_inviata_il,doppione_di,pagamento_rilevato,pagata_il,corretta_il,importo_eur,intestatario,da_chiarire,af_esito,af_esito_il,af_manuale,af_controllo';
 var FE_TIPI = [['td17', 'TD17', 'Servizi', 'servizi o abbonamenti da un fornitore estero (UE o fuori UE)'], ['td18', 'TD18', 'Beni UE', 'merce comprata da un fornitore di un paese UE'], ['td19', 'TD19', 'Beni extra UE', 'merce da fuori UE già in Italia (art. 17 c.2)'], ['nessuna', 'Non serve', 'Non serve', 'il fornitore ha già messo l\'IVA (es. sportello OSS) o non è un acquisto']];
 var FE_WEBMAIL = ['gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'yahoo.com', 'yahoo.it', 'icloud.com', 'libero.it', 'virgilio.it', 'pec.it', 'legalmail.it', 'email.it'];
@@ -44047,15 +44047,43 @@ async function feCarica(forza){
   FE.inCarica = (async function(){
     FE.righe = (await sbFetchAll('fatture_gmail?select=' + FE_COLS + '&order=ricevuto_il.desc&limit=1000')) || [];
     try{ if(typeof ppDatiCarica === 'function') await ppDatiCarica(forza); }catch(e){}   // 11/12: addebiti PayPal → a chi
+    try{ await feCambiCarica(); }catch(e){}   // 11/12: cambi BCE per il giorno di pagamento
     FE.cand = {}; FE.candTutte = {};
     try{ var g = await sbFetch('ceraldi_stato_condiviso?id=eq.fatture_gmail_giro&select=data'); FE.giro = (g && g[0] && g[0].data) || null; }catch(e){ FE.giro = null; }
     FE.ts = Date.now();
   })();
   try{ await FE.inCarica; } finally { FE.inCarica = null; }
 }
-async function feChiama(corpo){
+// 11/12: cambio BCE del GIORNO DI PAGAMENTO (non della fattura). Si legge una volta, colonne snelle, dal primo giorno che serve.
+async function feCambiCarica(){
+  var da = null;
+  FE.righe.forEach(function(r){
+    if(r.categoria !== 'estera' || !r.valuta || r.valuta === 'EUR') return;
+    var d = String(r.pagata_il || r.data_doc || '').slice(0, 10); if(!d) return;
+    if(!da || d < da) da = d;
+  });
+  if(!da) { FE.cambi = {}; return; }
+  var rig = (await sbFetchAll('cambi_bce?select=valuta,data,tasso&data=gte.' + ricvPiuGiorni(da, -10) + '&order=data.asc&limit=1000')) || [], c = {};
+  rig.forEach(function(x){ (c[x.valuta] = c[x.valuta] || []).push({ data: String(x.data).slice(0, 10), tasso: +x.tasso }); });
+  FE.cambi = c;
+}
+// giorno in cui si è pagato: quello scritto nel documento, altrimenti quello della fattura
+function feGiornoPagamento(r){ return String(r.pagata_il || r.data_doc || '').slice(0, 10); }
+// quanto vale in euro, al giorno di pagamento. Prima il dato vero (euro scritti nella ricevuta), poi il cambio BCE
+// di quel giorno (o dell'ultimo giorno lavorativo prima, fino a 10 giorni). Una funzione sola per tutte le schermate.
+function feEurPagamento(r){
+  var imp = +r.importo || 0, val = String(r.valuta || 'EUR').toUpperCase();
+  if(!(imp > 0)) return null;
+  if(val === 'EUR') return { eur: imp, fonte: 'documento' };
+  if(+r.importo_eur > 0) return { eur: +r.importo_eur, fonte: 'ricevuta' };
+  var g = feGiornoPagamento(r); if(!g) return null;
+  var lim = ricvPiuGiorni(g, -10), t = null;
+  ((FE.cambi || {})[val] || []).forEach(function(x){ if(x.data <= g && x.data >= lim && (!t || x.data > t.data)) t = x; });
+  return t && t.tasso > 0 ? { eur: Math.round(imp / t.tasso * 100) / 100, fonte: 'bce', tasso: t.tasso, data: t.data, giorno: g } : null;
+}
+async function feChiama(corpo, funzione){
   if(typeof _authPronto === 'function'){ try{ await _authPronto(); }catch(e){} }
-  var r = await fetch(SB_URL + '/functions/v1/fatture-gmail', { method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': SB_KEY, 'Authorization': SB_H.Authorization }, body: JSON.stringify(corpo || {}) });
+  var r = await fetch(SB_URL + '/functions/v1/' + (funzione || 'fatture-gmail'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': SB_KEY, 'Authorization': SB_H.Authorization }, body: JSON.stringify(corpo || {}) });
   var j = {}; try{ j = await r.json(); }catch(e){}
   if(!r.ok && !j.errore) j.errore = 'Errore del server (' + r.status + ')';
   return j;
@@ -44157,7 +44185,7 @@ function feMovSpiegato(m, fonte){
 }
 function feCandidati(r){
   var imp = +r.importo || 0, val = r.valuta || 'EUR', cent = Math.round(imp * 100);
-  var centRic = Math.round((+r.importo_eur || 0) * 100), K = r.af_controllo || {}, att = +K.atteso || 0;
+  var centRic = Math.round((+r.importo_eur || 0) * 100), EP = feEurPagamento(r), att = EP && EP.fonte === 'bce' ? EP.eur : 0;   // 11/12: cambio del giorno di pagamento
   var rif = String(r.pagata_il || r.data_doc || '').slice(0, 10); if(!rif) return [];
   var dal = ricvPiuGiorni(rif, -7), al = ricvPiuGiorni(rif, 45);
   var tutti = [].concat((_cartaMovimenti || []).map(function(m){ return { m: m, fonte: 'carta', conto: 'Carta Nexi' + (m.cartaUltime4 ? ' ' + m.cartaUltime4 : '') }; }),
@@ -44184,7 +44212,7 @@ function feCandidati(r){
     else if(val !== 'EUR' && centRic > 0 && Math.round(eur * 100) === centRic){ perche = 'stessi euro della ricevuta'; certo = true; }
     else if(val !== 'EUR' && m.valuta === val && m.importoValuta != null && Math.round(Math.abs(+m.importoValuta) * 100) === cent){ perche = 'stessi ' + _feImp(imp, val); certo = true; }
     else if(val !== 'EUR' && att > 0 && !m.valuta && eur >= att * 0.99 && eur <= att * 1.08 && Math.abs(_feGiorniTra(d, rif)) <= 5){ perche = 'importo compatibile col cambio'; }
-    else if(val !== 'EUR' && !(att > 0) && Math.abs(_feGiorniTra(d, rif)) <= 3 && !m.valuta){ perche = 'stesso periodo'; }
+    else if(val !== 'EUR' && !EP && Math.abs(_feGiorniTra(d, rif)) <= 3 && !m.valuta){ perche = 'stesso periodo'; }
     if(!perche) return;
     if(spiegato){ esclusi.push({ m: m, fonte: x.fonte, perche: spiegato }); return; }
     out.push({ key: ricMovKey(m.id), m: m, fonte: x.fonte, conto: x.conto, data: d, eur: eur, perche: perche, certo: certo, dist: Math.abs(_feGiorniTra(d, rif)), cambio: val !== 'EUR' && imp > 0 ? eur / imp : null });
@@ -44255,10 +44283,13 @@ function feRiletturaAuto(){
 // fatture in valuta senza il cambio BCE del giorno (la BCE non rispondeva all'arrivo): lo chiedo una volta per apertura dell'app
 function feCambiMancanti(){
   if(FE.cambiChiesti) return;
-  var ids = FE.righe.filter(function(r){ return r.categoria === 'estera' && r.valuta && r.valuta !== 'EUR' && r.data_doc && +r.importo > 0 && r.stato !== 'scartata' && r.stato !== 'ignorata' && !(r.af_controllo && r.af_controllo.atteso != null); }).map(function(r){ return r.id; });
+  var ids = FE.righe.filter(function(r){ return r.categoria === 'estera' && r.valuta && r.valuta !== 'EUR' && r.data_doc && +r.importo > 0 && r.stato !== 'scartata' && r.stato !== 'ignorata' && (!(r.af_controllo && r.af_controllo.atteso != null) || !feEurPagamento(r)); }).map(function(r){ return r.id; });   // 11/12: manca anche il cambio del giorno di pagamento
   if(!ids.length) return;
   FE.cambiChiesti = true;
-  feChiama({ azione: 'cambi', ids: ids.slice(0, 60) }).then(async function(j){
+  // 11/12: i cambi del giorno di pagamento li completa la funzione cambi-bce; quelli del giorno fattura (autofattura) restano a fatture-gmail
+  var daPag = FE.righe.some(function(r){ return r.categoria === 'estera' && r.valuta && r.valuta !== 'EUR' && +r.importo > 0 && !(+r.importo_eur > 0) && !feEurPagamento(r); });
+  var chiama = (daPag ? feChiama({}, 'cambi-bce').catch(function(){ return {}; }) : Promise.resolve({})).then(function(a){ return feChiama({ azione: 'cambi', ids: ids.slice(0, 60) }).catch(function(){ return {}; }).then(function(b){ return { caricati: ((a && !a.errore && a.caricati) || 0) + ((b && !b.errore && b.caricati) || 0) }; }); });
+  chiama.then(async function(j){
     if(!j || j.errore || !j.caricati) return;
     await feCarica(true); feElenco();
     if(FE.aperta && document.getElementById('feSch')) feDisegnaScheda(FE.aperta);
@@ -44437,11 +44468,11 @@ function feSchedaPasso2(r, P){
   }
   if(r.valuta && r.valuta !== 'EUR' && !P.reg){
     var m = sel ? C.find(function(x){ return x.key === sel; }) : null;
-    var K2 = r.af_controllo || {}, pre = m ? m.eur : (FE.eur[r.id] != null ? FE.eur[r.id] : (r.importo_eur || K2.atteso || ''));
+    var K2 = r.af_controllo || {}, EP2 = feEurPagamento(r) || {}, pre = m ? m.eur : (FE.eur[r.id] != null ? FE.eur[r.id] : (r.importo_eur || EP2.eur || ''));
     if(typeof pre === 'number') pre = pre.toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
     c += '<div class="fe-form" style="margin-top:8px">' + _feCampo('Addebitato in euro', 'feEur', pre, 'text', ' inputmode="decimal" oninput="FE.eur[' + r.id + ']=this.value"') + '</div>' +
          '<div class="an-intro" style="margin:4px 4px 0">Nel registro va l\'importo in euro che ti è stato addebitato' +
-         (m ? ' (preso dal movimento).' : FE.eur[r.id] != null ? '.' : r.importo_eur ? ': è quello scritto nella ricevuta.' : K2.atteso ? '. Per ora c\'è il valore al cambio BCE del ' + _feD(K2.cambio_data) + ' (' + _feCambio(K2.cambio, r.valuta) + '): se ti hanno addebitato un importo diverso, scrivi quello.' : '.') + '</div>';
+         (m ? ' (preso dal movimento).' : FE.eur[r.id] != null ? '.' : r.importo_eur ? ': è quello scritto nella ricevuta.' : EP2.fonte === 'bce' ? '. Per ora c\'è il valore al cambio BCE del giorno di pagamento, ' + _feD(EP2.data) + ' (' + _feCambio(EP2.tasso, r.valuta) + '): se ti hanno addebitato un importo diverso, scrivi quello.' : '.') + '</div>';
   }
   return _feSez(2, '', P.reg ? 'Collega il pagamento' : 'Pagamento', c);
 }
