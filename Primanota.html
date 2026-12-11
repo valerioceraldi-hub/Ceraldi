@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.67.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.68.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -18410,14 +18410,16 @@ async function _paypalCaricaCloud(mese){
   var r = null;
   try{
     r = await sbFetch('paypal_transazioni?data=gte.' + mese + '-01&data=lte.' + ultimo
-      + '&select=id,data,importo,valuta,importo_eur,strumento,controparte_nome,controparte_email,nota,codice_evento,addebito_tipo,addebito_id,addebito_confermato&order=data.asc');
+      + '&select=id,data,importo,valuta,importo_eur,banca_eur,carta_eur,rif_fattura,strumento,controparte_nome,controparte_email,nota,codice_evento,addebito_tipo,addebito_id,addebito_confermato&order=data.asc');
   }catch(e){ r = null; }
   try{ if(typeof feCarica === 'function') await feCarica(); }catch(e){}   // fatture estere dalla posta: candidate anche loro
   try{ await ppDatiCarica(); }catch(e){}   // rimborsi PayPal
+  try{ if(typeof ricvCaricaContesto === 'function') await ricvCaricaContesto(); }catch(e){}   // categorie scelte in Riconciliazione (tributo, senza fattura…)
   if((document.getElementById('paypalMese')||{}).value && (document.getElementById('paypalMese')||{}).value !== mese) return;   // nel frattempo hai cambiato mese
   if(Array.isArray(r) && r.length){
     _paypalTransazioni = r.map(function(x){ return { id: x.id, data: x.data, importo: +x.importo, valuta: x.valuta || null, importoEur: x.importo_eur != null ? +x.importo_eur : null,
       strumento: x.strumento || null, controparteNome: x.controparte_nome, controparteEmail: x.controparte_email, nota: x.nota, codiceEvento: x.codice_evento,
+      bancaEur: x.banca_eur != null ? +x.banca_eur : null, cartaEur: x.carta_eur != null ? +x.carta_eur : null, rif: x.rif_fattura || null,
       addebitoTipo: x.addebito_confermato ? x.addebito_tipo : null, addebitoId: x.addebito_confermato ? x.addebito_id : null }; });
     _salvaPaypalLocale(mese);
   }
@@ -18542,6 +18544,55 @@ function ppRimborsiHtml(mese){
   });
   return h + '</div>';
 }
+// Da dove sono usciti i soldi di un pagamento PayPal (11/12): UNA funzione per tutte le righe della sezione.
+// Fonti, in ordine: l'addebito collegato (banca o carta, con data e importo veri del movimento); se non c'è ancora,
+// la riga di PayPal che dice da dove ha preso i soldi (T0300 banca, T0700 carta); altrimenti «non si sa ancora».
+function ppFonteTesto(t){
+  if(!t) return '';
+  if(t.addebitoTipo === 'saldo') return '💰 Pagato con il saldo PayPal (niente addebito in banca o sulla carta)';
+  if(t.addebitoId){
+    var R = typeof ricvTrovaRaw === 'function' ? ricvTrovaRaw(ricMovKey(t.addebitoId)) : null;
+    var d = R ? R.m.data : (String(t.addebitoId).match(/(\d{4}-\d{2}-\d{2})/) || [])[1];
+    var e = R ? Math.abs(+R.m.importo || 0) : (t.bancaEur || t.cartaEur || ppEuro(t) || 0);
+    if(t.addebitoTipo === 'carta') return '💳 Addebitato sulla carta Nexi' + (R && R.m.cartaUltime4 ? ' ••' + R.m.cartaUltime4 : '') + (d ? ' il ' + ricGg(d) : '') + ' · ' + fmt(e);
+    return '🏦 Addebitato in banca' + (R && R.m.banca ? ' (' + R.m.banca + ')' : '') + (d ? ' il ' + ricGg(d) : '') + ' · ' + fmt(e);
+  }
+  if(t.bancaEur > 0) return '🏦 PayPal ha preso ' + fmt(t.bancaEur) + ' dalla banca: l\'addebito arriva in 1–4 giorni e si collega da solo';
+  if(t.cartaEur > 0) return '💳 PayPal ha preso ' + fmt(t.cartaEur) + ' dalla carta: carica l\'estratto Nexi del mese per vedere l\'addebito';
+  return '❔ PayPal non dice da dove ha preso i soldi: tocca «Aggiorna subito il mese»';
+}
+// Pagamenti pagoPA e bollettini: PayPal mostra il circuito che incassa (Nexi pagoPA, Mooney/PayTipper), non l'ente.
+// Il riferimento di 18 cifre (invoice_id di PayPal) è quello da cercare nella ricevuta per sapere ente e tributo.
+function ppPagoPA(t){
+  if(!t) return null;
+  var em = String(t.controparteEmail || t.controparte_email || '').toLowerCase(), nm = String(t.controparteNome || t.controparte_nome || '');
+  var nexi = /pagopa/.test(em), mooney = /@paytipper\./.test(em);
+  if(!nexi && !mooney) return null;
+  return { circuito: nexi ? 'pagoPA tramite Nexi' : 'pagoPA o bollettino tramite Mooney', codice: t.rif || t.rif_fattura || '' };
+}
+// la categoria scelta per l'addebito (Riconciliazione): quella vince, il pagamento non è più «da abbinare»
+function ppCategoriaDi(t){
+  if(!t || !t.addebitoId || typeof RICV === 'undefined' || !RICV.ctx || !RICV.ctx.cat) return null;
+  var c = RICV.ctx.cat[String(t.addebitoId)]; return c && c.cat ? c : null;
+}
+// «È un tributo» / «Senza fattura»: categoria sull'addebito con la funzione della Riconciliazione (vale ovunque)
+async function ppSegnaCategoria(txId, cat){
+  var t = (_paypalTransazioni || []).find(function(x){ return x.id === txId; });
+  if(!t) return;
+  if(!t.addebitoId || t.addebitoTipo === 'saldo'){ _ignoraPaypal(txId); return; }   // nessun movimento da classificare: resta la scelta su questo telefono
+  var key = ricMovKey(t.addebitoId);
+  if(!ricvTrovaRaw(key)){ toast('⚠️ L\'addebito non è tra i movimenti caricati: apri Cassa → Banca e riprova'); return; }
+  try{ if(!RICV.ctx) await ricvCaricaContesto(); }catch(e){}
+  var ok = await ricvSegnaCategoria(key, cat, false);
+  if(ok) renderRiconciliazionePaypal();
+}
+async function ppTogliCategoria(txId){
+  var t = (_paypalTransazioni || []).find(function(x){ return x.id === txId; }); if(!t || !t.addebitoId) return;
+  var c = ppCategoriaDi(t); if(!c || !c.id) return;
+  try{ await sbFetch('ric_collegamenti?id=eq.' + c.id, { method: 'PATCH', headers: { 'Prefer': 'return=minimal' }, body: JSON.stringify({ stato: 'annullato' }) }); }catch(e){ toast('❌ ' + (e.message || e)); return; }
+  delete RICV.ctx.cat[String(t.addebitoId)]; RICV.memo = null; try{ ricInvalida(); }catch(e){}
+  toast('Categoria tolta'); renderRiconciliazionePaypal();
+}
 // «91,12 USD (82,87 €)» per i pagamenti in valuta, altrimenti l'importo in euro
 function ppImportoTesto(t){
   var v = t && t.valuta, a = Math.abs(+(t && t.importo) || 0);
@@ -18623,7 +18674,8 @@ function renderRiconciliazionePaypal(){
   // 11/12: abbinata anche quando la fattura è collegata all'addebito in banca/carta di questa transazione
   var fattDi = {};
   _paypalTransazioni.forEach(function(t){ var x = ppFatturaDi(t, mapAbbinate); if(x) fattDi[t.id] = x; });
-  var nonAbbinate = _paypalTransazioni.filter(function(t){ return !fattDi[t.id] && !ignorati.has(t.id); });
+  var categorizzate = _paypalTransazioni.filter(function(t){ return !fattDi[t.id] && ppCategoriaDi(t); });   // 11/12: scelta fatta in Riconciliazione o qui
+  var nonAbbinate = _paypalTransazioni.filter(function(t){ return !fattDi[t.id] && !ignorati.has(t.id) && !ppCategoriaDi(t); });
   var abbinate    = _paypalTransazioni.filter(function(t){ return fattDi[t.id]; });
   var ignorate    = _paypalTransazioni.filter(function(t){ return ignorati.has(t.id) && !fattDi[t.id]; });
 
@@ -18664,6 +18716,7 @@ function renderRiconciliazionePaypal(){
     consigliate.forEach(function(d,idx){
       html += '<div style="padding:9px 0;border-top:1px solid var(--sep)">';
       html += '<div style="font-size:11px;color:var(--ink3)">'+esc(d.tx.data)+(d.tx.controparteNome?' · '+esc(d.tx.controparteNome):(d.tx.controparteEmail?' · '+esc(d.tx.controparteEmail):''))+'</div>';
+      html += '<div style="font-size:11px;color:var(--ink2);margin-top:1px">'+esc(ppFonteTesto(d.tx))+'</div>';
       html += '<div style="font-size:12px;font-weight:600;margin:2px 0">→ '+esc(d.fatt.fornitore)+' N°'+esc(d.fatt.numero||'')+'</div>';
       var scost = Math.abs(Math.abs(d.tx.importo||0) - (d.fatt.importo||0));
       var identici = scost < 0.005;
@@ -18702,14 +18755,20 @@ function renderRiconciliazionePaypal(){
       if(modoSel) html += '<input type="checkbox" onchange="_paypalToggleTxSel(\''+esc(t.id)+'\')" '+(checked?'checked':'')+' style="margin-top:3px;width:18px;height:18px;flex-shrink:0">';
       html += '<div style="flex:1;min-width:0">';
       html += '<div style="font-size:11px;color:var(--ink3)">'+esc(t.data)+(t.controparteNome?' · '+esc(t.controparteNome):(t.controparteEmail?' · '+esc(t.controparteEmail):' · beneficiario non fornito da PayPal'))+'</div>';
-      html += '<div style="font-size:12px;font-weight:600;margin:2px 0">'+esc(t.nota||'—')+'</div>';
+      var _pa = ppPagoPA(t);
+      if(t.nota) html += '<div style="font-size:12px;font-weight:600;margin:2px 0">'+esc(t.nota)+'</div>';
+      if(_pa) html += '<div style="font-size:12px;font-weight:600;margin:2px 0">🏛️ Pagamento '+esc(_pa.circuito)+(_pa.codice ? ' · codice <span style="font-family:ui-monospace,monospace">'+esc(_pa.codice)+'</span>' : '')+'</div>'
+        + '<div style="font-size:11px;color:var(--ink3);margin-bottom:2px">PayPal non dice l\'ente: cerca il codice nella ricevuta pagoPA.</div>';
+      html += '<div style="font-size:11.5px;color:var(--ink2);margin:3px 0 4px">'+esc(ppFonteTesto(t))+'</div>';
       if(t._nCandidatiStessoImporto>1) html += '<div style="font-size:11px;color:#b36a00;margin-bottom:3px">⚠️ '+t._nCandidatiStessoImporto+' fatture non pagate hanno lo stesso importo in quel periodo: scegli quella giusta</div>';
       html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">';
       html += '<span style="font-size:13px;font-weight:700">'+ppImportoTesto(t)+'</span>';
       if(!modoSel){
         html += '<div style="display:flex;gap:6px">';
         html += '<button onclick="_apriPickerAbbinamentoPaypal('+idx+')" style="padding:6px 10px;border:1px solid var(--blue);border-radius:6px;background:var(--blue-light);color:var(--blue);font-family:inherit;font-size:11px;font-weight:600;cursor:pointer">🔍 Abbina</button>';
-        html += '<button onclick="_ignoraPaypal(\''+esc(t.id)+'\')" style="padding:6px 10px;border:1px solid var(--ink3);border-radius:6px;background:transparent;color:var(--ink2);font-family:inherit;font-size:11px;font-weight:600;cursor:pointer">🚫 Ignora</button>';
+        html += _pa
+          ? '<button onclick="ppSegnaCategoria(\''+esc(t.id)+'\',\'tributo\')" style="padding:6px 10px;border:1px solid var(--ink3);border-radius:6px;background:transparent;color:var(--ink2);font-family:inherit;font-size:11px;font-weight:600;cursor:pointer">🏛️ È un tributo</button>'
+          : '<button onclick="ppSegnaCategoria(\''+esc(t.id)+'\',\'altro\')" style="padding:6px 10px;border:1px solid var(--ink3);border-radius:6px;background:transparent;color:var(--ink2);font-family:inherit;font-size:11px;font-weight:600;cursor:pointer">🚫 Senza fattura</button>';
         html += '</div>';
       }
       html += '</div>';
@@ -18727,7 +18786,7 @@ function renderRiconciliazionePaypal(){
           html += '<span style="font-weight:700;white-space:nowrap">'+_feImp(e.g.importo, e.g.valuta)+' ›</span></div>';
         });
         if(!(t._cand || []).length && !(t._est || []).length){
-          html += '<div style="font-size:11px;color:var(--ink3);line-height:1.4">Nessuna fattura non pagata con questi euro vicino al '+esc(ricGg(t.data))+'. Se è un tributo, una bolletta o una spesa senza fattura tocca <b>Ignora</b>; se la fattura c\'è, tocca <b>Abbina</b> e cercala.</div>';
+          html += '<div style="font-size:11px;color:var(--ink3);line-height:1.4">Nessuna fattura non pagata con questi euro vicino al '+esc(ricGg(t.data))+'. Se è un tributo tocca <b>È un tributo</b>, se è una spesa senza fattura tocca <b>Senza fattura</b> (vale anche in Riconciliazione); se la fattura c\'è, tocca <b>Abbina</b> e cercala.</div>';
         }
       }
       html += '</div></div></div>';
@@ -18760,8 +18819,24 @@ function renderRiconciliazionePaypal(){
         + '<br><span style="font-size:12px;color:var(--ink3)">fattura del '+(f.data ? esc(String(f.data).slice(8,10)+'/'+String(f.data).slice(5,7)+'/'+String(f.data).slice(0,4)) : '—')+' · '+fmt(Math.abs(+f.importo||0))
         + (_dif >= 0.004 ? ' · diff. '+fmt(_dif) : '')
         + (X.via !== 'paypal' ? ' · collegata all\'addebito ' + (X.via === 'carta' ? 'sulla carta' : 'in banca') + (X.n > 1 ? ' (' + X.n + ' fatture)' : '') : '')
-        + ' · tocca per i dettagli ›</span></div>';
+        + ' · tocca per i dettagli ›</span><br><span style="font-size:11.5px;color:var(--ink2)">'+esc(ppFonteTesto(t))+'</span></div>';
       html += '<button onclick="aprifatturaAllegata('+esc(JSON.stringify(f.id))+')" style="flex-shrink:0;padding:6px 9px;border:1px solid var(--sep);border-radius:8px;background:none;font-family:inherit;font-size:12px;font-weight:600">📄 XML</button>';
+      html += '</div>';
+    });
+    html += '</div>';
+  }
+
+  if(categorizzate.length){
+    html += '<div style="background:var(--surface);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow);border-left:3px solid var(--ink3)">';
+    html += '<div style="font-size:13px;font-weight:700;color:var(--ink2);margin-bottom:2px">🏛️ Senza fattura ('+categorizzate.length+')</div>';
+    html += '<div style="font-size:11px;color:var(--ink3);margin-bottom:6px">Tributi e spese che non hanno fattura: la scelta vale anche in Riconciliazione e nel controllo anomalie.</div>';
+    categorizzate.forEach(function(t){
+      var c = ppCategoriaDi(t), _pa2 = ppPagoPA(t);
+      html += '<div style="padding:8px 0;border-top:1px solid var(--sep);font-size:12px;line-height:1.45">';
+      html += '<div style="display:flex;justify-content:space-between;gap:8px"><span>'+esc(t.data)+' · <b>'+esc(t.controparteNome||t.controparteEmail||'')+'</b></span><b>'+ppImportoTesto(t)+'</b></div>';
+      html += '<div style="font-size:11.5px;color:var(--ink3)">'+esc((RICV_CAT[c.cat]||['Altro'])[0])+(_pa2 && _pa2.codice ? ' · codice '+esc(_pa2.codice) : '')+'</div>';
+      html += '<div style="font-size:11.5px;color:var(--ink2)">'+esc(ppFonteTesto(t))+'</div>';
+      if(c.id) html += '<button onclick="ppTogliCategoria(\''+esc(t.id)+'\')" style="margin-top:4px;padding:4px 8px;border:1px solid var(--sep);border-radius:6px;background:none;color:var(--ink3);font-family:inherit;font-size:11px;cursor:pointer">↩️ Non è così: rimetti da abbinare</button>';
       html += '</div>';
     });
     html += '</div>';
