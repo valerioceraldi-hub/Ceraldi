@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.69.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.69.1</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -38909,9 +38909,15 @@ function ricvFirma(){
   return [RIC.ver, F.length, B.length, K.length, h, RIC.pn ? Object.keys(RIC.pn).length : -1].join('|');
 }
 
+/* ── contesto in uso (v10.69.1) ──
+   Finché quello vero (categorie, stipendi, rifiuti) non è caricato si usa sempre
+   lo STESSO oggetto vuoto. Prima ne nasceva uno nuovo a ogni chiamata: il calcolo
+   salvato non valeva mai e si rifaceva da capo per ogni movimento chiesto
+   (Riepilogo aperto per primo: 139 calcoli interi, app ferma per minuti). */
+function ricvCtx(){ return RICV.ctx || (RICV.ctxVuoto = RICV.ctxVuoto || { cat: {}, rif: {}, stip: {}, regole: {}, dip: {} }); }
 /* ── calcolo di tutto ── */
 function ricvCalcola(){
-  var ctx = RICV.ctx || { cat: {}, rif: {}, stip: {}, regole: {}, dip: {} }, firma = ricvFirma();
+  var ctx = ricvCtx(), firma = ricvFirma();
   if(RICV.memo && RICV.memo.firma === firma && RICV.memo.ctx === ctx) return RICV.memo;
   var idx = ricIndice(), tutti = ricvTuttiMovimenti();
   var liberoE = function(E){ var q = idx.quoteMov[E.key]; return !(q && q.assegnato > 0.009); };
@@ -40740,6 +40746,7 @@ function ricdRender(){
   // il Riepilogo si apre SUBITO con un segnaposto e il calcolo parte dopo, a schermo già disegnato: l'app non si blocca al tocco.
   renderRiepilogo = function(){
     var vecchia = false;
+    // senza il contesto vero si va sempre dal ramo lento: prima si carica, poi si calcola una volta sola (v10.69.1)
     try{ vecchia = !(RICV.memo && RICV.ctx && RICV.memo.firma === ricvFirma() && RICV.memo.ctx === RICV.ctx); }catch(e){}
     var r;
     if(!vecchia){
@@ -40755,10 +40762,27 @@ function ricdRender(){
       if(box && !box.firstChild) box.innerHTML = '<div class="rd-card"><div class="rd-hd"><div><div class="rd-t">Situazione</div><div class="rd-s">Calcolo in corso…</div></div></div></div>';
     }catch(e){}
     clearTimeout(window._ricdT);
-    window._ricdT = setTimeout(function(){
+    var giro = (window._ricdGiro = (window._ricdGiro || 0) + 1);
+    var calcola = function(){
+      if(giro !== window._ricdGiro) return;   // nel frattempo Riepilogo è stato riaperto: vale l'ultimo giro
+      var v = document.getElementById('view-riepilogo');
+      if(v && !v.classList.contains('active')) return;   // uscito da Riepilogo: si calcola alla prossima apertura
       try{ ricvCalcola(); }catch(e){ console.warn('calcolo riconciliazione:', e); }
       try{ if(typeof _ceRender === 'function') _ceRender(); }catch(e){}
       try{ ricdRender(); }catch(e){ console.warn('situazione:', e); }
+    };
+    window._ricdT = setTimeout(function(){
+      // v10.69.1: prima i dati di contorno della riconciliazione (categorie, stipendi), poi un calcolo solo.
+      // Senza, la Situazione usciva senza categorie e il calcolo andava rifatto quando arrivavano.
+      if(RICV.ctx || typeof ricvCaricaContesto !== 'function'){ calcola(); return; }
+      var attesa = Date.now(), chiesto = false;
+      var aspetta = function(){
+        if(RICV.ctx || Date.now() - attesa > 15000){ calcola(); return; }   // rete lenta o assente: si calcola comunque
+        // si chiede una volta sola; poi si controlla ogni 200 ms (anche se la risposta non arriva mai)
+        if(!RICV.inCarica && !chiesto){ chiesto = true; try{ ricvCaricaContesto().catch(function(){}); }catch(e){} }
+        setTimeout(aspetta, 200);
+      };
+      aspetta();
     }, 150);
     return r;
   };
