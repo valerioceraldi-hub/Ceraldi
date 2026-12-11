@@ -7,3 +7,5 @@
 -- 4. paypal_sync_pianificatore: 'paypal-sync' ammessa in presenze_chiama_funzione.
 -- Pianificatore: cron «paypal_sync_automatico» '13 5,14 * * *' (UTC) → paypal-sync {"giorni":20}.
 -- Recupero fatto l'11/12: paypal-sync {"dal":"2026-01-01"} → 120 righe, 49 pagamenti.
+-- 5. paypal_rimborsi(): rimborso (T1107) → prelievo verso la banca (T0403, stesso pagamento e importo) →
+--    bonifico «BON.DA PayPal» dello stesso importo entro 15 giorni; abbinamento solo se unico nei due sensi.

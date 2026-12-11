@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.65.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.66.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -18062,16 +18062,21 @@ function renderRiconciliazioneCarta(){
   var consigliati = [];
   var nonAbbinatiVeri = [];
   window._cartaNonAbbinati = nonAbbinati;
+  // 11/12: stessa regola della sezione PayPal (ricCandidatiPagamento): fattura NON pagata secondo il motore dei
+  // conti, stessi euro (±1 centesimo), data da 60 giorni prima a 30 dopo l'acquisto. Prima bastava un importo
+  // vicino di 2 centesimi in tutto il registro, anche fatture di mesi lontani o già pagate in contanti.
+  var _vuoleC = {};
   nonAbbinati.forEach(function(m){
-    var candidati = fatture.filter(function(f){
-      return f.tipo==='fattura' && !f.riconciliata && !_fattUsateSuggerimenti[f.id]
-        && Math.abs((f.importo||0) - m.importo) < 0.02;
-    });
-    if(candidati.length === 1){
-      _fattUsateSuggerimenti[candidati[0].id] = true;
-      consigliati.push({mov:m, fatt:candidati[0]});
+    m._cand = (+m.importo || 0) > 0 ? ricCandidatiPagamento(+m.importo, m.data) : [];
+    m._cand.forEach(function(c){ _vuoleC[c.f.id] = (_vuoleC[c.f.id] || 0) + 1; });
+  });
+  nonAbbinati.forEach(function(m){
+    var c = m._cand.length === 1 ? m._cand[0] : null;
+    if(c && _vuoleC[c.f.id] === 1 && !_fattUsateSuggerimenti[c.f.id]){
+      _fattUsateSuggerimenti[c.f.id] = true;
+      consigliati.push({mov:m, fatt:c.f});
     } else {
-      m._nCandidatiStessoImporto = candidati.length; // 0 o >1, usato sotto per un suggerimento testuale
+      m._nCandidatiStessoImporto = m._cand.length; // 0 o >1, usato sotto per un suggerimento testuale
       nonAbbinatiVeri.push(m);
     }
   });
@@ -18082,7 +18087,8 @@ function renderRiconciliazioneCarta(){
 
   if(consigliati.length){
     html += '<div style="background:var(--surface);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow);border-left:3px solid var(--blue)">';
-    html += '<div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:8px">🎯 Abbinamenti consigliati ('+consigliati.length+') — stesso importo esatto</div>';
+    html += '<div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:2px">🎯 Abbinamenti consigliati ('+consigliati.length+')</div>'
+      + '<div style="font-size:11px;color:var(--ink3);margin-bottom:8px">Unica fattura non pagata con gli stessi euro, da 60 giorni prima a 30 dopo l\'acquisto: controlla il fornitore e conferma.</div>';
     window._cartaConsigliati = consigliati;
     consigliati.forEach(function(d,idx){
       html += '<div style="padding:9px 0;border-top:1px solid var(--sep)">';
@@ -18407,6 +18413,7 @@ async function _paypalCaricaCloud(mese){
       + '&select=id,data,importo,valuta,importo_eur,strumento,controparte_nome,controparte_email,nota,codice_evento,addebito_tipo,addebito_id,addebito_confermato&order=data.asc');
   }catch(e){ r = null; }
   try{ if(typeof feCarica === 'function') await feCarica(); }catch(e){}   // fatture estere dalla posta: candidate anche loro
+  try{ await ppDatiCarica(); }catch(e){}   // rimborsi PayPal
   if((document.getElementById('paypalMese')||{}).value && (document.getElementById('paypalMese')||{}).value !== mese) return;   // nel frattempo hai cambiato mese
   if(Array.isArray(r) && r.length){
     _paypalTransazioni = r.map(function(x){ return { id: x.id, data: x.data, importo: +x.importo, valuta: x.valuta || null, importoEur: x.importo_eur != null ? +x.importo_eur : null,
@@ -18439,9 +18446,11 @@ function ppFatturaDi(t, mapDiretta){
 // Fatture del registro che possono essere state pagate da questa transazione PayPal (regole fisse, 11/12):
 // fattura (non nota di credito), NON pagata secondo il motore dei conti (ricConti), stessi euro al centesimo
 // (tolleranza 1 centesimo, mostrata), data fattura da 60 giorni prima a 30 giorni dopo il pagamento.
-function ppCandidatiFatture(t){
-  var eur = ppEuro(t); if(eur == null || !(eur > 0)) return [];
-  var d = String(t.data || '').slice(0, 10); if(!d) return [];
+function ppCandidatiFatture(t){ return ricCandidatiPagamento(ppEuro(t), t && t.data); }
+// UNA regola per proporre le fatture pagate da un'uscita (PayPal, carta…): usata da tutte le sezioni
+function ricCandidatiPagamento(eur, data){
+  if(eur == null || !(eur > 0)) return [];
+  var d = String(data || '').slice(0, 10); if(!d) return [];
   var dal = ricvPiuGiorni(d, -60), al = ricvPiuGiorni(d, 30);
   return (fatture || []).filter(function(f){
     if(!f || f.tipo !== 'fattura' || f.deletedAt || f.deleted_at) return false;
@@ -18466,6 +18475,72 @@ function ppCandidatiEstere(t){
 async function ppApriEstera(id){
   try{ await feCarica(); }catch(e){}
   if(typeof feScheda === 'function') feScheda(id);
+}
+// Note di credito che possono corrispondere a un rimborso PayPal (regole fisse, 11/12): nota di credito con
+// ancora qualcosa da incassare secondo il motore dei conti, stessi euro (±1 centesimo), data da 45 giorni prima
+// a 90 dopo il rimborso.
+function ppCandidatiNC(rb, ancheChiuse){
+  var e = Math.abs(+rb.importo || 0), d = String(rb.data || '').slice(0, 10); if(!(e > 0) || !d) return [];
+  var dal = ricvPiuGiorni(d, -45), al = ricvPiuGiorni(d, 90);
+  return (fatture || []).filter(function(f){
+    if(!f || f.tipo !== 'nota_credito' || f.deletedAt || f.deleted_at) return false;
+    var fd = String(f.data || '').slice(0, 10); if(!fd || fd < dal || fd > al) return false;
+    if(Math.abs(Math.abs(+f.importo || 0) - e) > 0.011) return false;
+    var C = null; try{ C = ricConti(f); }catch(x){}
+    var aperta = C ? (+C.residuo || 0) > 0.009 : f.stato !== 'pagata';
+    return ancheChiuse ? !aperta : aperta;
+  });
+}
+// la nota di credito già collegata all'accredito in banca del rimborso (indice della Riconciliazione)
+function ppNCdiRimborso(rb){
+  if(!rb || !rb.accredito_id) return null;
+  try{ var I = ricIndice(), L = (I.link[ricMovKey(rb.accredito_id)] || []).filter(function(l){ return l.forza >= 2 && I.doc[l.fid]; }); return L.length ? I.doc[L[0].fid] : null; }catch(e){ return null; }
+}
+// collega la nota di credito all'accredito del rimborso con il motore comune (rimborso della nota)
+async function ppCollegaRimborso(rid, fid){
+  var rb = (PPX.rimborsi || []).find(function(x){ return x.rimborso_id === rid; }), f = (fatture || []).find(function(x){ return String(x.id) === String(fid); });
+  if(!rb || !f || !rb.accredito_id) return;
+  var key = ricMovKey(rb.accredito_id);
+  if(!ricvTrovaRaw(key)){ toast('⚠️ L\'accredito del ' + ricGg(rb.accredito_data) + ' non è tra i movimenti caricati: apri Cassa → Banca e riprova'); return; }
+  var ok = false; try{ ok = await ricvCollega(key, [{ f: f, quota: Math.min(Math.abs(+f.importo || 0), Math.abs(+rb.importo || 0)) }]); }catch(e){ ok = false; }
+  if(ok){ try{ RICV.memo = null; }catch(e){} renderRiconciliazionePaypal(); }
+}
+function ppRimborsiHtml(mese){
+  var L = (PPX.rimborsi || []).filter(function(x){ return String(x.data || '').slice(0, 7) === mese; });
+  if(!L.length) return '';
+  var h = '<div style="background:var(--surface);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow);border-left:3px solid #7a4cc2">';
+  h += '<div style="font-size:13px;font-weight:700;color:#7a4cc2;margin-bottom:2px">↩️ Rimborsi ricevuti (' + L.length + ')</div>';
+  h += '<div style="font-size:11px;color:var(--ink3);margin-bottom:8px">Soldi restituiti da un fornitore su PayPal e girati in banca. Ognuno va collegato alla nota di credito del fornitore.</div>';
+  L.forEach(function(rb){
+    var nc = ppNCdiRimborso(rb), cand = nc ? [] : ppCandidatiNC(rb);
+    var stessi = (PPX.rimborsi || []).filter(function(x){ return x.pagamento_id === rb.pagamento_id; });
+    var totStessi = stessi.reduce(function(a, x){ return a + Math.abs(+x.importo || 0); }, 0);
+    var pag = (PPX.righe || []).find(function(p){ return p.id === rb.pagamento_id; }), fPag = pag ? ppFatturaDi({ id: pag.id, addebitoId: pag.addebito_id, addebitoTipo: pag.addebito_tipo }, null) : null;
+    h += '<div style="padding:9px 0;border-top:1px solid var(--sep);font-size:12.5px;line-height:1.45">';
+    h += '<div style="display:flex;justify-content:space-between;gap:8px"><b>' + esc(rb.controparte || 'Fornitore') + '</b><b>' + fmt(Math.abs(+rb.importo || 0)) + '</b></div>';
+    h += '<div style="font-size:11.5px;color:var(--ink3)">Rimborsato il ' + esc(ricGg(rb.data)) + (rb.accredito_id ? ' · tornato in banca il ' + esc(ricGg(rb.accredito_data)) : ' · non ancora in banca')
+      + (fPag && fPag.f ? ' · era il pagamento di ' + esc(fPag.f.fornitore || '') + ' n° ' + esc(fPag.f.numero || '') : '')
+      + (stessi.length > 1 ? ' · con gli altri rimborsi dello stesso pagamento fa ' + fmt(totStessi) : '') + '</div>';
+    if(nc) h += '<div style="margin-top:4px;color:#1a7a3a;font-weight:600">✓ Collegato alla nota di credito n° ' + esc(nc.numero || '') + ' del ' + esc(ricGg(nc.data)) + '</div>';
+    else if(cand.length && rb.accredito_id){
+      cand.forEach(function(f){
+        h += '<div onclick="ppCollegaRimborso(\'' + esc(rb.rimborso_id) + '\',\'' + f.id + '\')" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 8px;margin-top:5px;border-radius:6px;background:#f1eafb;cursor:pointer;font-size:11.5px">'
+          + '<span>Collega alla nota di credito <b>' + esc(f.fornitore || '') + '</b> n° ' + esc(f.numero || '') + ' del ' + esc(ricGg(f.data)) + '</span><b style="white-space:nowrap">' + fmt(Math.abs(+f.importo || 0)) + ' ›</b></div>';
+      });
+    } else if(!rb.accredito_id){
+      h += '<div style="margin-top:4px;font-size:11.5px;color:#b36a00">Il bonifico da PayPal non è ancora tra i movimenti: carica l\'estratto aggiornato.</div>';
+    } else if(ppCandidatiNC(rb, true).length){
+      // c'è una nota con gli stessi euro, ma il motore dei conti la dà già chiusa (di solito usata per scalare la fattura)
+      var _nc = ppCandidatiNC(rb, true)[0], _Cn = null; try{ _Cn = ricConti(_nc); }catch(e){}
+      h += '<div onclick="openEdit(' + esc(JSON.stringify(_nc.id)) + ')" style="margin-top:5px;padding:7px 8px;border-radius:6px;background:var(--surface2);font-size:11.5px;line-height:1.45;cursor:pointer">'
+        + 'La nota di credito n° <b>' + esc(_nc.numero || '') + '</b> del ' + esc(ricGg(_nc.data)) + ' (' + fmt(Math.abs(+_nc.importo || 0)) + ') c\'è, ma risulta già ' + esc((_Cn && _Cn.stato) || 'chiusa')
+        + ': è usata per scalare una fattura. Però i soldi ti sono tornati con questo rimborso: se la fattura l\'avevi pagata, la nota va collegata a questo accredito, non alla fattura. Tocca per aprire la nota e controlla ›</div>';
+    } else {
+      h += '<div style="margin-top:4px;font-size:11.5px;color:#b36a00">Manca la nota di credito: nel registro non ce n\'è una da ' + fmt(Math.abs(+rb.importo || 0)) + (stessi.length > 1 ? ' né da ' + fmt(totStessi) : '') + ' vicino a questa data. Chiedila al fornitore: quando arriva dal SdI la trovi qui, pronta da collegare.</div>';
+    }
+    h += '</div>';
+  });
+  return h + '</div>';
 }
 // «91,12 USD (82,87 €)» per i pagamenti in valuta, altrimenti l'importo in euro
 function ppImportoTesto(t){
@@ -18528,7 +18603,8 @@ function renderRiconciliazionePaypal(){
   var wrap = document.getElementById('paypalContenuto');
   if(!wrap) return;
   if(!_paypalTransazioni.length){
-    wrap.innerHTML = '<div style="text-align:center;padding:24px;color:var(--ink3);font-size:13px">Nessuna transazione caricata per questo mese — tocca "Sincronizza" qui sopra</div>';
+    var _rbh = ''; try{ _rbh = ppRimborsiHtml((document.getElementById('paypalMese')||{}).value || ''); }catch(e){}
+    wrap.innerHTML = '<div style="text-align:center;padding:24px;color:var(--ink3);font-size:13px">Nessun pagamento PayPal in questo mese. Si aggiorna da solo due volte al giorno; per farlo ora tocca «Aggiorna subito il mese».</div>' + _rbh;
     return;
   }
 
@@ -18690,6 +18766,8 @@ function renderRiconciliazionePaypal(){
     });
     html += '</div>';
   }
+
+  try{ html += ppRimborsiHtml((document.getElementById('paypalMese')||{}).value || ''); }catch(e){}
 
   if(ignorate.length){
     html += '<div style="background:var(--surface);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow);border-left:3px solid var(--ink3)">';
@@ -38139,6 +38217,7 @@ async function ricvCaricaContesto(forza){
   if(RICV.inCarica) return RICV.ctx;
   if(RICV.ctx && !forza) return RICV.ctx;
   RICV.inCarica = true;
+  try{ if(typeof ppDatiCarica === 'function') await ppDatiCarica(forza); }catch(e){}   // 11/12: addebiti e rimborsi PayPal
   var ctx = { cat: {}, rif: {}, stip: {}, regole: {}, nomi: {}, dip: {}, pronto: true };
   try{
     var rows = await sbFetchAll('ric_collegamenti?select=id,ambito,movimento_id,evento_tipo,evento_ref,stato,origine,motivi,persona_id,anno,mese,importo&stato=in.(attivo,rifiutato)') || [];
@@ -38262,7 +38341,12 @@ function ricvCategoriaAuto(M, ctx){
     if(/finanziament/i.test(d)) return { cat: 'finanziamento_soci', come: 'finanziamento dei soci' };
     if(/transazione|risarciment|sentenza|tribunale|trib\.|legal\b|chp\s+legal|studio\s+associat/i.test(d)) return { cat: 'legale', come: 'transazione, risarcimento o somma da uno studio legale' };
     if(/giroconto|ceraldi\s+group/i.test(d)) return { cat: 'giroconto', come: 'arriva da un tuo conto' };
-    if(/paypal/i.test(d)) return { cat: 'giroconto', come: 'trasferimento dal saldo PayPal al conto' };
+    if(/paypal/i.test(d)){
+      // 11/12: se è un rimborso (catena PayPal: rimborso → prelievo → questo bonifico) va con la nota di credito
+      var _rb = typeof ppRimborsoPer === 'function' ? ppRimborsoPer(M.id) : null;
+      if(_rb) return { cat: 'paypal', come: 'rimborso PayPal da ' + ricvBello(_rb.controparte || 'fornitore') + ': si collega alla nota di credito nella sezione PayPal' };
+      return { cat: 'giroconto', come: 'trasferimento dal saldo PayPal al conto' };
+    }
     if(/interessi|competenze/i.test(d)) return { cat: 'commissione', come: 'interessi e competenze' };
     if(/\btorta\b|catering|buffet|rinfresco|evento|\bfpr\b|fattura\s+(n\.?\s*)?\d|ft\.?\s*n?\.?\s*\d|\bsaldo\s+(torta|ordine|fatt)|acconto\s+(torta|ordine|evento)|ordine\s+n/i.test(d) && da) return { cat: 'cliente', come: 'pagamento di un cliente (' + ricvBello(da).slice(0, 30) + ')' };
     return null;
@@ -40749,7 +40833,7 @@ function ppEuro(t){
 }
 /* PayPal per tutte le sezioni (11/12): una lettura leggera di paypal_transazioni (poche decine di righe),
    tenuta 10 minuti. Serve a Fatture estere e alla sezione PayPal per riconoscere un addebito PayPal. */
-var PPX = { righe: null, t: 0, inCarica: null };
+var PPX = { righe: null, rimborsi: null, t: 0, inCarica: null };
 function ppDatiCarica(forza){
   if(PPX.inCarica) return PPX.inCarica;
   if(!forza && PPX.righe && Date.now() - PPX.t < 10 * 60000) return Promise.resolve(PPX.righe);
@@ -40757,6 +40841,8 @@ function ppDatiCarica(forza){
     try{
       var r = await sbFetchAll('paypal_transazioni?select=id,data,importo,valuta,importo_eur,banca_eur,carta_eur,controparte_nome,controparte_email,nota,addebito_tipo,addebito_id,addebito_confermato&order=data.desc');
       PPX.righe = Array.isArray(r) ? r : (PPX.righe || []); PPX.t = Date.now();
+      // rimborsi PayPal e il loro accredito in banca (funzione del database paypal_rimborsi)
+      try{ var rr = await sbFetch('rpc/paypal_rimborsi', { method: 'POST', body: '{}' }); PPX.rimborsi = Array.isArray(rr) ? rr : (PPX.rimborsi || []); }catch(e){ PPX.rimborsi = PPX.rimborsi || []; }
     }catch(e){ PPX.righe = PPX.righe || []; }
     finally{ PPX.inCarica = null; }
     return PPX.righe;
@@ -40767,6 +40853,11 @@ function ppDatiCarica(forza){
 function ppPerAddebito(movId){
   var k = ricMovKey(movId);
   return (PPX.righe || []).find(function(p){ return p.addebito_confermato && p.addebito_id && p.addebito_tipo !== 'saldo' && ricMovKey(p.addebito_id) === k; }) || null;
+}
+// il rimborso PayPal che è arrivato in banca con questo accredito, se c'è
+function ppRimborsoPer(movId){
+  var k = ricMovKey(movId);
+  return (PPX.rimborsi || []).find(function(x){ return x.accredito_id && ricMovKey(x.accredito_id) === k; }) || null;
 }
 // dominio dell'email PayPal del beneficiario = dominio del mittente della fattura (riferimento verificabile,
 // non somiglianza di nomi): «brian@mongodb.com» e «mongodb.com», «x@mail.infocert.it» e «infocert.it»
