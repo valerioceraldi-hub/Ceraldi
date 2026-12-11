@@ -1,0 +1,4 @@
+-- cambi-bce (11/12/2026): Edge Function che completa cambi_bce per il giorno di pagamento delle fatture estere.
+-- Migrazione applicata: cambi_bce_pianificatore = 'cambi-bce' ammessa in presenze_chiama_funzione (nessun'altra modifica).
+-- Esecuzione di prova dal pianificatore: select public.presenze_chiama_funzione('cambi-bce','{}'::jsonb);
+-- Risultato verificato: USD dal 01/08 al 23/08/2026 aggiunti (prima mancavano).
