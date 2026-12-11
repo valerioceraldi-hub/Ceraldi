@@ -9,3 +9,6 @@
 -- Recupero fatto l'11/12: paypal-sync {"dal":"2026-01-01"} → 120 righe, 49 pagamenti.
 -- 5. paypal_rimborsi(): rimborso (T1107) → prelievo verso la banca (T0403, stesso pagamento e importo) →
 --    bonifico «BON.DA PayPal» dello stesso importo entro 15 giorni; abbinamento solo se unico nei due sensi.
+-- 6. gmail_lettura_pomeriggio: 'utenze-bolletta' ammessa in presenze_chiama_funzione SOLO con {"azione":"gmail_avvia"};
+--    cron «gmail_lettura_pomeriggio» '50 13 * * *' (UTC): seconda lettura della posta dopo quella delle 7 dello script Google.
+--    Ordine del pomeriggio (UTC): banca-sync 13:40 → posta 13:50 → paypal-sync 14:13.

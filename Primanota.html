@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.66.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.67.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -27866,7 +27866,11 @@ function _anAggiornaHomeDebounce(){ clearTimeout(_anTimer); _anTimer=setTimeout(
 async function _anAggiornaHome(forza){
   var slot=document.getElementById('homeAnomalie'); if(!slot) return;
   try{
-    await Promise.all([_anCaricaMovAbbinati(forza), _anCaricaIgnorate(forza), (typeof _ncCaricaRiferimenti==='function'?_ncCaricaRiferimenti():null), (typeof _utCarica==='function'?_utCarica(forza).catch(function(){}):null)]);
+    await Promise.all([_anCaricaMovAbbinati(forza), _anCaricaIgnorate(forza), (typeof _ncCaricaRiferimenti==='function'?_ncCaricaRiferimenti():null), (typeof _utCarica==='function'?_utCarica(forza).catch(function(){}):null),
+      // 11/12: PayPal (chi c'è dietro gli addebiti, rimborsi) e fatture dalla posta entrano nei controlli
+      // consumo dati: PayPal è leggero (copia di 10 minuti); la posta (~190 KB) si rilegge al massimo ogni 30 minuti
+      (typeof ppDatiCarica==='function'?Promise.resolve(ppDatiCarica()).catch(function(){}):null),
+      (typeof feCarica==='function' && (typeof FE==='undefined' || !FE.ts || Date.now()-FE.ts > 30*60000)?Promise.resolve(feCarica(true)).catch(function(){}):null)]);
     var tutte=_anCalcola(typeof fatture!=='undefined'?fatture:[], _anMovimentiCorrenti(), _anEntrate);
     // 21/10/2026: avvisi delle utenze (arretrati, offerte in scadenza, letture…) nello stesso elenco
     if(typeof _utAnomalie==='function'){ try{ tutte=tutte.concat(_utAnomalie()); }catch(e){} }
@@ -38628,6 +38632,58 @@ function ricvProposte(M, idx, ctx){
   return oggetti.filter(function(o){ return o.livello; }).slice(0, 4);
 }
 
+/* ══ PAYPAL NEL MOTORE (11/12) ══
+   Un addebito o un accredito «PayPal» in banca/carta non dice a chi sono andati i soldi: lo dice la transazione
+   PayPal collegata (paypal_collega_addebiti / paypal_rimborsi). Qui il motore la usa con le stesse regole della
+   sezione PayPal (ppCandidatiFatture, ppCandidatiEstere, ppCandidatiNC): proposte da confermare, oppure
+   «da capire» con la spiegazione di cosa manca. Null = nessuna transazione PayPal dietro (resta tutto com'era). */
+function ricvPaypal(M, idx, S){
+  if(typeof ppPerAddebito !== 'function' || !/paypal/i.test(M.descrizione || '')) return null;
+  var imp = Math.abs(+M.importo || 0);
+  if(M.importo < 0){
+    var tx = ppPerAddebito(M.id); if(!tx) return null;
+    var nome = ricvBello(tx.controparte_nome || tx.controparte_email || 'beneficiario non indicato'), tTx = { id: tx.id, data: tx.data, importo: tx.importo, valuta: tx.valuta, importo_eur: tx.importo_eur, controparte_nome: tx.controparte_nome, controparte_email: tx.controparte_email };
+    var dove = 'PayPal a ' + nome + (tx.valuta && tx.valuta !== 'EUR' ? ' (' + Math.abs(+tx.importo).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + tx.valuta + ')' : '') + (tx.nota ? ' · ' + String(tx.nota).slice(0, 60) : '');
+    S.pp = tx; S.cat = 'paypal';
+    // fattura collegata alla transazione PayPal (vecchio collegamento «paypal:…»): il movimento è spiegato
+    var Lp = (idx.link['paypal:' + tx.id] || []).filter(function(l){ return l.forza >= 2 && idx.doc[l.fid]; });
+    if(Lp.length){ var fp = idx.doc[Lp[0].fid]; S.gruppo = 'non'; S.perche = dove + ' · fattura n° ' + (fp.numero || '—') + ' (collegata al pagamento PayPal)'; return S; }
+    var C = ppCandidatiFatture(tTx);
+    if(C.length){
+      S.gruppo = 'conferma';
+      S.proposte = C.slice(0, 4).map(function(c){ return { docs: [{ f: c.f, quota: Math.abs(Math.abs(+c.f.importo || 0) - imp) <= 0.011 ? imp : Math.abs(+c.f.importo || 0) }], livello: C.length === 1 ? 'probabile' : 'possibile', punti: C.length === 1 ? 70 : 50,
+        motivi: [dove, 'stessi euro' + (c.diff >= 0.005 ? ' (±' + ricEur(c.diff) + ')' : ''), 'fattura del ' + ricGg(c.f.data) + ' non ancora pagata'] }; });
+      S.liv = S.proposte[0].livello; S.perche = S.proposte[0].motivi.join(' · ');
+      return S;
+    }
+    var E = typeof ppCandidatiEstere === 'function' ? ppCandidatiEstere(tTx) : [];
+    S.gruppo = 'capire';
+    S.perche = E.length ? dove + ': la fattura è arrivata in posta (' + ricvBello(E[0].g.fornitore || E[0].g.dominio || '') + (E[0].g.numero ? ' n° ' + E[0].g.numero : '') + '). Registrala in Fiscale → Fatture estere: il pagamento si collega da solo.'
+      : dove + ': manca la fattura. Se c\'è, caricala; se è una spesa senza fattura (tributo, bolletta, abbonamento) scegli la categoria qui sotto.';
+    if(E.length) S.estera = E[0].g;
+    return S;
+  }
+  if(M.importo > 0 && typeof ppRimborsoPer === 'function'){
+    var rb = ppRimborsoPer(M.id); if(!rb) return null;
+    var chiR = ricvBello(rb.controparte || 'fornitore');
+    S.cat = 'paypal'; S.ppRimborso = rb;
+    var N = ppCandidatiNC(rb);
+    if(N.length){
+      S.gruppo = 'conferma';
+      S.proposte = N.slice(0, 4).map(function(nc){ return { docs: [{ f: nc, quota: Math.min(Math.abs(+nc.importo || 0), imp) }], livello: N.length === 1 ? 'probabile' : 'possibile', punti: N.length === 1 ? 70 : 50, rimborso: true,
+        motivi: ['Rimborso PayPal da ' + chiR, 'nota di credito n° ' + (nc.numero || '—') + ' del ' + ricGg(nc.data), 'stessi euro'] }; });
+      S.liv = S.proposte[0].livello; S.perche = S.proposte[0].motivi.join(' · ');
+      return S;
+    }
+    var Nc = ppCandidatiNC(rb, true);
+    S.gruppo = 'capire';
+    S.perche = Nc.length ? 'Rimborso PayPal da ' + chiR + ': la nota di credito n° ' + (Nc[0].numero || '—') + ' c\'è ma è già usata per scalare una fattura. Se quella fattura l\'avevi pagata, la nota va collegata a questo accredito.'
+      : 'Rimborso PayPal da ' + chiR + ': manca la nota di credito. Chiedila al fornitore: quando arriva la trovi proposta qui.';
+    return S;
+  }
+  return null;
+}
+
 /* ══ CLASSIFICA: il gruppo di ogni movimento ══ */
 function ricvClassifica(M, idx, ctx, extra){
   var S = { M: M, gruppo: 'capire', titolo: ricvTitolo(M), tipo: ricvTipo(M), docs: [], proposte: [], cat: null, avvisi: [], perche: '', liv: '' };
@@ -38710,6 +38766,7 @@ function ricvClassifica(M, idx, ctx, extra){
     var rim = (extra.rimborsi[M.key] || []);
     if(rim.length){ S.gruppo = 'conferma'; S.proposte = rim.map(function(x){ return { docs: [{ f: x.nc, quota: Math.abs(M.importo) }], livello: x.c.livello, punti: x.c.punti, motivi: x.c.motivi, rimborso: true, spostaDa: x.spostaDa || null }; }); S.liv = S.proposte[0].livello; S.perche = S.proposte[0].motivi.join(' · '); return S; }
     if(extra.restituzioni[M.key]){ S.gruppo = 'non'; S.cat = 'restituzione'; S.perche = extra.restituzioni[M.key]; return S; }
+    var ppE = ricvPaypal(M, idx, S); if(ppE) return ppE;   // 11/12: rimborso PayPal → nota di credito
     var ce = ricvCatM(M, ctx), chiE = (!ce || ce.cat === 'cliente') ? ricvChi(M, idx)[0] : null;
     if(ce && !(ce.cat === 'cliente' && chiE)){ S.gruppo = 'non'; S.cat = ce.cat; S.perche = ce.come; return S; }
     S.gruppo = 'capire';
@@ -38727,6 +38784,7 @@ function ricvClassifica(M, idx, ctx, extra){
   // 7) proposte di abbinamento (già risolte tra movimenti: un documento, un movimento)
   var P = extra.proposte[M.key] || [];
   if(ca && ca.cat === 'stipendio' && !(P[0] && P[0].livello === 'certo')){ S.gruppo = 'non'; S.cat = 'stipendio'; S.daPresenze = true; S.perche = ca.come + ' · da collegare in Presenze'; return S; }
+  if(!P.length && (!ca || ca.cat === 'paypal')){ var ppU = ricvPaypal(M, idx, S); if(ppU) return ppU; }   // 11/12: chi c'è dietro l'addebito PayPal (banca o carta)
   if(ca && RICV_DEBOLI[ca.cat] && !P.length){ S.gruppo = 'non'; S.cat = ca.cat; S.perche = ca.come; return S; }
   if(P.length){ S.gruppo = 'conferma'; S.proposte = P; S.liv = P[0].livello; S.perche = P[0].motivi.join(' · '); return S; }
   // 8) pagamento a un fornitore senza fattura
@@ -41551,7 +41609,49 @@ var RICV_AN_BANCA = /^(beneficiario|pagamento_.*|riferimenti_disallineati|pagata
           testo: (n.ko ? n.ko + (n.ko === 1 ? ' è importante' : ' sono importanti') + ' (bonifico alla fattura sbagliata, fattura pagata due volte…). ' : '') + 'Si vedono uno per uno nella riconciliazione, ognuno con la sua soluzione.' + (n.conferma ? ' Ci sono anche ' + n.conferma + ' movimenti da confermare' + (n.certi ? ', di cui ' + n.certi + ' sicuri' : '') + '.' : ''),
           fatture: [], movimenti: [], rischio: 0, etichettaOk: 'Lo guardo dopo' });
       }
-      try{ ricvSddControllo().voci.forEach(function(v){ resto.push(v); }); }catch(e2){ console.warn('controllo SDD:', e2); }
+      // 11/12: tutto quello che il motore non sa spiegare o propone, addebiti ed accrediti, banca e carta
+      var capU = [], capE = [], conf = [];
+      Object.keys(C.stati).forEach(function(k){ var S = C.stati[k]; if(!S || !S.M) return;
+        if(S.gruppo === 'capire') (S.M.importo < 0 ? capU : capE).push(S);
+        else if(S.gruppo === 'conferma') conf.push(S); });
+      var somma = function(L){ return L.reduce(function(t, S){ return t + Math.abs(+S.M.importo || 0); }, 0); };
+      var ppN = function(L){ return L.filter(function(S){ return S.pp || S.ppRimborso; }).length; };
+      if(capU.length){
+        resto.push({ chiave: 'ricv_capire_u|' + capU.length, tipo: 'riconciliazione', gravita: 'media', ricv: 'capire',
+          titolo: capU.length + (capU.length === 1 ? ' pagamento senza fattura' : ' pagamenti senza fattura') + ' · ' + fmt(somma(capU)),
+          testo: 'Uscite di banca o carta che l\'app non sa spiegare' + (ppN(capU) ? ' (di cui ' + ppN(capU) + ' PayPal, con il nome di chi ha ricevuto i soldi)' : '') + '. Per ognuna: carica la fattura che manca, oppure scegli cos\'è (tributo, bolletta, stipendio…). Le trovi in «Da capire».',
+          fatture: [], movimenti: [], rischio: 0, etichettaOk: 'Lo guardo dopo' });
+      }
+      if(capE.length){
+        resto.push({ chiave: 'ricv_capire_e|' + capE.length, tipo: 'riconciliazione', gravita: 'media', ricv: 'capire',
+          titolo: capE.length + (capE.length === 1 ? ' incasso senza documento' : ' incassi senza documento') + ' · ' + fmt(somma(capE)),
+          testo: 'Entrate che non sono POS, versamenti o rimborsi già riconosciuti' + (ppN(capE) ? ' (di cui ' + ppN(capE) + ' rimborsi PayPal: va collegata la nota di credito)' : '') + '. Per ognuna l\'app dice cosa manca.',
+          fatture: [], movimenti: [], rischio: 0, etichettaOk: 'Lo guardo dopo' });
+      }
+      if(conf.length){
+        resto.push({ chiave: 'ricv_conferma|' + conf.length, tipo: 'riconciliazione', gravita: 'bassa', ricv: 'conferma',
+          titolo: conf.length + (conf.length === 1 ? ' collegamento proposto da confermare' : ' collegamenti proposti da confermare'),
+          testo: 'L\'app ha trovato la fattura (o la nota di credito) per questi movimenti: controlla e conferma con un tocco.',
+          fatture: [], movimenti: [], rischio: 0, etichettaOk: 'Lo guardo dopo' });
+      }
+      try{ ricvSddControllo().voci.forEach(function(v){
+        // 11/12: «addebito doppio» su due addebiti PayPal che PayPal dimostra essere due pagamenti diversi: non è un doppione
+        if(v.tipo === 'sdd_doppio' && v.movs && v.movs.length === 2 && typeof ppPerAddebito === 'function'){
+          var p1 = ppPerAddebito(v.movs[0].id), p2 = ppPerAddebito(v.movs[1].id);
+          if(p1 && p2 && p1.id !== p2.id) return;
+        }
+        resto.push(v);
+      }); }catch(e2){ console.warn('controllo SDD:', e2); }
+      // fatture estere arrivate in posta e non ancora registrate (Fiscale): non partecipano ai conti finché non le registri
+      try{
+        if(typeof FE !== 'undefined' && Array.isArray(FE.righe) && typeof fePassi === 'function'){
+          var est = FE.righe.filter(function(r){ return r.categoria === 'estera' && !r.doppione_di && r.stato !== 'scartata' && r.stato !== 'ignorata' && fePassi(r).prossimo === 'registra'; });
+          if(est.length) resto.push({ chiave: 'fe_registra|' + est.map(function(r){ return r.id; }).sort().join(','), tipo: 'fe_registra', gravita: 'media',
+            titolo: est.length + (est.length === 1 ? ' fattura estera arrivata in posta da registrare' : ' fatture estere arrivate in posta da registrare'),
+            testo: 'Finché non sono nel registro non entrano nei costi e i loro pagamenti restano «senza fattura». Registrale: se il pagamento è già stato trovato (banca, carta o PayPal), si collega da solo.',
+            fatture: [], movimenti: [], rischio: 0 });
+        }
+      }catch(e4){}
       try{ xmlControlloVoci().forEach(function(v){ resto.push(v); }); }catch(e3){ console.warn('controllo XML:', e3); }
       return resto;
     }catch(e){ console.warn('ric v2 anomalie:', e); return out; }
@@ -41562,11 +41662,17 @@ var RICV_AN_BANCA = /^(beneficiario|pagamento_.*|riferimenti_disallineati|pagata
   var orig = _anHtmlVoce;
   _anHtmlVoce = function(a, ignorata){
     if(a && (/^sdd_/.test(a.tipo || '') || a.tipo === 'xml_altro')) return ricvSddVoceHtml(a, ignorata);
+    if(a && a.tipo === 'fe_registra'){
+      var clsF = { alta: 'an-g-alta', media: 'an-g-media', bassa: 'an-g-bassa' }[a.gravita], labF = { alta: 'Importante', media: 'Da controllare', bassa: 'Minore' }[a.gravita];
+      return '<div class="an-item' + (ignorata ? ' an-item-ign' : '') + '"><div class="an-item-hd"><span class="an-pill ' + clsF + '">' + labF + '</span><span class="an-item-t">' + esc(a.titolo) + '</span></div>' +
+        '<div class="an-item-txt">' + esc(a.testo) + '</div>' +
+        '<button class="an-fix" style="margin-top:10px;width:100%;padding:11px" onclick="_anConRitorno(function(){ feApri(\'dafare\'); })">Apri Fatture estere</button></div>';
+    }
     if(!a || a.tipo !== 'riconciliazione') return orig.apply(this, arguments);
     var cls = { alta: 'an-g-alta', media: 'an-g-media', bassa: 'an-g-bassa' }[a.gravita], lab = { alta: 'Importante', media: 'Da controllare', bassa: 'Minore' }[a.gravita];
     return '<div class="an-item' + (ignorata ? ' an-item-ign' : '') + '"><div class="an-item-hd"><span class="an-pill ' + cls + '">' + lab + '</span><span class="an-item-t">' + esc(a.titolo) + '</span></div>' +
       '<div class="an-item-txt">' + esc(a.testo) + '</div>' +
-      '<button class="an-fix" style="margin-top:10px;width:100%;padding:11px" onclick="ricvVaiA(\'sistemare\')">Apri la riconciliazione</button></div>';
+      '<button class="an-fix" style="margin-top:10px;width:100%;padding:11px" onclick="ricvVaiA(\'' + ({ capire: 'capire', conferma: 'conferma' }[a.ricv] || 'sistemare') + '\')">' + ({ capire: 'Apri «Da capire»', conferma: 'Apri «Da confermare»' }[a.ricv] || 'Apri la riconciliazione') + '</button></div>';
   };
 })();
 
