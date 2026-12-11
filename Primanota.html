@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.64.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.65.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -1698,8 +1698,8 @@ html[data-theme="dark"] .reg-import-link{border-color:rgba(255,255,255,.08)}
   <div id="inc-paypal" class="inc-sec" style="display:none">
     <div style="background:var(--surface);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:12px">
       <div style="font-size:16px;font-weight:700;margin-bottom:2px">🅿️ PayPal</div>
-      <div style="font-size:12px;color:var(--ink3);margin-bottom:12px">In banca i movimenti PayPal mostrano solo "PayPal Europe S.a.r.l." — qui, interrogando PayPal direttamente, si vede il vero destinatario di ciascun pagamento e si abbina alla fattura giusta.</div>
-      <button onclick="sincronizzaPaypal()" id="paypalSyncBtn" class="btn btn-s" style="width:100%;padding:12px;color:var(--blue);margin-bottom:12px">🔄 Sincronizza il mese selezionato</button>
+      <div style="font-size:12px;color:var(--ink3);margin-bottom:12px">In banca i movimenti PayPal mostrano solo "PayPal Europe S.a.r.l." — qui, interrogando PayPal direttamente, si vede il vero destinatario di ciascun pagamento e si abbina alla fattura giusta. Si aggiorna da solo due volte al giorno.</div>
+      <button onclick="sincronizzaPaypal()" id="paypalSyncBtn" class="btn btn-s" style="width:100%;padding:12px;color:var(--blue);margin-bottom:12px">🔄 Aggiorna subito il mese</button>
       <input type="month" id="paypalMese" onchange="_paypalCambiaMese()" style="width:100%;padding:10px;border:1.5px solid var(--sep);border-radius:10px;font-size:14px;font-family:inherit;background:var(--surface2);margin-bottom:12px;-webkit-appearance:none">
       <div id="paypalSyncInfo" style="font-size:12px;color:var(--ink3);text-align:center;margin-bottom:8px"></div>
       <div id="paypalContenuto"></div>
@@ -2809,11 +2809,7 @@ async function _aiLeggiPaypal(input){
         codice_evento: ti.transaction_event_code || null
       };
     });
-    var out = {trovate: righe.length, transazioni: righe};
-    // 11/12: la sincronizzazione vuole anche le righe intere di PayPal (conversioni di valuta, finanziamenti):
-    // le chiede con _grezzo, l'assistente no (resterebbe solo testo inutile per lui).
-    if(input._grezzo){ out.grezzo = data.transaction_details || []; out.pagine = +data.total_pages || 1; }
-    return JSON.stringify(out);
+    return JSON.stringify({trovate: righe.length, transazioni: righe});
   }catch(e){
     return JSON.stringify({errore: String(e.message||e).slice(0,200)});
   }
@@ -18410,6 +18406,7 @@ async function _paypalCaricaCloud(mese){
     r = await sbFetch('paypal_transazioni?data=gte.' + mese + '-01&data=lte.' + ultimo
       + '&select=id,data,importo,valuta,importo_eur,strumento,controparte_nome,controparte_email,nota,codice_evento,addebito_tipo,addebito_id,addebito_confermato&order=data.asc');
   }catch(e){ r = null; }
+  try{ if(typeof feCarica === 'function') await feCarica(); }catch(e){}   // fatture estere dalla posta: candidate anche loro
   if((document.getElementById('paypalMese')||{}).value && (document.getElementById('paypalMese')||{}).value !== mese) return;   // nel frattempo hai cambiato mese
   if(Array.isArray(r) && r.length){
     _paypalTransazioni = r.map(function(x){ return { id: x.id, data: x.data, importo: +x.importo, valuta: x.valuta || null, importoEur: x.importo_eur != null ? +x.importo_eur : null,
@@ -18439,6 +18436,37 @@ function ppFatturaDi(t, mapDiretta){
   }catch(e){}
   return null;
 }
+// Fatture del registro che possono essere state pagate da questa transazione PayPal (regole fisse, 11/12):
+// fattura (non nota di credito), NON pagata secondo il motore dei conti (ricConti), stessi euro al centesimo
+// (tolleranza 1 centesimo, mostrata), data fattura da 60 giorni prima a 30 giorni dopo il pagamento.
+function ppCandidatiFatture(t){
+  var eur = ppEuro(t); if(eur == null || !(eur > 0)) return [];
+  var d = String(t.data || '').slice(0, 10); if(!d) return [];
+  var dal = ricvPiuGiorni(d, -60), al = ricvPiuGiorni(d, 30);
+  return (fatture || []).filter(function(f){
+    if(!f || f.tipo !== 'fattura' || f.deletedAt || f.deleted_at) return false;
+    var fd = String(f.data || '').slice(0, 10); if(!fd || fd < dal || fd > al) return false;
+    if(Math.abs(Math.abs(+f.importo || 0) - eur) > 0.011) return false;
+    var C = null; try{ C = ricConti(f); }catch(e){}
+    return C ? C.stato !== 'pagata' : f.stato !== 'pagata';
+  }).map(function(f){ return { f: f, diff: Math.round(Math.abs(Math.abs(+f.importo || 0) - eur) * 100) / 100 }; })
+    .sort(function(a, b){ return a.diff - b.diff || Math.abs(new Date(a.f.data) - new Date(d)) - Math.abs(new Date(b.f.data) - new Date(d)); });
+}
+// Fatture estere arrivate in posta e non ancora nel registro che corrispondono (ppConfrontoDoc)
+function ppCandidatiEstere(t){
+  if(typeof FE === 'undefined' || !Array.isArray(FE.righe)) return [];
+  var out = [];
+  FE.righe.forEach(function(g){
+    if(g.categoria !== 'estera' || g.fattura_id || g.doppione_di || g.stato === 'scartata' || g.stato === 'ignorata') return;
+    var c = ppConfrontoDoc(t, g); if(c.ok) out.push({ g: g, certo: c.certo });
+  });
+  return out.sort(function(a, b){ return b.certo - a.certo; });
+}
+// apre la fattura estera in Fiscale (passo 1: registra; il pagamento PayPal è già proposto lì)
+async function ppApriEstera(id){
+  try{ await feCarica(); }catch(e){}
+  if(typeof feScheda === 'function') feScheda(id);
+}
 // «91,12 USD (82,87 €)» per i pagamenti in valuta, altrimenti l'importo in euro
 function ppImportoTesto(t){
   var v = t && t.valuta, a = Math.abs(+(t && t.importo) || 0);
@@ -18467,81 +18495,32 @@ function _riattivaPaypal(txId){
   renderRiconciliazionePaypal();
 }
 
+// 11/12: la sincronizzazione la fa il server (funzione paypal-sync), la stessa che gira da sola due volte
+// al giorno: scarica tutte le righe di PayPal, salva i pagamenti, calcola gli euro e collega gli addebiti
+// con le funzioni del database. Qui si chiede solo di farla subito per il mese scelto, poi si rilegge.
 async function sincronizzaPaypal(){
   var mese = (document.getElementById('paypalMese')||{}).value;
   if(!mese){ toast('⚠️ Scegli prima un mese'); return; }
   var btn = document.getElementById('paypalSyncBtn');
   var info = document.getElementById('paypalSyncInfo');
-  if(btn){ btn.disabled = true; btn.textContent = '⏳ Sincronizzo…'; }
+  if(btn){ btn.disabled = true; btn.textContent = '⏳ Aggiorno da PayPal…'; }
   try{
-    var primoGiorno = mese+'-01';
-    var ultimoGiorno = new Date(parseInt(mese.slice(0,4),10), parseInt(mese.slice(5,7),10), 0).toISOString().slice(0,10);
-    var risultato = await _aiLeggiPaypal({data_da: primoGiorno, data_a: ultimoGiorno, _grezzo: true});
-    var parsed = JSON.parse(risultato);
-    if(parsed.errore){ throw new Error(parsed.errore); }
-    // 11/12: tutte le righe di PayPal, anche quelle che qui sotto si scartano (conversioni, finanziamenti):
-    // servono a sapere con quanti euro e con cosa è stato pagato. Se il salvataggio fallisce si va avanti.
-    try{ await ppSalvaRighe(parsed.grezzo); }catch(e){ console.warn('PayPal righe:', e); }
-    var grezze = (parsed.transazioni||[]).filter(function(t){ return t.id_transazione_paypal; }).map(function(t){
-      return {
-        id: t.id_transazione_paypal, data: t.data, importo: t.importo, valuta: t.valuta || null,
-        controparteNome: t.controparte_nome, controparteEmail: t.controparte_email,
-        nota: t.nota_o_oggetto, codiceEvento: t.codice_evento
-      };
-    });
-    // FIX 02/09 (v2) — segnalato da Valerio: il confronto per nome (v1) non
-    // bastava, perché a volte NESSUNA delle due righe gemelle ha un nome
-    // (PayPal non lo fornisce sempre, anche per il pagamento vero). Trovato
-    // un segnale più solido: PayPal etichetta ogni riga con un "codice
-    // evento" (T-code) — i pagamenti veri sono sempre T00xx, i movimenti di
-    // rifornimento saldo/trasferimento interno hanno un codice diverso (es.
-    // T2000). Si filtra per questo PRIMA, quando il dato c'è; il confronto
-    // per nome resta come rete di sicurezza per i casi (rari) in cui PayPal
-    // non restituisce nemmeno il codice evento.
-    var haCodiceEvento = grezze.some(function(t){ return t.codiceEvento; });
-    var candidate = haCodiceEvento
-      ? grezze.filter(function(t){ return !t.codiceEvento || t.codiceEvento.indexOf('T00')===0; })
-      : grezze;
-    var scartatePerCodice = grezze.length - candidate.length;
-    var gruppi = {};
-    candidate.forEach(function(t){
-      var chiave = t.data+'|'+Math.round(Math.abs(t.importo||0)*100);
-      if(!gruppi[chiave]) gruppi[chiave] = [];
-      gruppi[chiave].push(t);
-    });
-    var scartate = 0;
-    _paypalTransazioni = [];
-    Object.keys(gruppi).forEach(function(chiave){
-      var g = gruppi[chiave];
-      var conNome = g.filter(function(t){ return t.controparteNome || t.controparteEmail; });
-      var senzaNome = g.filter(function(t){ return !t.controparteNome && !t.controparteEmail; });
-      if(conNome.length && senzaNome.length){
-        // Coppia riconosciuta: tieni solo quella/e con nome, scarta le gemelle vuote.
-        _paypalTransazioni = _paypalTransazioni.concat(conNome);
-        scartate += senzaNome.length;
-      } else {
-        // Nessuna coppia — o sono tutte senza nome (PayPal non l'ha fornito
-        // per nessuna) o sono tutte con nome: si tengono tutte, non c'è
-        // ambiguità da risolvere.
-        _paypalTransazioni = _paypalTransazioni.concat(g);
-      }
-    });
-    _salvaPaypalLocale(mese);
-    // 07/11: le transazioni vanno anche su Supabase (prima stavano solo su questo telefono)
-    // e ognuna viene collegata al conto da cui sono usciti i soldi, se è univoco.
-    try{ await ppSalvaCloud(_paypalTransazioni); }catch(e){ console.warn('PayPal cloud:', e); }
-    var noteScarti = [];
-    if(scartatePerCodice) noteScarti.push(scartatePerCodice+' non di pagamento (rifornimenti/trasferimenti interni)');
-    if(scartate) noteScarti.push(scartate+' righe gemelle senza beneficiario');
-    if(info) info.textContent = '✓ '+_paypalTransazioni.length+' transazioni scaricate per '+mese+(noteScarti.length?' (scartate: '+noteScarti.join(', ')+')':'')
-      + ((parsed.pagine||1) > 1 ? ' ⚠️ PayPal ne ha altre in pagine successive: non sono state lette' : '');
-    // si rilegge dal database: lì ci sono anche l'addebito collegato e gli euro calcolati
+    var fine = new Date(parseInt(mese.slice(0,4),10), parseInt(mese.slice(5,7),10), 0);
+    var al = mese + '-' + ('0' + fine.getDate()).slice(-2);
+    try{ await _authPronto(); }catch(_){}
+    var res = await _fetchConTimeout(SB_URL + '/functions/v1/paypal-sync', { method:'POST',
+      headers:{ 'Content-Type':'application/json', 'apikey':SB_KEY, 'Authorization':SB_H.Authorization },
+      body: JSON.stringify({ dal: mese + '-01', al: al }) }, 60000);
+    var r = null; try{ r = await res.json(); }catch(_){}
+    if(!r || !r.ok) throw new Error((r && r.errore) || ('PayPal HTTP ' + res.status));
+    if(info) info.textContent = '✓ ' + r.pagamenti + (r.pagamenti === 1 ? ' pagamento' : ' pagamenti') + ' PayPal nel mese'
+      + (r.collegati ? ' · ' + r.collegati + ' collegat' + (r.collegati === 1 ? 'o' : 'i') + ' ora al loro addebito' : '');
     await _paypalCaricaCloud(mese);
   }catch(e){
     if(info) info.textContent = '❌ '+String(e.message||e).slice(0,150);
     toast('⚠️ Sincronizzazione fallita: '+String(e.message||e).slice(0,80));
   }finally{
-    if(btn){ btn.disabled = false; btn.textContent = '🔄 Sincronizza il mese selezionato'; }
+    if(btn){ btn.disabled = false; btn.textContent = '🔄 Aggiorna subito il mese'; }
   }
 }
 
@@ -18579,17 +18558,20 @@ function renderRiconciliazionePaypal(){
   var consigliate = [];
   var daAbbinareVere = [];
   window._paypalNonAbbinate = nonAbbinate;
+  // 11/12: regole fisse (ppCandidatiFatture / ppCandidatiEstere). Consigliato solo se c'è UN candidato e
+  // nessun'altra transazione lo vuole; altrimenti la transazione resta da abbinare con i suoi candidati.
+  var _vuole = {};
   nonAbbinate.forEach(function(t){
-    var imp = Math.abs(t.importo||0);
-    var candidati = fatture.filter(function(f){
-      return f.tipo==='fattura' && !f.riconciliata && !_fattUsateSugg[f.id]
-        && Math.abs((f.importo||0) - imp) < 0.02;
-    });
-    if(candidati.length === 1){
-      _fattUsateSugg[candidati[0].id] = true;
-      consigliate.push({tx:t, fatt:candidati[0]});
+    t._cand = ppCandidatiFatture(t); t._est = ppCandidatiEstere(t);
+    t._cand.forEach(function(c){ _vuole[c.f.id] = (_vuole[c.f.id] || 0) + 1; });
+  });
+  nonAbbinate.forEach(function(t){
+    var c = t._cand.length === 1 && !t._est.length ? t._cand[0] : null;
+    if(c && _vuole[c.f.id] === 1 && !_fattUsateSugg[c.f.id]){
+      _fattUsateSugg[c.f.id] = true;
+      consigliate.push({tx:t, fatt:c.f});
     } else {
-      t._nCandidatiStessoImporto = candidati.length;
+      t._nCandidatiStessoImporto = t._cand.length;
       daAbbinareVere.push(t);
     }
   });
@@ -18600,7 +18582,8 @@ function renderRiconciliazionePaypal(){
 
   if(consigliate.length){
     html += '<div style="background:var(--surface);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow);border-left:3px solid var(--blue)">';
-    html += '<div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:8px">🎯 Abbinamenti consigliati ('+consigliate.length+') — stesso importo esatto</div>';
+    html += '<div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:2px">🎯 Abbinamenti consigliati ('+consigliate.length+')</div>'
+      + '<div style="font-size:11px;color:var(--ink3);margin-bottom:8px">Unica fattura non pagata con gli stessi euro, da 60 giorni prima a 30 dopo il pagamento: controlla il fornitore e conferma.</div>';
     window._paypalConsigliate = consigliate;
     consigliate.forEach(function(d,idx){
       html += '<div style="padding:9px 0;border-top:1px solid var(--sep)">';
@@ -18644,7 +18627,7 @@ function renderRiconciliazionePaypal(){
       html += '<div style="flex:1;min-width:0">';
       html += '<div style="font-size:11px;color:var(--ink3)">'+esc(t.data)+(t.controparteNome?' · '+esc(t.controparteNome):(t.controparteEmail?' · '+esc(t.controparteEmail):' · beneficiario non fornito da PayPal'))+'</div>';
       html += '<div style="font-size:12px;font-weight:600;margin:2px 0">'+esc(t.nota||'—')+'</div>';
-      if(t._nCandidatiStessoImporto>1) html += '<div style="font-size:11px;color:#b36a00;margin-bottom:3px">⚠️ '+t._nCandidatiStessoImporto+' fatture non pagate hanno lo stesso importo — scegli quella giusta a mano</div>';
+      if(t._nCandidatiStessoImporto>1) html += '<div style="font-size:11px;color:#b36a00;margin-bottom:3px">⚠️ '+t._nCandidatiStessoImporto+' fatture non pagate hanno lo stesso importo in quel periodo: scegli quella giusta</div>';
       html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">';
       html += '<span style="font-size:13px;font-weight:700">'+ppImportoTesto(t)+'</span>';
       if(!modoSel){
@@ -18654,24 +18637,21 @@ function renderRiconciliazionePaypal(){
         html += '</div>';
       }
       html += '</div>';
-      // Sempre mostrati, non solo su richiesta: le 3 fatture non pagate con
-      // importo più vicino, così l'occhio ha già un candidato senza dover
-      // aprire la ricerca — richiesto esplicitamente da Valerio (02/09).
+      // 11/12: non più «le 3 fatture con l'importo più vicino» (proponeva fatture di mesi lontani, già pagate o
+      // di altri fornitori): solo i candidati veri, e le fatture estere arrivate in posta e non ancora registrate.
       if(!modoSel){
-        var imp = Math.abs(t.importo||0);
-        var suggeriti = fatture.filter(function(f){ return f.tipo==='fattura' && !f.riconciliata; })
-          .map(function(f){ return {f:f, diff:Math.abs((f.importo||0)-imp)}; })
-          .sort(function(a,b){ return a.diff-b.diff; })
-          .slice(0,3);
-        if(suggeriti.length){
-          html += '<div style="font-size:10.5px;color:var(--ink3);margin-bottom:3px">Possibili fatture per importo vicino:</div>';
-          suggeriti.forEach(function(s){
-            var vicino = s.diff < 0.02;
-            html += '<div onclick="_abbinaPaypalDaLista(\''+esc(t.id)+'\',\''+s.f.id+'\')" style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;margin-bottom:3px;border-radius:6px;background:'+(vicino?'#eaf4ff':'var(--surface2)')+';cursor:pointer;font-size:11.5px">';
-            html += '<span>'+esc(s.f.fornitore||'')+' N°'+esc(s.f.numero||'')+'</span>';
-            html += '<span style="font-weight:700;color:'+(vicino?'var(--blue)':'var(--ink2)')+'">'+fmt(s.f.importo||0)+(vicino?' ✓':'')+'</span>';
-            html += '</div>';
-          });
+        (t._cand || []).forEach(function(c){
+          html += '<div onclick="_abbinaPaypalDaLista(\''+esc(t.id)+'\',\''+c.f.id+'\')" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;margin-bottom:3px;border-radius:6px;background:#eaf4ff;cursor:pointer;font-size:11.5px">';
+          html += '<span>'+esc(c.f.fornitore||'')+' N°'+esc(c.f.numero||'')+' · del '+esc(ricGg(c.f.data))+'</span>';
+          html += '<span style="font-weight:700;color:var(--blue);white-space:nowrap">'+fmt(Math.abs(+c.f.importo||0))+(c.diff >= 0.005 ? ' (±'+fmt(c.diff)+')' : ' ✓')+'</span></div>';
+        });
+        (t._est || []).forEach(function(e){
+          html += '<div onclick="ppApriEstera('+e.g.id+')" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;margin-bottom:3px;border-radius:6px;background:'+(e.certo?'#e8f6ec':'var(--surface2)')+';cursor:pointer;font-size:11.5px">';
+          html += '<span>📨 Fattura estera da registrare: <b>'+esc(e.g.fornitore||e.g.dominio||'')+'</b>'+(e.g.numero?' n. '+esc(e.g.numero):'')+' del '+esc(ricGg(e.g.data_doc))+(e.certo?' · stesso mittente':'')+'</span>';
+          html += '<span style="font-weight:700;white-space:nowrap">'+_feImp(e.g.importo, e.g.valuta)+' ›</span></div>';
+        });
+        if(!(t._cand || []).length && !(t._est || []).length){
+          html += '<div style="font-size:11px;color:var(--ink3);line-height:1.4">Nessuna fattura non pagata con questi euro vicino al '+esc(ricGg(t.data))+'. Se è un tributo, una bolletta o una spesa senza fattura tocca <b>Ignora</b>; se la fattura c\'è, tocca <b>Abbina</b> e cercala.</div>';
         }
       }
       html += '</div></div></div>';
@@ -18759,6 +18739,21 @@ async function _abbinaPaypal(tx, fattId){
 }
 async function _abbinaPaypalFattureMultiple(tx, fattIds){
   if(!tx || !fattIds || !fattIds.length) return;
+  // 11/12 (PayPal come ponte): se si conosce l'addebito con cui PayPal ha preso i soldi, la fattura si collega
+  // a quello con il motore comune della Riconciliazione (torna al centesimo, si può annullare, tipo di
+  // pagamento giusto). Il collegamento «paypal:…» resta solo quando l'addebito non c'è (saldo PayPal o
+  // estratto non ancora caricato).
+  if(tx.addebitoId && tx.addebitoTipo !== 'saldo' && typeof ricvCollega === 'function' && ricvTrovaRaw(ricMovKey(tx.addebitoId))){
+    var docs = fattIds.map(function(id){ var f = fatture.find(function(x){ return String(x.id) === String(id); }); return f ? { f: f, quota: Math.abs(+f.importo || 0) } : null; }).filter(Boolean);
+    if(docs.length){
+      // una sola fattura con 1 centesimo di differenza (arrotondamento): vale l'importo del movimento
+      var _R = ricvTrovaRaw(ricMovKey(tx.addebitoId)), _mv = Math.abs(+_R.m.importo || 0);
+      if(docs.length === 1 && Math.abs(docs[0].quota - _mv) <= 0.011) docs[0].quota = _mv;
+      var okC = false; try{ okC = await ricvCollega(ricMovKey(tx.addebitoId), docs); }catch(e){ okC = false; }
+      if(okC){ try{ RICV.memo = null; }catch(e){} renderRiconciliazionePaypal(); }
+      return;
+    }
+  }
   var nomeBenef = tx.controparteNome || tx.controparteEmail || 'beneficiario sconosciuto';
   var errori = [];
   for(var i=0;i<fattIds.length;i++){
@@ -32532,19 +32527,15 @@ async function _movSchedaEsterna(movId, sh){
       if(cr && cr.length){ dati.data = cr[0].data; dati.importo = Math.abs(+cr[0].importo||0); dati.descr = cr[0].descrizione || dati.descr; }
     }catch(e){}
   } else {
-    // dettaglio dalla copia locale delle transazioni scaricate (se questo dispositivo le ha)
+    // 11/12: dettaglio dal database (lo riempie la sincronizzazione del server), non più dal telefono
+    var ppTx = [];
     try{
-      for(var i = 0; i < localStorage.length; i++){
-        var k = localStorage.key(i); if(!k || k.indexOf('ceraldi_paypal_tx_') !== 0) continue;
-        var arr = JSON.parse(localStorage.getItem(k)||'[]');
-        var tx = arr.filter(function(t){ return raw.split('+').indexOf(String(t.id)) >= 0; });
-        if(tx.length){
-          if(!dati.data) dati.data = tx[0].data;
-          if(!dati.importo) dati.importo = tx.reduce(function(a,t){ return a + Math.abs(+t.importo||0); }, 0);
-          var nome = tx[0].controparteNome || tx[0].controparteEmail || '';
-          if(nome) dati.descr = 'PayPal → ' + nome + (tx[0].nota ? ' · ' + tx[0].nota : '');
-          break;
-        }
+      ppTx = await sbFetch('paypal_transazioni?id=in.('+raw.split('+').map(encodeURIComponent).join(',')+')&select=id,data,importo,valuta,importo_eur,banca_eur,carta_eur,controparte_nome,controparte_email,nota') || [];
+      if(ppTx.length){
+        if(!dati.data) dati.data = ppTx[0].data;
+        if(!dati.importo) dati.importo = ppTx.reduce(function(a,t){ var e = ppEuro(t); return a + (e == null ? 0 : e); }, 0);
+        var nome = ppTx[0].controparte_nome || ppTx[0].controparte_email || '';
+        if(nome) dati.descr = 'PayPal → ' + nome + (ppTx[0].nota ? ' · ' + ppTx[0].nota : '') + (ppTx[0].valuta && ppTx[0].valuta !== 'EUR' ? ' · ' + ppImportoTesto(ppTx[0]) : '');
       }
     }catch(e){}
   }
@@ -32566,19 +32557,11 @@ async function _movSchedaEsterna(movId, sh){
       }
     }catch(e){}
   }
-  if(isPP && !fin && dati.data && dati.importo){
-    var imp = (-dati.importo).toFixed(2), da = String(dati.data).slice(0,10), a = addGg(da, 7);
-    try{
-      var rb = await sbFetch('movimenti_banca?importo=eq.'+imp+'&data=gte.'+da+'&data=lte.'+a+'&descrizione=ilike.*paypal*&select=id,data,importo,descrizione,banca&order=data.asc');
-      if(rb && rb.length === 1) fin = { tipo:'banca', id: rb[0].id, data: rb[0].data, banca: rb[0].banca || 'BPM', descr: rb[0].descrizione };
-      else if(rb && rb.length > 1) fin = { tipo:'molti', n: rb.length };
-    }catch(e){}
-    if(!fin){
-      try{
-        var rc = await sbFetch('movimenti_carta?importo=eq.'+imp+'&data=gte.'+da+'&data=lte.'+a+'&descrizione=ilike.*paypal*&select=id,data,descrizione');
-        if(rc && rc.length === 1) fin = { tipo:'carta', id: rc[0].id, data: rc[0].data, descr: rc[0].descrizione };
-      }catch(e){}
-    }
+  // 11/12: nessuna ricerca a occhio qui: il collegamento all'addebito lo fa solo paypal_collega_addebiti.
+  // Se manca, si dice da dove PayPal ha preso i soldi (righe T0300 banca / T0700 carta).
+  if(isPP && !fin && ppTx.length){
+    var bE = ppTx.reduce(function(a,t){ return a + (+t.banca_eur||0); }, 0), cE = ppTx.reduce(function(a,t){ return a + (+t.carta_eur||0); }, 0);
+    if(bE > 0 || cE > 0) fin = { tipo: 'atteso', conto: bE > 0 ? 'banca' : 'carta', eur: bE > 0 ? bE : cE };
   }
   var blocchi = docs.map(function(f){
     var dif = Math.abs(Math.abs(+f.importo||0) - dati.importo);
@@ -32594,6 +32577,7 @@ async function _movSchedaEsterna(movId, sh){
     if(fin && fin.tipo === 'banca') boxFin = '<div style="background:rgba(52,199,89,.12);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;line-height:1.45">🏦 Pagato con addebito <b>'+esc(fin.banca)+'</b> del '+dIt(fin.data)+' di '+fmt(dati.importo)+'<br><button onclick="_movSchedaApri('+esc(JSON.stringify(fin.id))+')" style="margin-top:6px;border:none;background:none;color:#0a5bd6;font-weight:700;font-size:14px;padding:0">Apri il movimento ›</button></div>';
     else if(fin && fin.tipo === 'carta') boxFin = '<div style="background:rgba(52,199,89,.12);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;line-height:1.45">💳 Pagato con la <b>carta Nexi</b> il '+dIt(fin.data)+' ('+fmt(dati.importo)+')</div>';
     else if(fin && fin.tipo === 'saldo') boxFin = '<div style="background:rgba(52,199,89,.12);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;line-height:1.45">💰 Pagato con il <b>saldo PayPal</b> (nessun addebito in banca o sulla carta da collegare)</div>';
+    else if(fin && fin.tipo === 'atteso') boxFin = '<div style="background:rgba(255,159,10,.14);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;line-height:1.45">PayPal dice che ha preso <b>'+fmt(fin.eur)+'</b> dalla '+(fin.conto === 'banca' ? '<b>banca</b>' : '<b>carta</b>')+', ma quell\'addebito non è ancora tra i movimenti'+(fin.conto === 'carta' ? ' della carta: carica l\'estratto Nexi del mese' : ': di solito arriva 1–4 giorni dopo')+'. Si collega da solo quando arriva.</div>';
     else if(fin && fin.tipo === 'molti') boxFin = '<div style="background:rgba(255,159,10,.14);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;line-height:1.45">Ci sono '+fin.n+' addebiti PayPal con lo stesso importo nei giorni successivi: non scelgo io, guardali in Cassa → Banca.</div>';
     else boxFin = '<div style="background:var(--sep);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px;color:var(--ink3);line-height:1.45">Non trovo ancora l\'addebito in banca o sulla carta (di solito arriva 1–4 giorni dopo): carica l\'estratto aggiornato. Se PayPal ha pagato con i soldi che aveva già sul suo saldo, non c\'è nessun addebito da collegare.<button onclick="ppImpostaSaldo('+esc(JSON.stringify(movId))+')" style="display:block;margin-top:8px;padding:9px 12px;border:1px solid var(--sep);border-radius:10px;background:var(--surface);font-weight:600;font-size:13px">Pagato con il saldo PayPal</button></div>';
   }
@@ -40749,45 +40733,12 @@ function ricvSddControllo(){
   try{ if(typeof dopAutoRisolvi === 'function') setTimeout(dopAutoRisolvi, 0); }catch(e){}
   return R;
 }
-/* ── PayPal come "ponte" (07/11) ────────────────────────────────────────
-   La fattura si collega al conto che ha pagato davvero (addebito SDD in banca,
-   riga carta Nexi o saldo PayPal); la transazione PayPal dice solo A CHI. Qui:
-   · salvataggio su Supabase (tabella paypal_transazioni) di ogni transazione;
-   · collegamento automatico al conto di addebito quando è UNIVOCO: stesso importo
-     al centesimo, stessa banca/carta, nei 7 giorni dopo, e lo stesso numero di
-     transazioni e di addebiti (altrimenti non indovina: resta da scegliere);
+/* ── PayPal come "ponte" (07/11, rifatto l'11/12) ───────────────────────
+   La fattura si collega al conto che ha pagato davvero (addebito SDD in banca, riga carta Nexi o saldo
+   PayPal); la transazione PayPal dice A CHI e con COSA. Scaricare, salvare, calcolare gli euro e collegare
+   gli addebiti lo fa il server (funzione paypal-sync, due volte al giorno) con le funzioni del database
+   paypal_deriva e paypal_collega_addebiti: un solo modo, uguale per tutti i telefoni.
    · «Pagato con il saldo PayPal» se non c'è nessun addebito da collegare. */
-async function ppSalvaCloud(txs){
-  var righe = (txs || []).filter(function(t){ return t && t.id && t.data; }).map(function(t){
-    return { id: String(t.id), data: String(t.data).slice(0, 10), importo: +t.importo || 0, valuta: t.valuta || null, controparte_nome: t.controparteNome || null,
-      controparte_email: t.controparteEmail || null, nota: t.nota || null, codice_evento: t.codiceEvento || null, updated_at: new Date().toISOString() };
-  });
-  if(!righe.length) return 0;
-  await sbFetch('paypal_transazioni', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'resolution=merge-duplicates,return=minimal' }), body: JSON.stringify(righe) });
-  // 11/12: valuta, euro addebitati, strumento e riferimenti li calcola UNA funzione del database dalle righe intere
-  var ids = righe.map(function(r){ return r.id; });
-  try{ await sbFetch('rpc/paypal_deriva', { method: 'POST', body: JSON.stringify({ p_ids: ids }) }); }catch(e){ console.warn('paypal_deriva:', e); }
-  var conEuro = null;
-  try{ conEuro = await sbFetch('paypal_transazioni?id=in.(' + ids.map(encodeURIComponent).join(',') + ')&select=id,data,importo,valuta,importo_eur'); }catch(e){}
-  return await ppCollegaAddebiti(Array.isArray(conEuro) && conEuro.length ? conEuro : righe);
-}
-/* Righe intere di PayPal (11/12): ogni riga che l'API restituisce, di qualsiasi tipo, così niente si perde.
-   La chiave unisce id, codice evento, valuta e importo perché PayPal ripete lo stesso id su righe diverse. */
-async function ppSalvaRighe(det){
-  var righe = (det || []).map(function(t){
-    var ti = (t && t.transaction_info) || {}, am = ti.transaction_amount || {};
-    if(!ti.transaction_id) return null;
-    var imp = am.value != null ? +am.value : null;
-    return { chiave: [ti.transaction_id, ti.transaction_event_code || '', am.currency_code || '', imp == null ? '' : imp.toFixed(2)].join('|'),
-      transazione_id: String(ti.transaction_id), riferimento_id: ti.paypal_reference_id || null, riferimento_tipo: ti.paypal_reference_id_type || null,
-      codice_evento: ti.transaction_event_code || null, data: String(ti.transaction_initiation_date || '').slice(0, 10) || null,
-      importo: imp, valuta: am.currency_code || null, stato: ti.transaction_status || null,
-      strumento: ti.instrument_type || null, strumento_dettaglio: ti.instrument_sub_type || null, grezzo: t, updated_at: new Date().toISOString() };
-  }).filter(Boolean);
-  if(!righe.length) return 0;
-  await sbFetch('paypal_righe', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'resolution=merge-duplicates,return=minimal' }), body: JSON.stringify(righe) });
-  return righe.length;
-}
 // Euro usciti davvero per una transazione PayPal: l'importo se è in euro (o la valuta non è nota, come nei dati
 // salvati prima dell'11/12), altrimenti gli euro della conversione di PayPal. null = non si sa ancora.
 function ppEuro(t){
@@ -40796,35 +40747,48 @@ function ppEuro(t){
   if(!v || v === 'EUR') return Math.abs(+t.importo || 0);
   return eur != null && eur !== '' ? Math.abs(+eur) : null;
 }
-async function ppCollegaAddebiti(righe){
-  var addGg = function(g, n){ var d = new Date(String(g).slice(0, 10) + 'T12:00:00'); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
-  var uscite = (righe || []).filter(function(t){ return (+t.importo || 0) < 0; });
-  if(!uscite.length) return 0;
-  var ids = uscite.map(function(t){ return t.id; });
-  var gia = await sbFetch('paypal_transazioni?id=in.(' + ids.map(encodeURIComponent).join(',') + ')&select=id,addebito_tipo,addebito_confermato') || [];
-  var fatti = {}; gia.forEach(function(r){ if(r.addebito_tipo && r.addebito_confermato) fatti[r.id] = 1; });
-  var da = uscite.reduce(function(m, t){ return !m || t.data < m ? t.data : m; }, ''), a = addGg(uscite.reduce(function(m, t){ return t.data > m ? t.data : m; }, ''), 7);
-  var banca = await sbFetch('movimenti_banca?data=gte.' + da + '&data=lte.' + a + '&importo=lt.0&descrizione=ilike.*paypal*&ignorata=eq.false&select=id,data,importo') || [];
-  var carta = await sbFetch('movimenti_carta?data=gte.' + da + '&data=lte.' + a + '&importo=not.is.null&descrizione=ilike.*paypal*&ignorata=eq.false&select=id,data,importo') || [];
-  var gruppi = {}, n = 0;
-  // 11/12: si cercano gli EURO usciti (per i pagamenti in valuta, quelli della conversione PayPal); se non si sanno, non si indovina
-  uscite.forEach(function(t){ if(fatti[t.id]) return; var e = ppEuro(t); if(e == null || !(e > 0)) return; var k = e.toFixed(2); (gruppi[k] = gruppi[k] || []).push(t); });
-  var salva = [];
-  Object.keys(gruppi).forEach(function(k){
-    var T = gruppi[k].sort(function(x, y){ return x.data < y.data ? -1 : 1; });
-    [['banca', banca.filter(function(m){ return Math.abs(Math.abs(+m.importo) - +k) < 0.005; })], ['carta', carta.filter(function(m){ return Math.abs(Math.abs(+m.importo) - +k) < 0.005; })]].some(function(par){
-      var M = par[1].sort(function(x, y){ return x.data < y.data ? -1 : 1; });
-      if(!M.length || M.length !== T.length) return false;
-      for(var i = 0; i < T.length; i++){ if(M[i].data < T[i].data || M[i].data > addGg(T[i].data, 7)) return false; }
-      T.forEach(function(t, i){ salva.push({ id: t.id, data: String(t.data).slice(0, 10), importo: +t.importo, addebito_tipo: par[0], addebito_id: String(M[i].id), addebito_confermato: true, updated_at: new Date().toISOString() }); });
-      return true;
-    });
-  });
-  if(salva.length){
-    await sbFetch('paypal_transazioni', { method: 'POST', headers: Object.assign({}, SB_H, { 'Prefer': 'resolution=merge-duplicates,return=minimal' }), body: JSON.stringify(salva) });
-    n = salva.length;
-  }
-  return n;
+/* PayPal per tutte le sezioni (11/12): una lettura leggera di paypal_transazioni (poche decine di righe),
+   tenuta 10 minuti. Serve a Fatture estere e alla sezione PayPal per riconoscere un addebito PayPal. */
+var PPX = { righe: null, t: 0, inCarica: null };
+function ppDatiCarica(forza){
+  if(PPX.inCarica) return PPX.inCarica;
+  if(!forza && PPX.righe && Date.now() - PPX.t < 10 * 60000) return Promise.resolve(PPX.righe);
+  PPX.inCarica = (async function(){
+    try{
+      var r = await sbFetchAll('paypal_transazioni?select=id,data,importo,valuta,importo_eur,banca_eur,carta_eur,controparte_nome,controparte_email,nota,addebito_tipo,addebito_id,addebito_confermato&order=data.desc');
+      PPX.righe = Array.isArray(r) ? r : (PPX.righe || []); PPX.t = Date.now();
+    }catch(e){ PPX.righe = PPX.righe || []; }
+    finally{ PPX.inCarica = null; }
+    return PPX.righe;
+  })();
+  return PPX.inCarica;
+}
+// il pagamento PayPal finanziato da questo addebito (banca o carta), se è collegato
+function ppPerAddebito(movId){
+  var k = ricMovKey(movId);
+  return (PPX.righe || []).find(function(p){ return p.addebito_confermato && p.addebito_id && p.addebito_tipo !== 'saldo' && ricMovKey(p.addebito_id) === k; }) || null;
+}
+// dominio dell'email PayPal del beneficiario = dominio del mittente della fattura (riferimento verificabile,
+// non somiglianza di nomi): «brian@mongodb.com» e «mongodb.com», «x@mail.infocert.it» e «infocert.it»
+function ppDominioBase(s){ var d = String(s || '').toLowerCase().trim().replace(/^.*@/, '').replace(/^www\./, '').replace(/[>\s].*$/, ''); var p = d.split('.').filter(Boolean); return p.length >= 2 ? p.slice(-2).join('.') : ''; }
+function ppStessoDominio(email, dominio){ var a = ppDominioBase(email), b = ppDominioBase(dominio); return !!a && a === b && !/^(gmail|googlemail|outlook|hotmail|live|yahoo|icloud|libero|virgilio|paypal)\./.test(a); }
+// Un pagamento PayPal e una fattura dalla posta sono la stessa spesa? Una sola regola, per le due direzioni.
+// · stesso importo al centesimo nella stessa valuta (dollari con dollari, euro con euro);
+// · data del pagamento da 7 giorni prima a 45 dopo la fattura (o la data «pagata il» scritta nel documento);
+// · certo se in più il dominio dell'email PayPal del beneficiario è quello del mittente della fattura.
+function ppConfrontoDoc(p, g){
+  if(!p || !g) return { ok: false };
+  var vg = g.valuta || 'EUR', vp = p.valuta || 'EUR', cg = Math.round((+g.importo || 0) * 100);
+  if(!(cg > 0)) return { ok: false };
+  var stesso = vg === vp && Math.round(Math.abs(+p.importo || 0) * 100) === cg;
+  if(!stesso && vg === 'EUR'){ var e = ppEuro(p); stesso = e != null && Math.round(e * 100) === cg; }
+  if(!stesso) return { ok: false };
+  var rif = String(g.pagata_il || g.data_doc || '').slice(0, 10), d = String(p.data || '').slice(0, 10);
+  if(!rif || !d || d < ricvPiuGiorni(rif, -7) || d > ricvPiuGiorni(rif, 45)) return { ok: false };
+  var em = p.controparte_email || p.controparteEmail, nm = p.controparte_nome || p.controparteNome;   // dal database o dall'app
+  var dom = ppStessoDominio(em, g.dominio);
+  var imp = vp === 'EUR' ? fmt(Math.abs(+p.importo || 0)) : Math.abs(+p.importo || 0).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + vp;
+  return { ok: true, certo: dom, perche: 'PayPal a ' + (nm || em || '?') + ' di ' + imp + (dom ? ' (stesso mittente)' : '') };
 }
 async function ppImpostaSaldo(movId){
   try{
@@ -43810,6 +43774,7 @@ async function feCarica(forza){
   if(!forza && FE.ts && Date.now() - FE.ts < 2 * 60000) return;
   FE.inCarica = (async function(){
     FE.righe = (await sbFetchAll('fatture_gmail?select=' + FE_COLS + '&order=ricevuto_il.desc&limit=1000')) || [];
+    try{ if(typeof ppDatiCarica === 'function') await ppDatiCarica(forza); }catch(e){}   // 11/12: addebiti PayPal → a chi
     FE.cand = {}; FE.candTutte = {};
     try{ var g = await sbFetch('ceraldi_stato_condiviso?id=eq.fatture_gmail_giro&select=data'); FE.giro = (g && g[0] && g[0].data) || null; }catch(e){ FE.giro = null; }
     FE.ts = Date.now();
@@ -43931,6 +43896,17 @@ function feCandidati(r){
     if(m.abbinata || m.ignorata || d < dal || d > al) return;
     var spiegato = feMovSpiegato(m, x.fonte);
     var eur = Math.abs(+m.importo || 0), perche = null, certo = false;
+    // 11/12: addebito PayPal → si guarda il pagamento PayPal che ha finanziato (a chi, quanto, in che valuta).
+    // Non è «già spiegato» per il solo fatto di essere PayPal: lo è solo se è già collegato a un documento.
+    var pp = typeof ppPerAddebito === 'function' ? ppPerAddebito(m.id) : null;
+    if(pp){
+      var cf = ppConfrontoDoc(pp, r);
+      if(!cf.ok) return;   // addebito PayPal di un altro pagamento
+      if(spiegato && !/paypal/i.test(spiegato)){ esclusi.push({ m: m, fonte: x.fonte, perche: spiegato }); return; }
+      out.push({ key: ricMovKey(m.id), m: m, fonte: x.fonte, conto: x.conto + ' · tramite PayPal', data: d, eur: eur, perche: cf.perche, certo: cf.certo, pp: pp,
+        dist: Math.abs(_feGiorniTra(d, rif)), cambio: val !== 'EUR' && imp > 0 ? eur / imp : null });
+      return;
+    }
     if(val === 'EUR' && cent > 0 && Math.round(eur * 100) === cent){ perche = 'stesso importo'; certo = true; }
     else if(val === 'EUR' && cent > 0 && Math.abs(Math.round(eur * 100) - cent) <= 10){ perche = 'differenza ' + fmt(Math.abs(eur - imp)); }
     else if(val !== 'EUR' && centRic > 0 && Math.round(eur * 100) === centRic){ perche = 'stessi euro della ricevuta'; certo = true; }

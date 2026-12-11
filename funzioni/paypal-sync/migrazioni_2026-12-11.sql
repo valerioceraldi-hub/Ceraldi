@@ -1,0 +1,9 @@
+-- PayPal (11/12/2026) — riepilogo delle migrazioni applicate su Supabase
+-- 1. paypal_righe_e_dati_completi: tabella paypal_righe (RLS come paypal_transazioni), colonne valuta,
+--    importo_eur, strumento, strumento_dettaglio, rif_fattura, articoli; funzione paypal_deriva(ids).
+-- 2. paypal_fondi_banca_e_collega_addebiti: colonne banca_eur, banca_rif (riga T0300 = soldi dalla banca).
+-- 3. paypal_carta_t0700_e_gemelli: colonna carta_eur (riga T0700 = soldi dalla carta),
+--    paypal_candidati_addebito(id) e paypal_collega_addebiti(ids) (unico in entrambi i sensi, o pagamenti gemelli).
+-- 4. paypal_sync_pianificatore: 'paypal-sync' ammessa in presenze_chiama_funzione.
+-- Pianificatore: cron «paypal_sync_automatico» '13 5,14 * * *' (UTC) → paypal-sync {"giorni":20}.
+-- Recupero fatto l'11/12: paypal-sync {"dal":"2026-01-01"} → 120 righe, 49 pagamenti.
