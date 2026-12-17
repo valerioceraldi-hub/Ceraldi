@@ -1483,6 +1483,12 @@ body.dark .soci-g i{filter:brightness(1.35)}
 .soci-g.oggi b{display:inline-block;min-width:24px;border-radius:8px;background:var(--text);color:var(--card)}
 .soci-g.sel{box-shadow:0 0 0 2px var(--text)}
 button.soci-g{cursor:pointer}
+.soci-g{position:relative}
+.soci-g em{position:absolute;top:-5px;right:-2px;font-style:normal;font-size:13px;line-height:1}
+.soci-av{display:flex;gap:9px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--border);font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.soci-av:first-child{border-top:0}
+.soci-av small{display:block;font-size:12.5px;color:var(--muted);margin-bottom:1px}
+.soci-av>div{flex:1;min-width:0}
 .soci-leg{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--muted);margin-top:12px}
 .soci-leg span::before{content:'';display:inline-block;width:11px;height:11px;border-radius:50%;background:rgb(var(--sc));margin-right:6px;vertical-align:-1px}
 .soci-req{border:2px solid #FF9500}
@@ -3446,7 +3452,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v85</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v86</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -36892,6 +36898,7 @@ if (typeof obPassoDati === 'function') {
    regole (chi può chiedere, chi approva, ferie che si accavallano, avvisi)
    stanno nel database: funzioni presenze_soci_*, file
    sql/2026-12-17_chiusure_soci.sql. Qui si mostra e si chiede soltanto.
+   v86: bacheca fra i due soci (sql/2026-12-17_bacheca_soci.sql), la leggono solo loro.
    Se la rotazione non è impostata (o in demo) il riquadro non compare.
    ═══════════════════════════════════════════════════════════════════ */
 const SOCI = { mese: null, d: null, sel: null, occupato: false };
@@ -36914,9 +36921,14 @@ async function _sociLeggi(dal, al) {
 function _sociCella(d, x, tag) {
   const camb = x.chi !== x.base, cls = 'soci-g ' + _sociCls(d, x.chi) + (camb ? ' cambiato' : '') + (x.g === d.oggi ? ' oggi' : '') + (SOCI.sel === x.g && tag === 'button' ? ' sel' : '');
   const chi = ME && x.chi === ME.id ? 'TU' : _sociNome(d, x.chi).slice(0, 4) + '.';
-  const voce = _sociMaiu(_sociData(x.g)) + ', ' + _sociChiude(d, x.chi) + (camb ? ', giorno cambiato' : '');
-  return `<${tag} class="${cls}" aria-label="${voce}"${tag === 'button' ? ` type="button" onclick="sociGiorno('${x.g}')"` : ''}>${tag === 'button' ? '' : `<small>${_sociGG[_sociDow(x.g)]}</small>`}<b>${parseInt(x.g.slice(8, 10))}</b><i>${chi}</i></${tag}>`;
+  const voce = _sociMaiu(_sociData(x.g)) + ', ' + _sociChiude(d, x.chi) + (camb ? ', giorno cambiato' : '') + (_sociAvvDi(d, x.g).length ? ', c\'è un messaggio' : '');
+  return `<${tag} class="${cls}" aria-label="${voce}"${tag === 'button' ? ` type="button" onclick="sociGiorno('${x.g}')"` : ''}>${tag === 'button' ? '' : `<small>${_sociGG[_sociDow(x.g)]}</small>`}<b>${parseInt(x.g.slice(8, 10))}</b><i>${chi}</i>${_sociAvvDi(d, x.g).length ? '<em aria-hidden="true">📌</em>' : ''}</${tag}>`;
 }
+// Bacheca: messaggi ancora validi, prima quelli con un giorno, poi quelli senza data
+const _sociAvv = d => d.avvisi || [];
+const _sociAvvDi = (d, g) => _sociAvv(d).filter(a => a.g === g);
+const _sociQuando = (d, g) => !g ? 'senza data' : g === d.oggi ? 'oggi' : g === aggiungiGiorni(d.oggi, 1) ? 'domani, ' + _sociData(g) : _sociData(g);
+const _sociAvvRiga = (d, a, togli) => `<div class="soci-av"><span aria-hidden="true">📌</span><div><small><b>${_sociMaiu(_sociNome(d, a.autore))}</b> · ${_sociQuando(d, a.g)}</small>${esc(a.t)}</div>${togli && a.autore === ME.id ? `<button class="btn-sm" onclick="sociTogli('${a.id}',this)">Togli</button>` : ''}</div>`;
 const _sociStasera = d => { const o = d.giorni.find(x => x.g === d.oggi); return o ? 'Stasera ' + _sociChiude(d, o.chi) : 'Chiusure soci'; };
 
 // Riquadro in prima pagina e in Turni: chi chiude stasera + i prossimi 7 giorni
@@ -36931,7 +36943,8 @@ async function sociRiquadro(id) {
     box.innerHTML = `<div class="soci-card${daRisp ? ' soci-req' : ''}" style="cursor:pointer" role="button" tabindex="0" onclick="switchPage('pg-soci')">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><div><div class="soci-tit">${_sociStasera(d)}</div>
         <div class="soci-sub">${daRisp ? `<b style="color:var(--yellow)">${esc(_sociAltro(d).nome)} aspetta una tua risposta</b>` : fer ? '🌴 ' + _sociMaiu(_sociNome(d, fer.richiedente_id)) + ' in ferie ' + _sociPeriodo(fer) : 'Chiusure di questa settimana'}</div></div><span style="color:var(--muted);font-size:20px">›</span></div>
-      <div class="soci-sett">${d.giorni.map(x => _sociCella(d, x, 'div')).join('')}</div></div>`;
+      <div class="soci-sett">${d.giorni.map(x => _sociCella(d, x, 'div')).join('')}</div>
+      ${_sociAvv(d).length ? `<div style="margin-top:10px">${_sociAvv(d).slice(0, 3).map(a => _sociAvvRiga(d, a)).join('')}${_sociAvv(d).length > 3 ? `<div class="soci-sub">${_sociAvv(d).length === 4 ? 'e un altro messaggio' : 'e altri ' + (_sociAvv(d).length - 3) + ' messaggi'}</div>` : ''}</div>` : ''}</div>`;
   } catch (e) { box.innerHTML = ''; }
 }
 
@@ -36965,13 +36978,14 @@ function sociDisegna() {
   for (let g = 1; g <= new Date(y, m, 0).getDate(); g++) { const iso = SOCI.mese + '-' + String(g).padStart(2, '0'); celle += per[iso] ? _sociCella(d, per[iso], 'button') : `<div style="text-align:center;padding:9px 0;font-size:15px;color:var(--muted)">${g}</div>`; }
   const att = d.richieste.filter(c => c.stato === 'in_attesa').sort((a, b) => (a.richiedente_id === ME.id) - (b.richiedente_id === ME.id)), ferie = d.richieste.filter(c => c.stato === 'approvata' && c.tipo === 'ferie');
   const s = SOCI.sel && per[SOCI.sel], io = _sociIo(d);
-  const dettaglio = s ? `<div class="soci-sub" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--bg);font-size:14.5px;color:var(--text)"><b>${_sociMaiu(_sociData(s.g))}: ${_sociChiude(d, s.chi)}</b>${s.chi !== s.base ? `<br>🟠 ${s.m === 'ferie' ? 'Per ferie' : 'Cambio approvato'}. Prima toccava a ${_sociNome(d, s.base, 'te')}.` : ''}</div>` : '<div class="soci-sub" style="margin-top:12px">Tocca un giorno per il dettaglio.</div>';
+  const dettaglio = s ? `<div class="soci-sub" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--bg);font-size:14.5px;color:var(--text)"><b>${_sociMaiu(_sociData(s.g))}: ${_sociChiude(d, s.chi)}</b>${s.chi !== s.base ? `<br>🟠 ${s.m === 'ferie' ? 'Per ferie' : 'Cambio approvato'}. Prima toccava a ${_sociNome(d, s.base, 'te')}.` : ''}${_sociAvvDi(d, s.g).map(a => `<br>📌 ${_sociMaiu(_sociNome(d, a.autore))}: ${esc(a.t)}`).join('')}</div>` : '<div class="soci-sub" style="margin-top:12px">Tocca un giorno per il dettaglio.</div>';
   root.innerHTML = `${att.map(c => _sociRichiesta(d, c)).join('')}
+    ${_sociAvv(d).length ? `<div class="soci-card"><div class="soci-tit" style="font-size:17px;margin-bottom:4px">Bacheca</div>${_sociAvv(d).map(a => _sociAvvRiga(d, a, true)).join('')}</div>` : ''}
     <div class="soci-card"><div class="soci-tit">${SOCI.stasera || ''}</div>
       <div style="display:flex;align-items:center;justify-content:space-between;margin:12px 0 8px"><button class="btn-sm" aria-label="Mese precedente" onclick="sociMese(-1)">◂</button><b style="font-size:15px">${_sociMaiu(_sociMesi[m - 1])} ${y}</b><button class="btn-sm" aria-label="Mese successivo" onclick="sociMese(1)">▸</button></div>
       <div class="soci-sett" style="margin-top:0">${celle}</div>${dettaglio}
-      <div class="soci-leg">${d.soci.map(x => `<span class="${_sociCls(d, x.id)}">${x.id === ME.id ? 'Tu' : esc(x.nome)}</span>`).join('')}<span class="soci-c">Giorno cambiato</span></div></div>
-    ${io ? `<button class="btn-primary" style="margin-bottom:10px" onclick="sociNuovo('cambio')">🔄 Chiedi un cambio</button><button class="btn-secondary" onclick="sociNuovo('ferie')">🌴 Chiedi ferie</button>` : '<div class="soci-sub">Puoi solo guardare: cambi e ferie li gestiscono i due soci.</div>'}
+      <div class="soci-leg">${d.soci.map(x => `<span class="${_sociCls(d, x.id)}">${x.id === ME.id ? 'Tu' : esc(x.nome)}</span>`).join('')}<span class="soci-c">Giorno cambiato</span>${_sociAvv(d).length ? '<div>📌 Messaggio</div>' : ''}</div></div>
+    ${io ? `<button class="btn-primary" style="margin-bottom:10px" onclick="sociNuovo('cambio')">🔄 Chiedi un cambio</button><button class="btn-secondary" onclick="sociNuovo('ferie')">🌴 Chiedi ferie</button><button class="btn-secondary" style="margin-top:10px" onclick="sociScrivi()">📌 Scrivi a ${esc(_sociAltro(d).nome)}</button>` : '<div class="soci-sub">Puoi solo guardare: cambi e ferie li gestiscono i due soci.</div>'}
     ${ferie.length ? `<div class="home-sec"><span class="home-sec-t">Ferie approvate</span></div>` + ferie.map(c => `<div class="soci-card" style="margin:0 0 10px"><b>🌴 ${_sociMaiu(_sociNome(d, c.richiedente_id))}</b><div class="soci-sub">${_sociMaiu(_sociPeriodo(c))}</div>${c.richiedente_id === ME.id && c.al > d.oggi ? `<button class="btn-secondary" style="margin-top:10px" onclick="sociAnnulla('${c.id}',this)">${c.dal > d.oggi ? 'Annulla queste ferie' : 'Torno prima: finiscono oggi'}</button>` : ''}</div>`).join('') : ''}
     <div class="note-small" style="margin-top:14px">Ogni mattina alle 8 ${io ? 'ricevi' : 'i due soci ricevono'} una notifica con chi chiude stasera e nei giorni dopo. Se un giorno cambia, l'avviso parte subito.</div>`;
 }
@@ -37041,6 +37055,39 @@ async function sociInvia(btn) {
   if (await _sociFai(btn, 'presenze_soci_chiedi', { p_tipo: N.tipo, p_dal: $('soci-dal').value, p_al: f ? $('soci-al').value : null, p_recupero: !f && rec && rec.value ? rec.value : null, p_nota: $('soci-nota').value.trim() || null },
     '✓ Richiesta inviata a ' + _sociAltro(N.d).nome)) { closeSheet('sh-soci'); sociApri(); }
 }
+
+// ── Bacheca: un messaggio per l'altro socio, su un giorno o senza data ──
+function sociScrivi() {
+  const d = SOCI.d; if (!d || !_sociIo(d)) return;
+  const altro = esc(_sociAltro(d).nome), scelto = SOCI.sel && SOCI.sel >= d.oggi ? SOCI.sel : d.oggi;
+  let opz = '';
+  for (let i = 0; i <= 120; i++) { const g = aggiungiGiorni(d.oggi, i); opz += `<option value="${g}"${g === scelto ? ' selected' : ''}>${_sociMaiu((i === 0 ? 'oggi, ' : i === 1 ? 'domani, ' : '') + _sociData(g))}</option>`; }
+  _sheetDinamico('sh-soci', 'Scrivi a ' + altro).innerHTML = `
+      <div class="field-lbl">Messaggio</div><textarea class="field-inp" id="soci-testo" maxlength="200" rows="3" placeholder="Scendo un po' più tardi, verso le 20"></textarea>
+      <div class="field-lbl">Per quale giorno?</div><select class="field-inp" id="soci-giorno" onchange="sociScriviNota()"><option value="">Senza data</option>${opz}</select>
+      <div class="note-small" id="soci-scrivi-nota"></div><div class="msg" id="soci-msg"></div>
+      <button class="btn-primary" style="margin-top:12px" onclick="sociPubblica(this)">Invia a ${altro}</button>`;
+  sociScriviNota(); openSheet('sh-soci');
+}
+function sociScriviNota() {
+  const d = SOCI.d, g = $('soci-giorno').value, altro = esc(_sociAltro(d).nome);
+  $('soci-scrivi-nota').innerHTML = `${altro} riceve subito la notifica. ` + (!g ? 'Il messaggio resta in bacheca finché non lo togli.' : g === d.oggi ? 'Il messaggio resta in bacheca fino a stasera.' : 'Quella mattina la notifica delle 8 lo ricorda a tutti e due; il giorno dopo sparisce da solo.') + ' Lo leggete solo voi due.';
+}
+async function sociPubblica(btn) {
+  const t = $('soci-testo').value.trim();
+  if (!t) { $('soci-msg').textContent = 'Scrivi il messaggio'; $('soci-msg').className = 'msg err show'; return; }
+  if (await _sociFai(btn, 'presenze_soci_scrivi', { p_testo: t, p_giorno: $('soci-giorno').value || null }, '✓ Inviato a ' + _sociAltro(SOCI.d).nome)) { closeSheet('sh-soci'); sociApri(); }
+}
+async function sociTogli(id, btn) {
+  if (btn && !btn.dataset.sicuro) { btn.dataset.sicuro = 1; btn.textContent = 'Confermi?'; setTimeout(() => { if (btn.isConnected && !btn.disabled) { delete btn.dataset.sicuro; btn.textContent = 'Togli'; } }, 4000); return; }
+  if (await _sociFai(btn, 'presenze_soci_togli', { p_id: id }, 'Messaggio tolto')) sociApri();
+}
+// Tornando nell'app si vede subito quello che l'altro ha scritto o chiesto nel frattempo
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !ME || ME.ruolo !== 'admin') return;
+  const p = document.querySelector('.page.on'), id = p && p.id;
+  if (id === 'pg-soci') sociApri(); else if (id === 'pg-scan') sociRiquadro('soci-home'); else if (id === 'pg-turni-resp') sociRiquadro('soci-turni');
+});
 </script>
 </body>
 </html>
