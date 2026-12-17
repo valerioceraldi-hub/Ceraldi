@@ -3426,7 +3426,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v82</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v83</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -7053,41 +7053,25 @@ function esciDemo() {
    non lavorata = pagata, malattia = giornata pagata, mai una festività
    futura rispetto ad oggi.
    ══════════════════════════════════════════════════════════════════ */
-function _costoLordoDaDati({ pres, dip, malattie, dal, al }) {
-  const oggiData = new Date();
+function _costoLordoDaDati({ pres, dip, malattie, ferie, dal, al }) {
   const pagaMap = {}, nomeMap = {};
   (dip||[]).forEach(d => { pagaMap[d.id] = parseFloat(d.paga_giornaliera)||0; nomeMap[d.id] = d.nome+(d.cognome?' '+d.cognome:''); });
-  const anni = new Set([parseInt(dal.slice(0,4)), parseInt(al.slice(0,4))]);
-  const festSet = new Set(); anni.forEach(a => Object.keys(festivitaItaliane(a)).forEach(k => festSet.add(k)));
-  const oggiStr = oggiData.getFullYear()+'-'+String(oggiData.getMonth()+1).padStart(2,'0')+'-'+String(oggiData.getDate()).padStart(2,'0');
-  const alFestivo = al < oggiStr ? al : oggiStr;
-  const festPeriodo = [...festSet].filter(dt => dt >= dal && dt <= alFestivo);
-  const malSetPerDip = {};
-  (malattie||[]).forEach(a => {
-    if (!malSetPerDip[a.dipendente_id]) malSetPerDip[a.dipendente_id] = new Set();
-    const ini = new Date((a.data_inizio>dal?a.data_inizio:dal)+'T12:00:00');
-    const _fu = typeof malUfficialeAl === 'function' ? malUfficialeAl(a) : a.data_fine; // 2.7: accorciata solo dalla rettifica
-    const fin = new Date((_fu<al?_fu:al)+'T12:00:00');
-    for (let dt = ini; dt <= fin; dt.setDate(dt.getDate()+1)) malSetPerDip[a.dipendente_id].add(_isoDate(dt));
-  });
-  const datePerDip = {};
-  (pres||[]).forEach(p => {
-    if (p.data < dal || p.data > al) return;
-    if (!datePerDip[p.dipendente_id]) datePerDip[p.dipendente_id] = new Set();
-    datePerDip[p.dipendente_id].add(p.data);
-  });
+  const festSet = _festSetTraDate(dal, al);
+  // v83: stessa funzione di Stipendi. Prima qui mancavano le ferie: ad agosto "Costo mese" risultava più basso di Stipendi.
+  const perId = (righe) => { const o = {}; (righe||[]).forEach(x => (o[x.dipendente_id] = o[x.dipendente_id] || []).push(x)); return o; };
+  const presDi = perId(pres), malDi = perId(malattie), ferieDi = perId(ferie), profDi = {};
+  (dip||[]).forEach(d => { profDi[d.id] = d; });
   const costoMap = {}, perDip = {};
   let totale = 0;
-  const ids = new Set([...Object.keys(datePerDip), ...Object.keys(malSetPerDip)]);
+  const ids = new Set([...Object.keys(presDi), ...Object.keys(malDi), ...Object.keys(ferieDi)]);
   ids.forEach(dipId => {
-    const dateSet = datePerDip[dipId] || new Set();
-    const paga = pagaMap[dipId] || 0;
-    const giorniFestivoLav = [...dateSet].filter(dt => festSet.has(dt)).length;
-    const giorniOrdinari = dateSet.size - giorniFestivoLav;
-    const giorniFestivoNonLav = festPeriodo.filter(dt => !dateSet.has(dt)).length;
-    const giorniMalattia = [...(malSetPerDip[dipId]||[])].filter(dt => !festSet.has(dt) && !dateSet.has(dt)).length; // 2.7: lavorato in malattia = pagato una volta
-    const t = giorniOrdinari*paga + giorniFestivoLav*paga*2 + giorniFestivoNonLav*paga + giorniMalattia*paga;
-    if (t > 0) { costoMap[nomeMap[dipId]||'—'] = t; perDip[dipId] = { nome: nomeMap[dipId]||'—', totale: t, giorni: dateSet.size }; totale += t; }
+    const worked = new Set((presDi[dipId]||[]).map(p => p.data)), d = profDi[dipId] || {};
+    const l = lordoPeriodo({ datePres: worked, dal, al, paga: pagaMap[dipId] || 0, festSet, riposoFisso: d.turni_riposo_fisso, assunzione: d.data_assunzione,
+      feriePeriodi: (ferieDi[dipId]||[]).map(a => ({ dal: a.data_inizio, al: a.data_fine })), malSet: _malattiaPagataSet(malDi[dipId], worked) });
+    // chi nel periodo non ha né presenze né ferie né malattia non si conta (la lettura arriva una settimana prima e dopo)
+    if (!(l.giorni || l.giorniFerie || l.giorniMalattia)) return;
+    const t = l.totale;
+    if (t > 0) { costoMap[nomeMap[dipId]||'—'] = t; perDip[dipId] = { nome: nomeMap[dipId]||'—', totale: t, giorni: l.giorni }; totale += t; }
   });
   return { costoMap, perDip, totale, pagaMap, nomeMap, festSet };
 }
@@ -7105,12 +7089,15 @@ async function _fetchTutte(mk) {
   return out;
 }
 async function _datiCostoPeriodo(dal, al) {
-  const [pres, { data: dip }, { data: malattie }] = await Promise.all([
-    _fetchTutte(() => sb.from('presenze').select('dipendente_id,data').gte('data',dal).lte('data',al).or('tipo_timbratura.neq.manuale_dip,confermata_dip.eq.true').order('id')),
-    sb.from('presenze_profili').select('id,nome,cognome,paga_giornaliera').eq('ruolo','dipendente').eq('attivo',true),
-    sb.from('presenze_assenze').select('dipendente_id,data_inizio,data_fine,rientro_il,rettifica_il').eq('tipo','malattia').in('stato',['approvata','confermata']).lte('data_inizio', al).gte('data_fine', dal),
+  // una settimana in più per lato: serve a capire se il riposo della settimana di ferie è già stato fatto
+  const dal7 = aggiungiGiorni(dal, -7), al7 = aggiungiGiorni(al, 7);
+  const [pres, { data: dip }, { data: assenze }] = await Promise.all([
+    _fetchTutte(() => sb.from('presenze').select('dipendente_id,data').gte('data',dal7).lte('data',al7).or('tipo_timbratura.neq.manuale_dip,confermata_dip.eq.true').order('id')),
+    sb.from('presenze_profili').select('id,nome,cognome,paga_giornaliera,turni_riposo_fisso,data_assunzione').eq('ruolo','dipendente').eq('attivo',true),
+    sb.from('presenze_assenze').select('tipo,dipendente_id,data_inizio,data_fine,rientro_il,rettifica_il').in('tipo',['malattia','ferie']).in('stato',['approvata','confermata']).lte('data_inizio', al7).gte('data_fine', dal7),
   ]);
-  return { pres: pres||[], dip: dip||[], malattie: malattie||[] };
+  const diTipo = t => (assenze||[]).filter(a => a.tipo === t);
+  return { pres: pres||[], dip: dip||[], malattie: diTipo('malattia'), ferie: diTipo('ferie') };
 }
 async function calcolaCostoLordoPeriodo(dal, al) {
   const d = await _datiCostoPeriodo(dal, al);
@@ -13159,7 +13146,7 @@ function stipCard(c) {
   const ferieMap = {};
   (c.feriePeriodi || []).forEach(fp => {
     const a = fp.dal > c.dal ? fp.dal : c.dal, b = fp.al < c.al ? fp.al : c.al; if (a > b) return;
-    try { Object.assign(ferieMap, classificaGiorniFerieRealeMappa(a, b, c.riposoFisso, c.festSet, c.workedSet || new Set(), c.malSet)); } catch (e) {}
+    try { Object.assign(ferieMap, classificaGiorniFerieRealeMappa(fp.dal, fp.al, c.riposoFisso, c.festSet, c.workedSet || new Set(), c.malSet)); } catch (e) {}
   });
   const pagPerGiorno = {};
   c.accs.forEach(a => { (pagPerGiorno[a.data] = pagPerGiorno[a.data] || []).push(a); });
@@ -22010,14 +21997,14 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
   const body = $('liqc-body');
   body.innerHTML = '<div class="spinner-wrap"><div class="spinner"></div></div>';
   const oggiISO = todayISO();
-  const [{ data: d }, { data: storicoPaga }, { data: presenzeTutte }, { data: accontiTutti }, { data: restituzioniTutte }, { data: liquidazTutte }, { data: assenzeFerie }, { data: turni }] = await Promise.all([
+  const [{ data: d }, { data: storicoPaga }, { data: presenzeTutte }, { data: accontiTutti }, { data: restituzioniTutte }, { data: liquidazTutte }, { data: assenze }, { data: turni }] = await Promise.all([
     sb.from('presenze_profili').select('*').eq('id', dipId).single(),
     sb.from('presenze_storico_paga').select('paga_giornaliera,data_decorrenza').eq('dipendente_id', dipId).order('data_decorrenza', { ascending: true }),
     sb.from('presenze').select('data').eq('dipendente_id', dipId),
     sb.from('presenze_acconti').select('importo,data,causale,modalita,mese_riferimento,anno_riferimento,periodo_anno_inizio,saldo_periodo').eq('dipendente_id', dipId),
     sb.from('presenze_restituzioni').select('importo,data,mese_riferimento,anno_riferimento').eq('dipendente_id', dipId),
     sb.from('presenze_liquidazioni').select('mese,anno').eq('dipendente_id', dipId),
-    sb.from('presenze_assenze').select('data_inizio,data_fine').eq('dipendente_id', dipId).in('stato', ['approvata', 'confermata']).eq('tipo', 'ferie'),
+    sb.from('presenze_assenze').select('tipo,data_inizio,data_fine,rientro_il,rettifica_il').eq('dipendente_id', dipId).in('stato', ['approvata', 'confermata']).in('tipo', ['ferie', 'malattia']),
     sb.from('presenze_turni').select('data').eq('dipendente_id', dipId).gt('data', oggiISO),
   ]);
   if (!d) { body.innerHTML = '<div class="empty"><div class="empty-txt">Dipendente non trovato</div></div>'; return; }
@@ -22030,12 +22017,17 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
   const previsti = new Set((turni || []).map(t => t.data).filter(x => x <= fineISO));
   const causaliStip = a => !a.causale || a.causale === 'stipendio' || a.causale === 'acconto_stipendio';
   const yF = +fineISO.slice(0, 4), mF = +fineISO.slice(5, 7);
+  // v83: anche ferie e malattia, come in Stipendi (prima un mese con malattia o ferie usciva più basso)
+  const feriePer = (assenze || []).filter(a => a.tipo === 'ferie').map(a => ({ dal: a.data_inizio, al: a.data_fine }));
+  const malPagate = _malattiaPagataSet((assenze || []).filter(a => a.tipo === 'malattia'), dateLav);
 
   // retribuzione di un mese fino a una data: presenze reali (fino a oggi) + giorni previsti dopo oggi
   function retribMese(cy, cm, finoISO) {
     const mk = cy + '-' + _lq_pad2(cm), dalM = mk + '-01', alM = finoISO < mk + '-' + _lq_pad2(_lq_ultimoGg(cy, cm)) ? finoISO : mk + '-' + _lq_pad2(_lq_ultimoGg(cy, cm));
-    const paga = pagaAl(alM), fest = new Set(Object.keys(festivitaItaliane(cy)));
-    const reali = [...dateLav].filter(x => x >= dalM && x <= alM && x <= oggiISO);
+    const paga = pagaAl(alM);
+    // fino a oggi: giorni veri (dopo oggi vale la stima qui sotto)
+    const L = lordoPeriodo({ datePres: dateLav, dal: dalM, al: alM < oggiISO ? alM : oggiISO, paga, festSet: _festSetTraDate(dalM, alM), feriePeriodi: feriePer,
+      riposoFisso: d.turni_riposo_fisso, malSet: malPagate, assunzione: d.data_assunzione });
     let futuri = 0, nota = '';
     if (alM > oggiISO) {
       const daQui = oggiISO >= dalM ? _lq_isoAdd(oggiISO, 1) : dalM;
@@ -22043,12 +22035,10 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
       const ggRest = Math.max(0, Math.round((new Date(alM + 'T12:00:00') - new Date(daQui + 'T12:00:00')) / 864e5) + 1);
       futuri = tur || Math.round(26 * ggRest / _lq_ultimoGg(cy, cm)); nota = tur ? 'turni già previsti' : 'stima 26 giorni al mese';
     }
-    const festLav = reali.filter(x => fest.has(x)).length;
-    const festNonLav = [...fest].filter(x => x >= dalM && x <= (alM < oggiISO ? alM : oggiISO) && !dateLav.has(x)).length;
-    const lordo = (reali.length - festLav) * paga + festLav * paga * 2 + festNonLav * paga + futuri * paga;
+    const lordo = L.totale + futuri * paga;
     const acc = (accontiTutti || []).filter(a => causaliStip(a) && ((a.mese_riferimento && a.anno_riferimento) ? (a.mese_riferimento === cm && a.anno_riferimento === cy) : (a.data >= dalM && a.data <= mk + '-31'))).reduce((s, a) => s + (parseFloat(a.importo) || 0), 0);
     const rest = (restituzioniTutte || []).filter(r => (r.mese_riferimento && r.anno_riferimento) ? (r.mese_riferimento === cm && r.anno_riferimento === cy) : (r.data >= dalM && r.data <= mk + '-31')).reduce((s, r) => s + (parseFloat(r.importo) || 0), 0);
-    return { mk, label: _lq_meseIt(cy, cm), paga, giorni: reali.length, festLav, festNonLav, futuri, nota, lordo, acc, rest, netto: lordo - acc + rest };
+    return { mk, label: _lq_meseIt(cy, cm), paga, giorni: L.giorni, festLav: L.giorniFestivoLav, festNonLav: L.giorniFestivoNonLav, ferie: L.giorniFerie, mal: L.giorniMalattia, futuri, nota, lordo, acc, rest, netto: lordo - acc + rest };
   }
   const liquidati = new Set((liquidazTutte || []).map(l => l.mese + '-' + l.anno));
   // ── stipendio: ogni mese non liquidato dall'assunzione (o dal primo dato) al mese di fine ──
@@ -22061,7 +22051,7 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
     while (cy < yF || (cy === yF && cm <= mF)) {
       if (!liquidati.has(cm + '-' + cy)) {
         const r = retribMese(cy, cm, fineISO);
-        if (r.giorni || r.futuri || r.acc || r.rest) { if (Math.abs(r.netto) > 0.005) mesiStip.push(r); }
+        if (r.giorni || r.ferie || r.mal || r.futuri || r.acc || r.rest) { if (Math.abs(r.netto) > 0.005) mesiStip.push(r); }
       }
       cm++; if (cm > 12) { cm = 1; cy++; }
     }
@@ -22075,10 +22065,8 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
 
   // ── ferie non godute alla data di fine (ferie godute fino a quel giorno) ──
   const cicloIso = _cicloFerieInizioISO(new Date(fineISO + 'T12:00:00'));
-  const goduteFerie = (assenzeFerie || []).filter(a => (!cicloIso || a.data_fine >= cicloIso) && a.data_inizio <= fineISO).reduce((s, a) => {
-    const di = cicloIso && a.data_inizio < cicloIso ? cicloIso : a.data_inizio, df = a.data_fine > fineISO ? fineISO : a.data_fine;
-    return s + Math.max(0, Math.round((new Date(df) - new Date(di)) / 864e5) + 1);
-  }, 0);
+  // v83: stessi giorni che Stipendi paga come ferie (senza riposi e festività), non i giorni di calendario
+  const goduteFerie = sommaGiorniFerieGoduti(feriePer, cicloIso || '2000-01-01', fineISO, d.turni_riposo_fisso, _festSetTraDate(cicloIso || fineISO, fineISO), dateLav, malPagate);
   const ferieCalc = calcolaFerieMaturate(d.data_assunzione, d.ferie_annuali || 26, goduteFerie, d.ferie_godute_extra, fineISO);
   const ferieValore = Math.max(0, ferieCalc.residue) * pagaFine;
 
@@ -22110,7 +22098,7 @@ async function apriLiquidazioneCompleta(dipIdArg, dataFineArg) {
     ${d.data_assunzione ? `<div style="font-size:13px;padding:3px 0">Assunto il <b>${_lq_dIt(d.data_assunzione)}</b> · fine <b>${_lq_dIt(fineISO)}</b></div><div style="font-size:13px;padding:3px 0">Anzianità: <b>${_lq_anzianita(d.data_assunzione, fineISO).txt}</b></div>` : ''}
     <div style="font-size:13px;padding:3px 0">Paga giornaliera alla data: <b>${_lq_e2(pagaFine)}</b>${(storicoPaga || []).length ? ` · ${(storicoPaga || []).length} variazioni registrate` : ''}</div>`);
   h += card(`${sez('💰', 'Stipendio non ancora pagato')}
-    ${mesiStip.length ? mesiStip.map(r => riga(r.label.charAt(0).toUpperCase() + r.label.slice(1), r.netto) + come(`${r.giorni} giorni lavorati${r.festLav ? ' (di cui ' + r.festLav + (r.festLav === 1 ? ' festivo, pagato doppio)' : ' festivi, pagati doppi)') : ''}${r.festNonLav ? ' + ' + r.festNonLav + ' festività non lavorate' : ''}${r.futuri ? ' + ' + r.futuri + ' giorni fino alla fine (' + r.nota + ')' : ''} × ${_lq_e2(r.paga)} = ${_lq_e2(r.lordo)}${r.acc ? ' − già pagato ' + _lq_e2(r.acc) : ''}${r.rest ? ' + restituito ' + _lq_e2(r.rest) : ''}`)).join('') : come('Nessun mese da pagare: tutti liquidati.')}
+    ${mesiStip.length ? mesiStip.map(r => riga(r.label.charAt(0).toUpperCase() + r.label.slice(1), r.netto) + come(`${r.giorni} giorni lavorati${r.festLav ? ' (di cui ' + r.festLav + (r.festLav === 1 ? ' festivo, pagato doppio)' : ' festivi, pagati doppi)') : ''}${r.festNonLav ? ' + ' + r.festNonLav + ' festività non lavorate' : ''}${r.ferie ? ' + ' + r.ferie + ' di ferie' : ''}${r.mal ? ' + ' + r.mal + ' di malattia' : ''}${r.futuri ? ' + ' + r.futuri + ' giorni fino alla fine (' + r.nota + ')' : ''} × ${_lq_e2(r.paga)} = ${_lq_e2(r.lordo)}${r.acc ? ' − già pagato ' + _lq_e2(r.acc) : ''}${r.rest ? ' + restituito ' + _lq_e2(r.rest) : ''}`)).join('') : come('Nessun mese da pagare: tutti liquidati.')}
     ${mesiStip.length > 1 ? riga('Totale stipendio', stipendioTot, { border: true, b: true }) : ''}`);
   const r13 = (lbl, M) => riga(lbl, M.residuo) + come(`${M.ratei} ratei maturati = ${_lq_e2(M.importo)}${M.haArretrato ? ' (compreso il periodo precedente non pagato)' : ''}${M.importo - M.residuo > 0.01 ? ' − già pagato ' + _lq_e2(M.importo - M.residuo) : ''}`);
   h += card(`${sez('🎄☀️', 'Mensilità aggiuntive')}
@@ -22159,7 +22147,7 @@ function esportaLiquidazioneCompleta() {
     + (d.motivo_fine_rapporto ? '<div class="campo"><b>Motivo:</b> ' + esc(d.motivo_fine_rapporto) + '</div>' : '')
     + '<div class="campo"><b>Paga giornaliera alla data:</b> ' + _lq_e2(c.pagaFine) + '</div>';
   corpo += '<h2>1. Stipendio non ancora pagato</h2>' + (c.mesiStip.length ? tab(['Mese', 'Giorni', 'Paga', 'Spettante', 'Già pagato', 'Da pagare'],
-    c.mesiStip.map(r => tr([r.label + (r.futuri ? ' (' + r.futuri + ' gg stimati)' : ''), String(r.giorni + r.futuri + r.festNonLav), r.paga, r.lordo, r.acc - r.rest, r.netto])).concat([tr(['Totale', '', '', '', '', c.stipendioTot], true)])) : '<p>Nessun mese da pagare.</p>');
+    c.mesiStip.map(r => tr([r.label + (r.futuri ? ' (' + r.futuri + ' gg stimati)' : ''), String(r.giorni + r.festLav + r.futuri + r.festNonLav + r.ferie + r.mal), r.paga, r.lordo, r.acc - r.rest, r.netto])).concat([tr(['Totale', '', '', '', '', c.stipendioTot], true)])) : '<p>Nessun mese da pagare.</p>');
   const m13 = (lbl, M) => tr([lbl, M.ratei + ' ratei', M.importo, M.importo - M.residuo, M.residuo]);
   corpo += '<h2>2. Mensilità aggiuntive (importi netti)</h2>' + tab(['Voce', 'Maturato', 'Importo', 'Già pagato', 'Da pagare'], [m13('13ª mensilità', c.mat13), m13('14ª mensilità', c.mat14)]);
   corpo += '<h2>3. Ferie non godute</h2>' + tab(['Maturate', 'Godute', 'Residue', 'Paga', 'Da pagare'], [tr([String(c.ferieCalc.maturate).replace('.', ','), String(c.ferieCalc.godute).replace('.', ','), String(c.ferieCalc.residue).replace('.', ','), c.pagaFine, c.ferieValore])]);
@@ -22267,7 +22255,7 @@ async function _pdfProspettoFineRapporto(c) {
 
   titolo('1. Stipendio non ancora pagato');
   if (c.mesiStip.length) tabella(['Mese', 'Giorni', 'Paga', 'Spettante', 'Già pagato', 'Da pagare'],
-    c.mesiStip.map(r => [r.label + (r.futuri ? ' (' + r.futuri + ' gg stimati)' : ''), String(r.giorni + r.futuri + r.festNonLav), e(r.paga), e(r.lordo), e(r.acc - r.rest), e(r.netto)])
+    c.mesiStip.map(r => [r.label + (r.futuri ? ' (' + r.futuri + ' gg stimati)' : ''), String(r.giorni + r.festLav + r.futuri + r.festNonLav + r.ferie + r.mal), e(r.paga), e(r.lordo), e(r.acc - r.rest), e(r.netto)])
       .concat([{ celle: ['Totale', '', '', '', '', e(c.stipendioTot)], b: true }]), [2.2, 1, 1.3, 1.5, 1.5, 1.5], { dx: [0, 1, 1, 1, 1, 1] });
   else scrivi('Nessun mese da pagare.', { s: 10, dopo: 4 });
 
@@ -22317,7 +22305,7 @@ async function esportaStoricoDipendente() {
     sb.from('presenze').select('data,tipo_timbratura,confermata_dip').eq('dipendente_id', dipId).order('data'),
     sb.from('presenze_acconti').select('data,importo,causale,modalita,note,letto_dip,periodo_anno_inizio,saldo_periodo,mese_riferimento,anno_riferimento').eq('dipendente_id', dipId).order('data'),
     sb.from('presenze_restituzioni').select('data,importo,modalita,note,mese_riferimento,anno_riferimento').eq('dipendente_id', dipId).order('data'),
-    sb.from('presenze_assenze').select('id,tipo,data_inizio,data_fine,stato').eq('dipendente_id', dipId).order('data_inizio'),
+    sb.from('presenze_assenze').select('id,tipo,data_inizio,data_fine,stato,rientro_il,rettifica_il').eq('dipendente_id', dipId).order('data_inizio'),
     sb.from('presenze_liquidazioni').select('mese,anno,importo_netto,bonifico,contanti,causale,confermata_dip,confermata_il,creato_il').eq('dipendente_id', dipId).order('anno').order('mese'),
     sb.from('presenze_storico_paga').select('paga_giornaliera,data_decorrenza,note').eq('dipendente_id', dipId).order('data_decorrenza'),
     // FIX 28/08 (richiesto da Valerio: "tutta la vita lavorativa, ogni cosa
@@ -22462,6 +22450,13 @@ async function esportaStoricoDipendente() {
     }
     return righe.reduce((s,a)=> s + (Math.round((new Date(a.data_fine)-new Date(a.data_inizio))/86400000)+1), 0);
   };
+  // v83: spettante di un mese con la stessa funzione di Stipendi (prima solo giorni × paga: i mesi con ferie, malattia o festività non tornavano mai)
+  const _assOk = (assenze||[]).filter(a => a.stato==='approvata'||a.stato==='confermata');
+  const _feriePerStorico = _assOk.filter(a => a.tipo==='ferie').map(a => ({ dal: a.data_inizio, al: a.data_fine }));
+  const _malPagStorico = _malattiaPagataSet(_assOk.filter(a => a.tipo==='malattia'), _workedSetStorico);
+  const spettanteMese = (k, paga) => { const al = k+'-'+String(new Date(parseInt(k.slice(0,4)), parseInt(k.slice(5,7)), 0).getDate()).padStart(2,'0');
+    return num(lordoPeriodo({ datePres: _workedSetStorico, dal: k+'-01', al, paga, festSet: _festSetTraDate(k, k), feriePeriodi: _feriePerStorico, riposoFisso: d.turni_riposo_fisso, malSet: _malPagStorico, assunzione: d.data_assunzione }).totale); };
+  const ferieGoduteOggi = sommaGiorniFerieGoduti(_feriePerStorico, '2000-01-01', todayISO(), d.turni_riposo_fisso, _festSetStorico, _workedSetStorico, _setGiorniDaPeriodi(_assOk.filter(a => a.tipo==='malattia')));
   // FIX (segnalato): "Totale liquidato" prendeva SOLO le liquidazioni
   // mensili (presenze_liquidazioni), lasciando fuori gli acconti causale
   // stipendio/acconto_stipendio — che sono anch'essi soldi di stipendio
@@ -22493,7 +22488,7 @@ async function esportaStoricoDipendente() {
     setCell(ws1, XLSX.utils.encode_cell({r:riga+1,c:c0}), valore, typeof valore==='number' ? {...sKpiValore, numFmt: Number.isInteger(valore)?'0':'#,##0.00 "€"'} : sKpiValore);
   };
   kpi('GIORNI LAVORATI (da sempre)', giorniLavorati, r1, 0);
-  kpi('GIORNI DI FERIE GODUTI', giorniAssenza('ferie'), r1, 1);
+  kpi('GIORNI DI FERIE GODUTI', ferieGoduteOggi, r1, 1);
   kpi('GIORNI DI MALATTIA', giorniAssenza('malattia'), r1, 3);
   kpi('STIPENDIO ORDINARIO TOTALE (liquidazioni + acconti)', totStipendioOrdinario, r1+3, 0);
   kpi('13ª/14ª MENSILITÀ EROGATE', tot1314, r1+3, 1);
@@ -22531,7 +22526,7 @@ async function esportaStoricoDipendente() {
   /* ══════════════════════ FOGLIO 3 — PRESENZE PER MESE ══════════════════════ */
   const perMese = {};
   (presenze||[]).forEach(p => { const k = p.data.slice(0,7); (perMese[k] = perMese[k] || new Set()).add(p.data); });
-  const headerPresMese = ['Mese','Anno','Giorni lavorati','Paga giornaliera nel periodo','Lordo teorico del mese','Progressivo giorni','Progressivo lordo'];
+  const headerPresMese = ['Mese','Anno','Giorni lavorati','Paga giornaliera nel periodo','Spettante del mese (con festività, ferie e malattia)','Progressivo giorni','Progressivo lordo'];
   const ws2 = {}; let r2 = 0;
   ws2['!cols'] = [{wch:14},{wch:8},{wch:16},{wch:20},{wch:20},{wch:18},{wch:18}];
   ws2['!merges'] = [{s:{r:0,c:0},e:{r:0,c:6}}];
@@ -22544,7 +22539,7 @@ async function esportaStoricoDipendente() {
     const gg = perMese[k].size;
     const aa = parseInt(k.slice(0,4)), mm = parseInt(k.slice(5,7));
     const pagaM = (storicoPaga && storicoPaga.length) ? (_pagaApplicabile(storicoPaga, k+'-28') ?? num(d.paga_giornaliera)) : num(d.paga_giornaliera);
-    const lordo = num(gg * pagaM);
+    const lordo = spettanteMese(k, pagaM);
     totGg += gg; totLordo = num(totLordo + lordo);
     const st = altM ? sValoreAlt : sValore, sn = altM ? sNumAlt : sNum;
     setCell(ws2, XLSX.utils.encode_cell({r:r2,c:0}), MESI[mm-1].toUpperCase(), st);
@@ -22588,22 +22583,24 @@ async function esportaStoricoDipendente() {
   ws2b['!merges'] = [{s:{r:0,c:0},e:{r:0,c:7}}];
   setCell(ws2b,'A1','RICONCILIAZIONE MENSILE — CONTROLLO DI INTEGRITÀ', sTitolo); for(let cc=1;cc<8;cc++) setCell(ws2b,XLSX.utils.encode_cell({r:0,c:cc}),'',sTitolo);
   r2b = 1;
-  setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:0}),'Per ogni mese: lordo teorico dalle presenze, confrontato con TUTTO ciò che è stato versato per quella competenza (acconti stipendio + liquidazione finale, sommati insieme). "OK" quando il conto torna.', sNota);
+  setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:0}),'Per ogni mese: quanto spetta (presenze, festività, ferie e malattia, come in Stipendi), confrontato con TUTTO ciò che è stato versato per quella competenza (acconti stipendio + liquidazione finale, sommati insieme). "OK" quando il conto torna.', sNota);
   for(let cc=1;cc<8;cc++) setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:cc}),'',sNota);
   r2b++;
-  ['Mese','Giorni lavorati','Lordo teorico (giorni×paga)','Versato in acconti stipendio','Versato in liquidazione','Totale versato','Esito','Dettaglio'].forEach((h,i)=>setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:i}),h,sHeaderTab));
+  ['Mese','Giorni lavorati','Spettante del mese','Versato in acconti stipendio','Versato in liquidazione','Totale versato (meno restituzioni)','Esito','Dettaglio'].forEach((h,i)=>setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:i}),h,sHeaderTab));
   r2b++;
   let altR = false;
   Array.from(mesiRiconc).sort().forEach(k => {
     const aa = parseInt(k.slice(0,4)), mm = parseInt(k.slice(5,7));
     const gg = perMese[k] ? perMese[k].size : 0;
     const pagaM = (storicoPaga && storicoPaga.length) ? (_pagaApplicabile(storicoPaga, k+'-28') ?? num(d.paga_giornaliera)) : num(d.paga_giornaliera);
-    const lordoM = num(gg * pagaM);
+    const lordoM = spettanteMese(k, pagaM);
     const accM = accontiReali.filter(a=>causaleStipendio(a.causale) && (
         (a.mese_riferimento && a.anno_riferimento) ? (a.mese_riferimento===mm && a.anno_riferimento===aa) : (a.data.slice(0,7)===k)
       )).reduce((s,a)=>s+num(a.importo),0);
     const liqM = (liquidazioni||[]).filter(l=>l.mese===mm && l.anno===aa).reduce((s,l)=>s+num(l.importo_netto),0);
-    const totVersato = num(accM + liqM);
+    // v83: i soldi ridati dal dipendente si tolgono dal versato di quel mese
+    const restM = (restituzioni||[]).filter(r => (r.mese_riferimento && r.anno_riferimento) ? (r.mese_riferimento===mm && r.anno_riferimento===aa) : (r.data.slice(0,7)===k)).reduce((s,r)=>s+num(r.importo),0);
+    const totVersato = num(accM + liqM - restM);
     const diff = num(totVersato - lordoM);
     const esito = Math.abs(diff) < 1 ? 'OK — combacia' : (diff < 0 ? 'residuo aperto € '+Math.abs(diff).toFixed(2) : 'versato in più € '+diff.toFixed(2));
     const st = altR?sValoreAlt:sValore, sn = altR?sNumAlt:sNum;
@@ -22617,7 +22614,7 @@ async function esportaStoricoDipendente() {
     setCell(ws2b, XLSX.utils.encode_cell({r:r2b,c:7}), esito, st);
     altR = !altR; r2b++;
   });
-  setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:0}),'Nota: il lordo teorico è giorni × paga giornaliera e non include eventuali festività non lavorate pagate comunque — piccoli scostamenti dovuti a quello sono normali, non un errore.', sNota);
+  setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:0}),'Nota: lo spettante usa lo stesso calcolo della scheda Stipendi. Il mese in corso resta aperto finché non viene liquidato.', sNota);
   for(let cc=1;cc<8;cc++) setCell(ws2b,XLSX.utils.encode_cell({r:r2b,c:cc}),'',sNota);
   ws2b['!ref'] = rangeAddr(0,0,r2b+1,7);
   ws2b['!freeze'] = { xSplit:0, ySplit:3 };
@@ -23668,13 +23665,10 @@ async function toggleAccontoFerie() {
   if (!attivo || !_accontoDipId) return;
   $('acc-ferie-residuo').textContent = 'Calcolo del residuo...';
   const { data: p } = await sb.from('presenze_profili')
-    .select('ferie_annuali,data_assunzione,ferie_godute_extra,paga_giornaliera').eq('id',_accontoDipId).single();
-  const { data: assenzeFerie } = await sb.from('presenze_assenze')
-    .select('data_inizio,data_fine').eq('dipendente_id',_accontoDipId).in('stato',['approvata','confermata']).eq('tipo','ferie');
-  const cicloFerieIso = _cicloFerieInizioISO();
-  let godute = 0;
-  (assenzeFerie||[]).filter(a => !cicloFerieIso || a.data_inizio >= cicloFerieIso)
-    .forEach(a => { godute += Math.round((new Date(a.data_fine)-new Date(a.data_inizio))/86400000)+1; });
+    .select('ferie_annuali,data_assunzione,ferie_godute_extra,paga_giornaliera,turni_riposo_fisso').eq('id',_accontoDipId).single();
+  let godute; // v83: stesso conteggio di Stipendi
+  try { godute = await ferieGoduteAdOggi(_accontoDipId, p?.turni_riposo_fisso); }
+  catch (e) { _accFerieResiduo = 0; $('acc-ferie-residuo').textContent = 'Residuo non disponibile: controlla la connessione e riapri.'; return; }
   const calc = calcolaFerieMaturate(p?.data_assunzione, p?.ferie_annuali||26, godute, p?.ferie_godute_extra);
   _accFerieResiduo = calc.residue;
   _accFeriePagaGiornaliera = parseFloat(p?.paga_giornaliera) || 0;
@@ -25003,6 +24997,11 @@ async function caricaStipendi() {
   const _ultimoGg = new Date(parseInt(y), parseInt(m), 0).getDate();
   const dal = y+'-'+m+'-01';
   const al  = y+'-'+m+'-'+String(_ultimoGg).padStart(2,'0');
+  // v83: ferie e malattie si leggono per SOVRAPPOSIZIONE, non "tutte dentro l'anno": quelle a cavallo di Capodanno sparivano,
+  // e da gennaio sparivano dal residuo anche le ferie godute da settembre a dicembre.
+  const finoAssenze = y+'-12-31' > todayISO() ? y+'-12-31' : todayISO();
+  const finoMalLav = aggiungiGiorni(al, 14); // presenze durante la malattia: segnalate solo fino a due settimane dopo il mese
+  const finoPresenze = finoMalLav > todayISO() ? finoMalLav : todayISO(); // il residuo ferie è "ad oggi" anche guardando un mese passato
   const wrap = $('stipendi-list');
   wrap.innerHTML = '<div class="spinner-wrap"><div class="spinner"></div></div>';
 
@@ -25041,14 +25040,14 @@ async function caricaStipendi() {
     DB.safe(() => sb.from('presenze_restituzioni').select('id,dipendente_id,importo,data,note,mese_riferimento,anno_riferimento'), null),
     sb.from('presenze_assenze').select('dipendente_id,data_inizio,data_fine,tipo')
       .eq('tipo','ferie').in('stato',['approvata','confermata'])
-      .gte('data_inizio', y+'-01-01').lte('data_fine', y+'-12-31'),
+      .lte('data_inizio', finoAssenze).gte('data_fine', (parseInt(y)-1)+'-01-01'),
     // FIX 29/08 (indicato da Valerio): servono anche le MALATTIE — un giorno
     // di malattia non è il riposo settimanale, e senza questo dato la
     // classificazione delle ferie lo scambiava per tale, consumando un
     // giorno di ferie in più al dipendente.
     DB.safe(() => sb.from('presenze_assenze').select('id,dipendente_id,data_inizio,data_fine,tipo,rientro_il,rettifica_il,rettifica_protocollo')
       .eq('tipo','malattia').in('stato',['approvata','confermata'])
-      .gte('data_inizio', (parseInt(y)-1)+'-01-01').lte('data_fine', y+'-12-31'), null),
+      .lte('data_inizio', finoAssenze).gte('data_fine', (parseInt(y)-1)+'-01-01'), null),
     sb.from('presenze_liquidazioni').select('dipendente_id,mese,anno')
       .or(`anno.lt.${parseInt(y)},and(anno.eq.${parseInt(y)},mese.lte.${parseInt(m)})`),
     // Presenze dei 12 mesi precedenti (esclusi dal mese in corso): servono
@@ -25066,7 +25065,7 @@ async function caricaStipendi() {
     // eccedenti sparivano senza errore, falsando arretrato e ferie/riposi.
     // Ora si leggono a blocchi da 1.000 finché non arrivano tutte.
     _ricTutte(() => sb.from('presenze').select('dipendente_id,data')
-      .lt('data', new Date(new Date(al+'T00:00:00').getTime()+14*86400000).toISOString().split('T')[0])
+      .lte('data', finoPresenze)
       .gte('data', new Date(parseInt(y), parseInt(m)-13, 1).toISOString().split('T')[0])
       .order('data').order('dipendente_id')).then(data => ({ data }), () => ({ data: null })),
     // Cedolini (buste paga) già caricati per questo mese/anno — servono
@@ -25179,7 +25178,7 @@ async function caricaStipendi() {
   // Serve anche l'anno precedente: l'arretrato può risalire a dicembre
   // dell'anno scorso se si sta guardando gennaio/febbraio
   const festSetAnnoPrec = new Set(Object.keys(festivitaItaliane(parseInt(y)-1)));
-  const festSetDueAnni = new Set([...festSetAnno, ...festSetAnnoPrec]);
+  const festSetDueAnni = new Set([...festSetAnno, ...festSetAnnoPrec, ...Object.keys(festivitaItaliane(parseInt(y)+1))]); // v83: anche l'anno dopo (ferie a cavallo di Capodanno)
 
   // Giorni EFFETTIVAMENTE lavorati per ciascun dipendente (mese in corso +
   // finestra estesa di presenzePrecedenti) — serve SOLO a capire, settimana
@@ -25207,7 +25206,7 @@ async function caricaStipendi() {
       const _iso = _isoDate(d);
       // 2.7: presente in app durante la malattia certificata (senza rettifica):
       // nei conti interni vale come giorno lavorato, pagato una volta sola
-      if (workedSetPerDip[a.dipendente_id] && workedSetPerDip[a.dipendente_id].has(_iso)) {
+      if (_iso <= finoMalLav && workedSetPerDip[a.dipendente_id] && workedSetPerDip[a.dipendente_id].has(_iso)) {
         const x = malLavPerDip[a.dipendente_id] = malLavPerDip[a.dipendente_id] || { giorni: new Set(), ids: [] };
         x.giorni.add(_iso); if (!x.ids.includes(a.id)) x.ids.push(a.id);
         continue;
@@ -25216,7 +25215,7 @@ async function caricaStipendi() {
     }
   });
   (ferieAnno||[]).forEach(a => {
-    const cls = classificaGiorniFerieReale(a.data_inizio, a.data_fine, riposoFissoMap[a.dipendente_id], festSetAnno, workedSetPerDip[a.dipendente_id] || new Set(), malSetPerDip[a.dipendente_id]);
+    const cls = classificaGiorniFerieReale(a.data_inizio, a.data_fine, riposoFissoMap[a.dipendente_id], festSetDueAnni, workedSetPerDip[a.dipendente_id] || new Set(), malSetPerDip[a.dipendente_id]);
     ferieGodute[a.dipendente_id] = (ferieGodute[a.dipendente_id]||0) + cls.goduti;
     if (!feriePeriodi[a.dipendente_id]) feriePeriodi[a.dipendente_id] = [];
     feriePeriodi[a.dipendente_id].push({ dal: a.data_inizio, al: a.data_fine, gg: cls.goduti });
@@ -25253,29 +25252,7 @@ async function caricaStipendi() {
   // sotto, vicino a calcolaFerieMaturate — così anche l'export Excel usa
   // esattamente lo STESSO codice della schermata, senza copie divergenti.)
 
-  function calcolaLordoPeriodo(datePresSet, dalPeriodo, alPeriodo, paga, festSet, feriePeriodiDip, riposoFisso, workedSet, malSetDip) {
-    const giorni = datePresSet.size;
-    const giorniFestivoLav = [...datePresSet].filter(dt => festSet.has(dt)).length;
-    const giorniOrdinari = giorni - giorniFestivoLav;
-    const festPeriodo = [...festSet].filter(dt => dt >= dalPeriodo && dt <= alPeriodo);
-    const giorniFestivoNonLav = festPeriodo.filter(dt => !datePresSet.has(dt)).length;
-    // Ferie godute nel periodo, PAGATE come giornata normale (Art. 2109 c.c.:
-    // durante le ferie spetta la normale retribuzione). Non consumano né
-    // pagano un giorno di ferie il riposo settimanale (mai retribuito a sé,
-    // già "dentro" il divisore 26/anno usato per la paga) e le festività che
-    // vi cadono (già pagate a parte sopra, in giorniFestivoNonLav — evita un
-    // doppio pagamento dello stesso giorno).
-    const giorniFerie = sommaGiorniFerieGoduti(feriePeriodiDip, dalPeriodo, alPeriodo, riposoFisso, festSet, workedSet);
-    // Malattia nel periodo, PAGATA come giornata normale — su richiesta
-    // esplicita di Valerio (decisione sua, non un default CCNL: normalmente
-    // la malattia è in parte a carico INPS/carenza, ma qui la vuole trattata
-    // come un giorno di paga pieno, sempre, ovunque il lordo venga calcolato).
-    // Esclusi i giorni che sono anche festività (già pagati sopra in
-    // giorniFestivoNonLav) per non pagarli due volte.
-    const giorniMalattia = malSetDip ? [...malSetDip].filter(dt => dt >= dalPeriodo && dt <= alPeriodo && !festSet.has(dt)).length : 0;
-    const totale = giorniOrdinari*paga + giorniFestivoLav*paga*2 + giorniFestivoNonLav*paga + giorniFerie*paga + giorniMalattia*paga;
-    return { giorni, giorniOrdinari, giorniFestivoLav, giorniFestivoNonLav, giorniFerie, giorniMalattia, totale };
-  }
+  // v83: il lordo di un periodo è ora nella funzione comune lordoPeriodo().
 
   // Ricostruisce, mese per mese, quanto spetta ancora al dipendente sui
   // mesi PRECEDENTI a quello in corso e mai liquidati — fino a 12 mesi
@@ -25308,11 +25285,9 @@ async function caricaStipendi() {
           .reduce((s,r)=>s+parseFloat(r.importo),0);
         if (dateMese.size > 0 || accMese > 0 || restMese > 0) {
           // Ferie godute in quel mese arretrato — stessa logica del mese
-          // corrente (vedi sopra). NB: feriePeriodi è popolato solo per
-          // l'anno "y" in visualizzazione: un arretrato che risale a
-          // dicembre dell'anno PRIMA di "y" non troverà qui le sue ferie
-          // (limite noto, da estendere se serve davvero).
-          const lordo = calcolaLordoPeriodo(dateMese, dalMese, alMese, paga, festSetDueAnni, feriePeriodi[dipId], riposoFissoMap[dipId], workedSetPerDip[dipId], malSetPerDip[dipId]);
+          // corrente (vedi sopra), anche per i mesi dell'anno prima.
+          const lordo = lordoPeriodo({ datePres: dateMese, dal: dalMese, al: alMese, paga, festSet: festSetDueAnni, feriePeriodi: feriePeriodi[dipId],
+            riposoFisso: riposoFissoMap[dipId], workedSet: workedSetPerDip[dipId], malSet: malSetPerDip[dipId], assunzione: dataAssunzione });
           const nettoMese = lordo.totale - accMese + restMese;
           if (Math.abs(nettoMese) > 0.005) {
             const meseLbl = new Date(cy, cm-1, 1).toLocaleDateString('it-IT',{month:'long',year:'numeric'});
@@ -25353,7 +25328,8 @@ async function caricaStipendi() {
     // comunque 1 giornata per CCNL, anche se il dipendente era semplicemente
     // di riposo — non va MAI persa, altrimenti sparirebbe dal conteggio dei
     // giorni pagati come se quel giorno non esistesse.
-    const giorniFestivoNonLav = festMese.filter(dt => !datePres.has(dt)).length;
+    const festMeseDip = festMese.filter(dt => !d.data_assunzione || dt >= d.data_assunzione); // v83: non quelle prima dell'assunzione
+    const giorniFestivoNonLav = festMeseDip.filter(dt => !datePres.has(dt)).length;
     const paga   = parseFloat(d.paga_giornaliera) || 0;
     const totaleOrdinario = giorniOrdinari * paga;
     const totaleFestivoLav = giorniFestivoLav * paga * 2;
@@ -25367,7 +25343,7 @@ async function caricaStipendi() {
     // esplicita): prima le ferie non contribuivano in alcun modo al
     // "Totale lordo"/"Da pagare" del mese, restando solo un contatore
     // separato di residuo, come se non fossero giorni retribuiti.
-    const giorniFerie = sommaGiorniFerieGoduti(feriePeriodi[d.id], dal, al, riposoFissoMap[d.id], festSetAnno, workedSetPerDip[d.id], malSetPerDip[d.id]);
+    const giorniFerie = sommaGiorniFerieGoduti(feriePeriodi[d.id], dal, al, riposoFissoMap[d.id], festSetDueAnni, workedSetPerDip[d.id], malSetPerDip[d.id]);
     const totaleFerie = giorniFerie * paga;
     // CAMBIO RICHIESTO DA VALERIO (decisione sua, non un default CCNL): la
     // malattia va pagata come una giornata di paga regolare, sempre, in
@@ -25597,7 +25573,9 @@ async function caricaStipendi() {
           // (necessaria a cavallo di più anni per il lordo mensile), qui
           // filtrata sul solo ciclo corrente — stesso criterio (dal >=
           // inizio ciclo) usato dal pannello "Acconto ferie non godute".
-          const periodiCiclo = (feriePeriodi[d.id] || []).filter(p => !cicloIso || p.dal >= cicloIso);
+          // v83: godute = giorni di ferie già passati (dall'inizio del ciclo a oggi); quelle prenotate non sono ancora godute.
+          const godute1 = p => sommaGiorniFerieGoduti([p], cicloIso || '2000-01-01', todayISO(), riposoFissoMap[d.id], festSetDueAnni, workedSetPerDip[d.id], malSetPerDip[d.id]);
+          const periodiCiclo = (feriePeriodi[d.id] || []).filter(p => (!cicloIso || p.al >= cicloIso) && p.dal <= todayISO()).map(p => ({ ...p, gg: godute1(p) }));
           const ferieGodCiclo = periodiCiclo.reduce((s,p) => s + p.gg, 0);
           const calc = calcolaFerieMaturate(d.data_assunzione, ferieAnn, ferieGodCiclo, d.ferie_godute_extra);
           const pct = Math.min(100, Math.round((calc.godute / Math.max(1,calc.maturate)) * 100));
@@ -25638,18 +25616,18 @@ async function caricaStipendi() {
           return `<div style="background:var(--bg);border-radius:12px;padding:10px 12px;margin-bottom:10px">${rigaCed}${rigaBon}</div>`;
         })() : '';
     let ferieRiassunto = '';
-    try { const _ci = _cicloFerieInizioISO(); const _pf = (feriePeriodi[d.id] || []).filter(p => !_ci || p.dal >= _ci);
-      const _cf = calcolaFerieMaturate(d.data_assunzione, d.ferie_annuali || 26, _pf.reduce((s,p) => s + p.gg, 0), d.ferie_godute_extra);
+    try { const _ci = _cicloFerieInizioISO();
+      const _cf = calcolaFerieMaturate(d.data_assunzione, d.ferie_annuali || 26, sommaGiorniFerieGoduti(feriePeriodi[d.id], _ci || '2000-01-01', todayISO(), riposoFissoMap[d.id], festSetDueAnni, workedSetPerDip[d.id], malSetPerDip[d.id]), d.ferie_godute_extra);
       ferieRiassunto = _cf.residue + ' gg residui su ' + _cf.maturate + ' maturati'; } catch (e) {}
     const mensHtml = (mostra13 || mostra14) ? (mostra13 ? renderRigaMensAgg('🎄','13ª mensilità', mat13, anno => 'Periodo gen/'+anno+'–dic/'+anno, ratei.maturata13, d.id, nomeOnclick, '13') : '')
       + (mostra14 ? renderRigaMensAgg('☀️','14ª mensilità', mat14, anno => 'Periodo lug/'+anno+'–giu/'+(anno+1), ratei.maturata14, d.id, nomeOnclick, '14') : '')
       + ((maturata13Effettiva || maturata14Effettiva) ? '<div style="font-size:11px;color:var(--accent);margin-top:8px;padding:6px 8px;background:rgba(43,74,203,.05);border-radius:8px">⚠️ Questo mese risulta da erogare la mensilità aggiuntiva — coordina con il consulente del lavoro.</div>' : '')
-      + '<div style="font-size:10px;color:var(--muted);margin-top:6px">Calcolate sulla paga mensile stimata (paga gg × 26 ÷ 12 = €'+ratei.pagaMensile.toFixed(2)+'). Verificare con il consulente.</div>' : '';
+      + '<div style="font-size:10px;color:var(--muted);margin-top:6px">Paga mensile stimata: paga gg × 26 = €'+ratei.pagaMensile.toFixed(2)+'. Ogni rateo è 1/12, già al netto delle trattenute. Verificare con il consulente.</div>' : '';
     const html = stipCard({ d, stato, headlineLbl, importoHeadline, giorni, giorniOrdinari, giorniFestivoLav, giorniFestivoNonLav, giorniFerie,
       giorniMalattia: giorniMalattiaMese, paga, totaleOrdinario, totaleFestivoLav, totaleFestivoNonLav, totaleFerie, totaleMalattia, usaCompensoFisso, totale,
       accs, accsStipendio, accsAParte, totAcc, totAParte, rests, totRestMese, netto, liq: liquidatiMap[d.id] || null, versatoLiq, residuoLiq,
       nettoCambiato: nettoCambiatoDopoLiquidazione, arretratoDettaglio, arretratoTotale, presManualiNonValid, pres, datePres,
-      festSet: festSetAnno, festMese, feriePeriodi: feriePeriodi[d.id], riposoFisso: riposoFissoMap[d.id], workedSet: workedSetPerDip[d.id], malSet: malSetPerDip[d.id],
+      festSet: festSetDueAnni, festMese: festMeseDip, feriePeriodi: feriePeriodi[d.id], riposoFisso: riposoFissoMap[d.id], workedSet: workedSetPerDip[d.id], malSet: malSetPerDip[d.id],
       dal, al, y, m, nomeOnclick,
       haCedolino: Object.prototype.hasOwnProperty.call(cedoliniMeseMap, d.id), nettoCed: cedoliniMeseMap[d.id] != null ? cedoliniMeseMap[d.id] : null,
       versatoCed: versatoCedolinoMap[d.id] || 0, cedDocId: cedoliniDocIdMap[d.id], bonifici: bonificiRiconciliatiMap[d.id] || null,
@@ -26349,16 +26327,14 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
   const alDati  = (oggiIso > al) ? oggiIso : al;
 
   let qProfili  = sb.from('presenze_profili').select('id,nome,cognome,codice_fiscale,turni_riposo_fisso,ferie_annuali,data_assunzione,ferie_godute_extra').eq('ruolo','dipendente').eq('attivo',true).order('nome');
-  let qPresenze = sb.from('presenze').select('dipendente_id,data').gte('data',dalDati).lte('data',alDati).order('data');
+  let qPresenze = sb.from('presenze').select('dipendente_id,data').gte('data',aggiungiGiorni(dalDati,-7)).lte('data',aggiungiGiorni(alDati,7)).order('data'); // v83: ±7 giorni, per il riposo delle settimane di ferie
   let qAssenze  = sb.from('presenze_assenze').select('id,dipendente_id,tipo,data_inizio,data_fine,note,rientro_il,rettifica_il,rettifica_protocollo').in('stato',['approvata','confermata']).or(`and(data_inizio.lte.${alDati},data_fine.gte.${dalDati})`);
   if (dipIdFiltro) { qProfili = qProfili.in('id', [].concat(dipIdFiltro)); qPresenze = qPresenze.in('dipendente_id', [].concat(dipIdFiltro)); qAssenze = qAssenze.in('dipendente_id', [].concat(dipIdFiltro)); }
   const [{ data: dipendenti }, { data: presenze }, { data: assenze }] = await Promise.all([qProfili, _tuttePagineQ(qPresenze), qAssenze]);
   // Certificati di malattia (allegati + lettura PDF): stessa funzione del foglio completo.
   const certPrep = await certPreparaExport(assenze, dipendenti);
 
-  let fest = {};
-  for (let a2 = parseInt(dalDati.slice(0,4)); a2 <= parseInt(alDati.slice(0,4)); a2++) Object.assign(fest, festivitaItaliane(a2));
-  const festSet = new Set(Object.keys(fest));
+  const festSet = _festSetTraDate(dalDati, alDati);
 
   // Raccoglie, per ogni dipendente, le date di ogni categoria DENTRO IL
   // PERIODO ESPORTATO (per le colonne lavorato/malattia/permesso, come
@@ -26402,8 +26378,7 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
     // Saldo del ciclo ferie corrente (dal 1° settembre a oggi) — stessa
     // logica di calcolaFerieMaturate() usata nella scheda Stipendi, non un
     // secondo conteggio scollegato.
-    const periodiCiclo = ferieDip.filter(a => !cicloIso || a.data_inizio >= cicloIso);
-    const ferieGodCiclo = periodiCiclo.reduce((s,a) => s + classificaGiorniFerieReale(a.data_inizio, a.data_fine, d.turni_riposo_fisso, festSet, workedSetDip, malSetDip).goduti, 0);
+    const ferieGodCiclo = sommaGiorniFerieGoduti(ferieDip.map(a => ({ dal: a.data_inizio, al: a.data_fine })), cicloIso || '2000-01-01', oggiIso, d.turni_riposo_fisso, festSet, workedSetDip, malSetDip); // v83: fino a oggi
     const calcFerie = calcolaFerieMaturate(d.data_assunzione, d.ferie_annuali||26, ferieGodCiclo, d.ferie_godute_extra);
 
     const ferieCella = (periodiTxt ? ('Periodo: '+periodiTxt+' — totale periodo: '+ferieTotaliPeriodo+' gg, imputati/scalati dal monte ferie: '+ferieImputatePeriodo+' gg\n') : 'Nessuna ferie nel periodo esportato.\n')
@@ -26458,6 +26433,26 @@ async function generaExcelPresenzeSintetico(dipIdFiltro, periodo) {
   toast(conCert ? '✓ File generato con i certificati di malattia (.zip)' : '✓ File generato');
 }
 
+// Quali bonifici riconciliati corrispondono a pagamenti già registrati in app (acconti o quota bonifico della liquidazione)
+function _bonificiGiaContati(bonifici, acconti, liquidazioni) {
+  const cent = v => Math.round((parseFloat(v) || 0) * 100), gia = new Set(), gruppi = {};
+  const g = (dip, anno, mese) => { const k = dip + '|' + anno + '|' + mese; return gruppi[k] = gruppi[k] || { bon: [], pag: [] }; };
+  (bonifici||[]).filter(b => b.fonte_copertura !== 'portafoglio').forEach(b => g(b.dipendente_id, b.anno_riferimento, b.mese_riferimento).bon.push(b));
+  (acconti||[]).forEach(a => { if (a.modalita === 'contanti') return;
+    g(a.dipendente_id, a.anno_riferimento || parseInt(a.data.slice(0,4)), a.mese_riferimento || parseInt(a.data.slice(5,7))).pag.push(cent(a.importo)); });
+  (liquidazioni||[]).forEach(l => { if (cent(l.bonifico)) g(l.dipendente_id, l.anno, l.mese).pag.push(cent(l.bonifico)); });
+  Object.values(gruppi).forEach(({ bon, pag }) => {
+    const resto = bon.filter(b => { const i = pag.indexOf(cent(b.importo)); if (i < 0) return true; pag.splice(i, 1); gia.add(b.id); return false; });
+    resto.forEach(b => { // un bonifico solo per più pagamenti registrati (es. TFR + acconto)
+      const n = Math.min(pag.length, 12);
+      for (let m = 1; m < (1 << n); m++) {
+        let t = 0; for (let i = 0; i < n; i++) if (m & (1 << i)) t += pag[i];
+        if (t === cent(b.importo)) { for (let i = n - 1; i >= 0; i--) if (m & (1 << i)) pag.splice(i, 1); gia.add(b.id); break; }
+      }
+    });
+  });
+  return gia;
+}
 async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   sceltePag = sceltePag || {};
   periodo = periodo || periodoEsportazioneCorrente();
@@ -26485,7 +26480,9 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   // dipendente senza vedere i dati di tutta l'azienda nello stesso file.
   let qProfili = sb.from('presenze_profili').select('id,nome,cognome,paga_giornaliera,ferie_annuali,ferie_godute_extra,codice_fiscale,iban,data_assunzione,turni_riposo_fisso').eq('ruolo','dipendente').eq('attivo',true).order('nome');
   let qPresenze = sb.from('presenze').select('*').gte('data',dal).lte('data',al).order('data');
-  let qAcconti = sb.from('presenze_acconti').select('*').lte('data',al);
+  // v83: senza limite di data. Lo stipendio di un mese si paga il mese dopo: col limite a fine mese quei pagamenti sparivano
+  // dall'Excel e il "Netto da pagare" usciva come se non fosse stato dato nulla. Il mese giusto lo sceglie il filtro qui sotto.
+  let qAcconti = sb.from('presenze_acconti').select('*');
   let qAssenze = sb.from('presenze_assenze').select('*').in('stato',['approvata','confermata']).or(`and(data_inizio.lte.${al},data_fine.gte.${dal})`);
   let qLiquidazioni = sb.from('presenze_liquidazioni').select('*');
   // Acconti 13a/14a SENZA filtro data (tutta la storia): serve a
@@ -26501,10 +26498,10 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     qLiquidazioni = qLiquidazioni.in('dipendente_id', [].concat(dipIdFiltro));
     qAcconti1314 = qAcconti1314.in('dipendente_id', [].concat(dipIdFiltro));
   }
-  const [{ data: dipendenti }, { data: presenze }, { data: accontiGrezzi }, { data: restituzioniXls }, { data: assenze }, { data: acconti1314Tutti }, { data: liquidazioniGrezze }, { data: bonificiStipXls }, { data: portafoglioXls }] = await Promise.all([
+  const [{ data: dipendenti }, { data: presenze }, { data: accontiGrezzi }, { data: restituzioniGrezze }, { data: assenze }, { data: acconti1314Tutti }, { data: liquidazioniGrezze }, { data: bonificiStipXls }, { data: portafoglioXls }] = await Promise.all([
     qProfili, _tuttePagineQ(qPresenze), _tuttePagineQ(qAcconti),
     DB.safe(() => {
-      let q = sb.from('presenze_restituzioni').select('*').gte('data',dal).lte('data',al);
+      let q = sb.from('presenze_restituzioni').select('*');
       if (dipIdFiltro) q = q.in('dipendente_id', [].concat(dipIdFiltro));
       return q;
     }, null),
@@ -26544,6 +26541,14 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     }
     return a.data >= dal && a.data <= al;
   });
+  // v83: stessa regola per le restituzioni (prima contava solo la data: una restituzione di ottobre data a novembre gonfiava novembre)
+  const restituzioniXls = (restituzioniGrezze||[]).filter(r => {
+    if (r.mese_riferimento && r.anno_riferimento) {
+      const refYM = r.anno_riferimento+'-'+String(r.mese_riferimento).padStart(2,'0');
+      return refYM >= dal.slice(0,7) && refYM <= al.slice(0,7);
+    }
+    return r.data >= dal && r.data <= al;
+  });
   // Liquidazioni (saldo/acconto stipendio) il cui mese/anno ricade nel
   // periodo — creato_il è quando è stata registrata in app, mese/anno è il
   // mese di competenza a cui si riferisce, che è il criterio giusto qui
@@ -26553,6 +26558,18 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     return lym >= dal.slice(0,7) && lym <= al.slice(0,7);
   });
   if (dipIdFiltro && (!dipendenti || !dipendenti.length)) { toast('Dipendente non trovato o non attivo'); return; }
+  // v83: per contare le ferie servono presenze e malattie anche fuori dal mese esportato (riposo della settimana, ciclo dal 1° settembre)
+  const _cicloXls = _cicloFerieInizioISO(), _oggiXls = todayISO();
+  const _dalCtx = aggiungiGiorni(_cicloXls && _cicloXls < dal ? _cicloXls : dal, -7), _alCtx = aggiungiGiorni(_oggiXls > al ? _oggiXls : al, 7);
+  const _idsXls = (dipendenti||[]).map(d => d.id);
+  const [_presCtx, { data: _assCtx }] = await Promise.all([
+    _ricTutte(() => sb.from('presenze').select('dipendente_id,data').in('dipendente_id', _idsXls).gte('data', _dalCtx).lte('data', _alCtx).order('data').order('dipendente_id')),
+    sb.from('presenze_assenze').select('dipendente_id,tipo,data_inizio,data_fine').in('dipendente_id', _idsXls).in('tipo',['ferie','malattia']).in('stato',['approvata','confermata']).lte('data_inizio', _alCtx).gte('data_fine', _dalCtx),
+  ]);
+  const _festCtx = _festSetTraDate(_dalCtx, _alCtx);
+  const ferieXls = (d, periodi, da, a) => sommaGiorniFerieGoduti(periodi, da, a, d.turni_riposo_fisso, _festCtx,
+    new Set(_presCtx.filter(p => p.dipendente_id === d.id).map(p => p.data)),
+    _setGiorniDaPeriodi((_assCtx||[]).filter(x => x.dipendente_id === d.id && x.tipo === 'malattia')));
 
   // Allegati malattia (per sapere se c'è certificato)
   const assIds = (assenze||[]).filter(a=>a.tipo==='malattia').map(a=>a.id);
@@ -26678,7 +26695,7 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     // Una data cade dentro un periodo di assenza (ferie o malattia)?
     const inPeriodo = (dt, lista) => lista.some(a => a.data_inizio && a.data_fine && dt >= a.data_inizio && dt <= a.data_fine);
     // Festività NON lavorate del mese (senza timbratura)
-    const festNonLavTutte = festMese.filter(dt => !presDate.has(dt));
+    const festNonLavTutte = festMese.filter(dt => !presDate.has(dt) && (!d.data_assunzione || dt >= d.data_assunzione));
     // Per il CCNL Pubblici Esercizi la festività durante malattia/ferie va COMUNQUE pagata.
     // Quindi: pagata se marcata 'paga' nel pannello (default), OPPURE se cade in malattia/ferie.
     const festNonLav = festNonLavTutte.filter(dt => {
@@ -26704,10 +26721,7 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     // sommaGiorniFerieGoduti, ESATTAMENTE la stessa funzione della
     // schermata Stipendi (spostata a livello globale proprio per non avere
     // due conteggi diversi che divergono, che è la causa di questo bug).
-    const _workedSetDip = new Set(pres.map(p => p.data));
-    const _feriePeriodiDip = ferieDip.map(a => ({ dal: a.data_inizio, al: a.data_fine }));
-    const _malSetDip = _setGiorniDaPeriodi(malDip);
-    const ggFerie = sommaGiorniFerieGoduti(_feriePeriodiDip, dal, al, d.turni_riposo_fisso, festSet, _workedSetDip, _malSetDip);
+    const ggFerie = ferieXls(d, ferieDip.map(a => ({ dal: a.data_inizio, al: a.data_fine })), dal, al);
     const ggMal   = Math.max(0, malDip.reduce((s,a)=>s+giorniNelMese(a.data_inizio,a.data_fine),0) - festInMal);
     const ggAltro = altroDip.reduce((s,a)=>s+giorniNelMese(a.data_inizio,a.data_fine),0);
     const paga = parseFloat(d.paga_giornaliera)||0;
@@ -26829,10 +26843,7 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
     let giorniRiga = '';
     if (a.data_inizio && a.data_fine) {
       if (a.tipo === 'ferie') {
-        const profF3 = (dipendenti||[]).find(x => x.id === a.dipendente_id);
-        const wsDipF3 = new Set((presenze||[]).filter(p => p.dipendente_id === a.dipendente_id).map(p => p.data));
-        const malDipF3 = (assenze||[]).filter(x => x.dipendente_id === a.dipendente_id && x.tipo === 'malattia');
-        giorniRiga = classificaGiorniFerieReale(a.data_inizio, a.data_fine, profF3 ? profF3.turni_riposo_fisso : null, festSet, wsDipF3, _setGiorniDaPeriodi(malDipF3)).goduti;
+        giorniRiga = ferieXls((dipendenti||[]).find(x => x.id === a.dipendente_id) || { id: a.dipendente_id }, [{ dal: a.data_inizio, al: a.data_fine }], dal, al); // v83: solo i giorni nel periodo, come il foglio 1
       } else {
         giorniRiga = a.tipo === 'malattia' ? Math.max(0, giorniNelMese(a.data_inizio, malUfficialeAl(a))) : giorniNelMese(a.data_inizio,a.data_fine);
       }
@@ -26896,12 +26907,15 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   // FIX 28/08: bonifici riconciliati con estremi completi (data reale del
   // movimento bancario, non solo il mese di competenza, + il testo esatto
   // del movimento per rintracciarlo sull'estratto conto).
+  // v83: se il bonifico è il riscontro in banca di un pagamento già in elenco (stesso dipendente, stesso mese, stesso importo
+  // al centesimo, anche come somma di più pagamenti) si mostra ma NON si conta di nuovo: prima il totale raddoppiava.
+  const _giaContati = _bonificiGiaContati(bonificiStip, acconti, liquidazioni);
   bonificiStip.forEach(b => movimenti.push({
     dip: nomeDi(b.dipendente_id), data: b.data_movimento || '',
-    tipo: '➖ Stipendio ' + String(b.mese_riferimento).padStart(2,'0') + '/' + b.anno_riferimento,
+    tipo: (_giaContati.has(b.id) ? 'Riscontro in banca ' : '➖ Stipendio ') + String(b.mese_riferimento).padStart(2,'0') + '/' + b.anno_riferimento,
     modalita: b.fonte_copertura === 'portafoglio' ? '🐷 Portafoglio' : '🏦 Bonifico',
-    importo: -parseFloat(b.importo||0), confermato: 'Sì',
-    note: b.descrizione_movimento || '',
+    importo: _giaContati.has(b.id) ? 0 : -parseFloat(b.importo||0), confermato: 'Sì',
+    note: (_giaContati.has(b.id) ? 'Bonifico di € ' + parseFloat(b.importo||0).toFixed(2) + ', già contato tra i pagamenti. ' : '') + (b.descrizione_movimento || ''),
   }));
   // Solo i DEPOSITI (eccedenza che entra nel salvadanaio) vanno mostrati qui
   // come riga a parte: servono a "restituire" nel totale l'importo del
@@ -26934,27 +26948,8 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   XLSX.utils.book_append_sheet(wb, ws4, 'Movimenti Stipendio');
 
   /* ═══════ FOGLIO 5: SALDO FERIE ═══════ */
-  let qFerieAnno = sb.from('presenze_assenze')
-    .select('dipendente_id,data_inizio,data_fine')
-    .eq('tipo','ferie').in('stato',['approvata','confermata']);
-  if (dipIdFiltro) qFerieAnno = qFerieAnno.in('dipendente_id', [].concat(dipIdFiltro));
-  const cicloFerieIsoXls = _cicloFerieInizioISO();
-  if (cicloFerieIsoXls) qFerieAnno = qFerieAnno.gte('data_inizio', cicloFerieIsoXls);
-  const { data: ferieAnno } = await qFerieAnno;
-  const ferieMap = {};
-  // FIX 29/08: stesso identico criterio del foglio "Riepilogo Consulente" e
-  // della schermata Stipendi — non consumano ferie né le festività né il
-  // riposo settimanale. Prima qui si contavano i giorni grezzi di calendario
-  // (9 su 15-23 agosto invece di 6), scalando dal saldo di ogni dipendente
-  // 3 giorni in più del dovuto.
-  const _workedSetTutti = new Set((presenze||[]).map(p => p.dipendente_id+'|'+p.data));
-  (ferieAnno||[]).forEach(f => {
-    const prof = (dipendenti||[]).find(x => x.id === f.dipendente_id);
-    const wsDip = new Set((presenze||[]).filter(p => p.dipendente_id === f.dipendente_id).map(p => p.data));
-    const malDipSaldo = (assenze||[]).filter(a => a.dipendente_id === f.dipendente_id && a.tipo === 'malattia');
-    const goduti = classificaGiorniFerieReale(f.data_inizio, f.data_fine, prof ? prof.turni_riposo_fisso : null, festSet, wsDip, _setGiorniDaPeriodi(malDipSaldo)).goduti;
-    ferieMap[f.dipendente_id] = (ferieMap[f.dipendente_id]||0) + goduti;
-  });
+  // v83: stessi giorni della scheda Stipendi, dall'inizio del ciclo a oggi (le ferie prenotate non sono ancora godute)
+  const cicloFerieIsoXls = _cicloXls;
   const F5 = [];
   F5.push(['SALDO FERIE — CERALDI GROUP S.r.l. ('+(cicloFerieIsoXls ? 'ciclo dal '+new Date(cicloFerieIsoXls).toLocaleDateString('it-IT')+' — azzerato ogni 1° settembre' : 'calcolato su tutta l\'anzianità')+')']);
   F5.push(['Maturazione secondo CCNL Pubblici Esercizi: 26 gg/anno, rateo 2,17 gg/mese, regola dei 15 giorni'+(cicloFerieIsoXls ? ', dal 1° settembre 2026 azzerata ogni anno il 1° settembre.' : ', dalla data di assunzione.')]);
@@ -26962,7 +26957,7 @@ async function generaExcelConsulente(sceltePag, dipIdFiltro, periodo) {
   F5.push(['Dipendente','Data assunzione','Spettanti/anno','Mesi maturati','Ferie maturate'+(cicloFerieIsoXls?' nel ciclo':' ad oggi'),'Ferie godute'+(cicloFerieIsoXls?' nel ciclo':''),'Ferie residue']);
   (dipendenti||[]).forEach(d => {
     const spett = d.ferie_annuali || 26;
-    const god = ferieMap[d.id] || 0;
+    const god = ferieXls(d, (_assCtx||[]).filter(a => a.dipendente_id === d.id && a.tipo === 'ferie').map(a => ({ dal: a.data_inizio, al: a.data_fine })), cicloFerieIsoXls || dal, _oggiXls);
     const calc = calcolaFerieMaturate(d.data_assunzione, spett, god, d.ferie_godute_extra);
     F5.push([
       nomeDi(d.id),
@@ -32708,18 +32703,8 @@ async function caricaProfiloDip() {
 
   // Ferie godute — sull'intera anzianità fino al 31/8/2026, poi filtrate
   // sul ciclo corrente (1 settembre - 31 agosto, azzerato ogni anno).
-  const { data: assenze } = await sb.from('presenze_assenze')
-    .select('tipo,data_inizio,data_fine')
-    .eq('dipendente_id', ME.id)
-    .in('stato',['approvata','confermata'])
-    .eq('tipo','ferie');
-
-  const cicloFerieIsoProf = _cicloFerieInizioISO();
-  let ferieGodute = 0;
-  (assenze||[]).filter(a => !cicloFerieIsoProf || a.data_inizio >= cicloFerieIsoProf).forEach(a => {
-    const gg = Math.round((new Date(a.data_fine)-new Date(a.data_inizio))/86400000)+1;
-    ferieGodute += gg;
-  });
+  // v83: stesso conteggio di Stipendi (senza riposi, festività e ferie non ancora fatte)
+  const ferieGodute = await ferieGoduteAdOggi(ME.id, p.turni_riposo_fisso);
 
   const ferieAnn = p.ferie_annuali || 26;
   const calcF = calcolaFerieMaturate(p.data_assunzione, ferieAnn, ferieGodute, p.ferie_godute_extra);
@@ -32868,7 +32853,10 @@ function calcolaRatei13a14a(dataAssunzione, pagaGiornaliera, meseCorrente, annoC
   const rateo13mese = pagaMensile / 12;
 
   // dataRif (facoltativa): conteggio a una data precisa, es. fine rapporto — il mese di quella data conta se ci sono almeno 15 giorni
-  const oggi = dataRif ? new Date(dataRif + 'T12:00:00') : new Date(annoCorrente, meseCorrente - 1, 1);
+  // v83: senza dataRif si conta fino a OGGI per il mese in corso e fino a fine mese per quelli passati. Prima ci si fermava
+  // al giorno 1 del mese: quel mese aveva sempre 1 giorno di servizio e il suo rateo mancava sempre (13ª a 11/12 il 17/12).
+  const _fineMese = new Date(annoCorrente, meseCorrente, 0, 12), _adesso = new Date();
+  const oggi = dataRif ? new Date(dataRif + 'T12:00:00') : (_fineMese < _adesso ? _fineMese : _adesso);
 
   // ── 13a: periodo 1° gennaio → 31 dicembre ANNO SOLARE ──
   // FIX (verificato su CCNL FIPE-Confcommercio Pubblici Esercizi art. 183 e
@@ -32984,7 +32972,8 @@ function maturato1314(ratei, tipo, accontiCausale) {
   const corrente = tipo === '13'
     ? { ratei: ratei.ratei13, importo: ratei.importo13, inizioISO: ratei.inizio13ISO, fineISO: ratei.fine13ISO, annoInizio: ratei.annoInizio13 }
     : { ratei: ratei.ratei14, importo: ratei.importo14, inizioISO: ratei.inizio14ISO, fineISO: ratei.fine14ISO, annoInizio: ratei.annoInizio14 };
-  const righeCorrente = _accontoPer1314(accontiCausale, corrente.annoInizio, corrente.inizioISO, corrente.fineISO);
+  // v83: un pagamento si cerca in TUTTO il periodo (fino al 31/12 o al 30/06), non solo fino al giorno a cui si contano i ratei
+  const righeCorrente = _accontoPer1314(accontiCausale, corrente.annoInizio, corrente.inizioISO, tipo === '13' ? corrente.annoInizio + '-12-31' : (corrente.annoInizio + 1) + '-06-30');
   const erogatoCorrente = righeCorrente.reduce((s,a) => s + parseFloat(a.importo), 0);
   // Se anche solo UNA riga di questo periodo porta la spunta "Considera
   // saldata" (saldo_periodo), il periodo è chiuso a prescindere
@@ -33259,14 +33248,53 @@ function sommaGiorniFerieGoduti(feriePeriodiDip, dalPeriodo, alPeriodo, riposoFi
     const dalI = fp.dal > dalPeriodo ? fp.dal : dalPeriodo;
     const alI  = fp.al  < alPeriodo  ? fp.al  : alPeriodo;
     if (dalI > alI) return;
-    // NB: si riclassifica sull'intersezione [dalI,alI] col periodo
-    // richiesto, ma il controllo "riposo già sceso" dentro
-    // classificaGiorniFerieReale guarda sempre l'intera settimana
-    // (anche oltre l'intersezione), quindi resta corretto anche quando
-    // l'intersezione taglia un periodo di ferie a metà settimana.
-    tot += classificaGiorniFerieReale(dalI, alI, riposoFisso, festSet, workedSet || new Set(), occupatiNonRiposoSet).goduti;
+    // v83: si classifica il periodo INTERO e si contano i giorni che cadono in
+    // [dalI,alI]. Prima si classificava solo il pezzo del mese: con ferie a
+    // cavallo di due mesi i giorni di ferie dell'altro mese sembravano "riposo
+    // già fatto" e si pagava un giorno in più.
+    const mappa = classificaGiorniFerieRealeMappa(fp.dal, fp.al, riposoFisso, festSet, workedSet || new Set(), occupatiNonRiposoSet);
+    Object.keys(mappa).forEach(iso => { if (iso >= dalI && iso <= alI && mappa[iso] === 'goduto') tot++; });
   });
   return tot;
+}
+
+/* ═══════ v83: FUNZIONI COMUNI DEI CONTEGGI — un calcolo, una funzione ═══════
+   Quanto spetta per un periodo: giorni lavorati, festività lavorate (doppie) e
+   non lavorate (pagate), ferie e malattia. Stessa regola della scheda Stipendi:
+   la usano arretrati, Costo mese, Conteggi di fine rapporto e storico Excel. */
+function _festSetTraDate(dal, al) { // un anno in più per lato: le settimane a cavallo di Capodanno
+  const f = new Set();
+  for (let a = parseInt(dal.slice(0,4)) - 1; a <= parseInt(al.slice(0,4)) + 1; a++) Object.keys(festivitaItaliane(a)).forEach(k => f.add(k));
+  return f;
+}
+// Giorni di malattia ufficiale da pagare come malattia (quelli lavorati sono già pagati come lavorati)
+function _malattiaPagataSet(malattie, workedSet) {
+  const s = new Set();
+  (malattie||[]).forEach(a => { for (let g = a.data_inizio, f = malUfficialeAl(a); g <= f; g = aggiungiGiorni(g, 1)) if (!workedSet.has(g)) s.add(g); });
+  return s;
+}
+function lordoPeriodo({ datePres, dal, al, paga, festSet, feriePeriodi, riposoFisso, workedSet, malSet, assunzione }) {
+  const lav = [...datePres].filter(dt => dt >= dal && dt <= al), oggi = todayISO(), alFest = al < oggi ? al : oggi;
+  const giorni = lav.length, giorniFestivoLav = lav.filter(dt => festSet.has(dt)).length, giorniOrdinari = giorni - giorniFestivoLav;
+  // mai una festività non ancora arrivata, né una precedente all'assunzione
+  const giorniFestivoNonLav = [...festSet].filter(dt => dt >= dal && dt <= alFest && !datePres.has(dt) && (!assunzione || dt >= assunzione)).length;
+  const giorniFerie = sommaGiorniFerieGoduti(feriePeriodi, dal, al, riposoFisso, festSet, workedSet || datePres, malSet);
+  const giorniMalattia = [...(malSet||[])].filter(dt => dt >= dal && dt <= al && !festSet.has(dt)).length;
+  const totale = (giorniOrdinari + giorniFestivoLav * 2 + giorniFestivoNonLav + giorniFerie + giorniMalattia) * paga;
+  return { giorni, giorniOrdinari, giorniFestivoLav, giorniFestivoNonLav, giorniFerie, giorniMalattia, totale };
+}
+// Ferie godute da un dipendente nel ciclo in corso, fino a oggi (quelle prenotate per il futuro non sono ancora godute)
+async function ferieGoduteAdOggi(dipId, riposoFisso) {
+  const oggi = todayISO(), ciclo = _cicloFerieInizioISO() || '2000-01-01';
+  const { data: ass, error } = await sb.from('presenze_assenze').select('tipo,data_inizio,data_fine')
+    .eq('dipendente_id', dipId).in('stato',['approvata','confermata']).in('tipo',['ferie','malattia'])
+    .lte('data_inizio', aggiungiGiorni(oggi, 7)).gte('data_fine', aggiungiGiorni(ciclo, -7));
+  if (error) throw error;
+  const ferie = (ass||[]).filter(a => a.tipo === 'ferie' && a.data_inizio <= oggi && a.data_fine >= ciclo).map(a => ({ dal: a.data_inizio, al: a.data_fine }));
+  if (!ferie.length) return 0;
+  const pres = await _ricTutte(() => sb.from('presenze').select('data').eq('dipendente_id', dipId).gte('data', aggiungiGiorni(ciclo, -7)).lte('data', oggi).order('data'));
+  return sommaGiorniFerieGoduti(ferie, ciclo, oggi, riposoFisso, _festSetTraDate(ciclo, oggi), new Set(pres.map(p => p.data)),
+    _setGiorniDaPeriodi((ass||[]).filter(a => a.tipo === 'malattia')));
 }
 
 function calcolaFerieMaturate(dataAssunzione, ferieAnnuali, ferieGoduteTotali, ferieGoduteExtra, dataRif) {
@@ -33330,24 +33358,19 @@ function calcolaFerieMaturate(dataAssunzione, ferieAnnuali, ferieGoduteTotali, f
 async function caricaFerieAdmin(dipId, wrap) {
   const anno = new Date().getFullYear();
   const { data: p } = await sb.from('presenze_profili')
-    .select('ferie_annuali,permessi_annui,data_assunzione,ferie_godute_extra').eq('id',dipId).single();
+    .select('ferie_annuali,permessi_annui,data_assunzione,ferie_godute_extra,turni_riposo_fisso').eq('id',dipId).single();
   // Ferie: fino al 31/8/2026 sull'intera anzianità (mai azzerate); dal
   // 1/9/2026 in poi si azzerano ogni anno il 1° settembre (ciclo 1 set-31
   // ago) — vedi _cicloFerieInizioISO(). Permessi: restano legati
   // all'anno corrente (monte ore annuale), invariato.
   const cicloFerieIsoAdmin = _cicloFerieInizioISO();
-  let qFerieAdmin = sb.from('presenze_assenze')
-    .select('data_inizio,data_fine')
-    .eq('dipendente_id', dipId).in('stato',['approvata','confermata']).eq('tipo','ferie');
-  if (cicloFerieIsoAdmin) qFerieAdmin = qFerieAdmin.gte('data_inizio', cicloFerieIsoAdmin);
-  const { data: assenzeFerie } = await qFerieAdmin;
   const { data: assenzePerm } = await sb.from('presenze_assenze')
     .select('data_inizio,data_fine')
     .eq('dipendente_id', dipId).in('stato',['approvata','confermata']).eq('tipo','permesso')
     .gte('data_inizio', anno+'-01-01');
 
-  let ferieGodute = 0, permGoduti = 0;
-  (assenzeFerie||[]).forEach(a => { ferieGodute += Math.round((new Date(a.data_fine)-new Date(a.data_inizio))/86400000)+1; });
+  const ferieGodute = await ferieGoduteAdOggi(dipId, p?.turni_riposo_fisso); // v83: stesso conteggio di Stipendi
+  let permGoduti = 0;
   (assenzePerm||[]).forEach(a => { permGoduti += (Math.round((new Date(a.data_fine)-new Date(a.data_inizio))/86400000)+1) * 8; }); // permessi in ore (8h/giorno)
   const fAnn = p?.ferie_annuali||26, pAnn = p?.permessi_annui||104;
   const calc = calcolaFerieMaturate(p?.data_assunzione, fAnn, ferieGodute, p?.ferie_godute_extra);
@@ -33357,7 +33380,7 @@ async function caricaFerieAdmin(dipId, wrap) {
     '<div class="sec-title" style="margin:16px 0 10px">Ferie ('+(cicloFerieIsoAdmin ? 'ciclo dal '+new Date(cicloFerieIsoAdmin).toLocaleDateString('it-IT') : 'tutta l\'anzianità')+') e permessi '+anno+'</div>'
     +'<div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:12px;color:var(--muted);line-height:1.6">'
     +'Anzianità: <b style="color:var(--text)">'+anzLbl+'</b> · Rateo: <b style="color:var(--text)">'+calc.rateoMensile.toFixed(2)+' gg/mese</b><br>'
-    +'Maturati in '+calc.mesiMaturati+' mesi dall\'assunzione → <b style="color:var(--accent)">'+calc.maturate+' gg maturati</b></div>'
+    +'Maturati in '+calc.mesiMaturati+' mesi'+(cicloFerieIsoAdmin ? ' dal '+new Date(cicloFerieIsoAdmin).toLocaleDateString('it-IT') : ' dall\'assunzione')+' → <b style="color:var(--accent)">'+calc.maturate+' gg maturati</b></div>'
     +(p?.ferie_godute_extra ? '<div style="font-size:11px;color:var(--accent);margin:-8px 0 12px;padding:6px 8px;background:rgba(43,74,203,.06);border-radius:8px">🌴 Include '+p.ferie_godute_extra+' gg già goduti prima dell\'app (sottratti dal residuo)</div>' : '')
     +'<div class="ferie-row"><div class="ferie-label">'
     +'<span>&#x1F334; Ferie</span>'
