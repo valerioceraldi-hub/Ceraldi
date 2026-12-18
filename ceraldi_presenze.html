@@ -3471,7 +3471,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v91</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v92</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -5259,7 +5259,9 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
           </select></label>
         <label class="am-campo am-largo" id="am-mese-wrap" style="display:none"><span>Stipendio del mese</span>
           <select class="field-inp" id="am-mese-rif"></select></label>
-        <label class="am-campo"><span>Data</span><input class="field-inp" type="date" id="am-data"></label>
+        <label class="am-campo am-largo" id="am-periodo-wrap" style="display:none"><span>Di quale anno</span>
+          <select class="field-inp" id="am-periodo" onchange="this.dataset.scelto='1'"></select></label>
+        <label class="am-campo"><span>Data</span><input class="field-inp" type="date" id="am-data" onchange="amToggleMeseWrap()"></label>
         <label class="am-campo"><span>Pagato in</span>
           <select class="field-inp" id="am-modalita" onchange="amSetModoImporto(_amModoImporto)">
             <option value="contanti">💵 Contanti</option>
@@ -30677,6 +30679,7 @@ async function apriAccontoMassivo() {
       <input type="number" inputmode="decimal" class="am-dip-importo am-dip-contanti" placeholder="💵 contanti" step="0.01" min="0" onclick="event.stopPropagation()" oninput="amRigaInput(this)">
     </label>`).join('');
   $('am-causale').value = 'stipendio';
+  if ($('am-periodo')) { delete $('am-periodo').dataset.scelto; delete $('am-periodo').dataset.causale; }
   $('am-modalita').value = 'contanti';
   $('am-data').value = todayISO();
   $('am-note').value = '';
@@ -30729,8 +30732,28 @@ function amSetFonte(f) {
 // Il "mese di riferimento" ha senso solo per l'acconto stipendio, esattamente
 // come nella sheet singola — per TFR/13a/14a/straordinari il conteggio è per
 // voce propria, non per mese di stipendio.
+// v92: periodi di 13ª e 14ª tra cui scegliere, data la data del pagamento (stesse regole del calcolo dei ratei:
+// 13ª gen–dic; 14ª lug–giu, e a luglio vale ancora il periodo appena chiuso). Il primo è quello della data.
+function periodi1314(tipo, dataISO) {
+  const d = new Date((dataISO || todayISO()) + 'T12:00:00'), a = d.getFullYear(), m = d.getMonth() + 1;
+  const t = (tipo === 'acconto_14' || tipo === '14') ? '14' : '13';
+  const cur = t === '13' ? a : (m >= 8 ? a : a - 1);
+  return [cur, cur - 1].map(ai => ({ annoInizio: ai, lbl: (t === '13' ? '🎄 13ª ' : '☀️ 14ª ') + annoCompetenza1314(t, ai) + ' (' + (t === '13' ? 'gen–dic ' + ai : 'lug ' + ai + ' – giu ' + (ai + 1)) + ')' }));
+}
 function amToggleMeseWrap() {
   const causale = $('am-causale') ? $('am-causale').value : 'stipendio';
+  // v92: per 13ª e 14ª si sceglie l'anno (prima si ricavava solo dalla data: una 13ª pagata a gennaio finiva nell'anno nuovo)
+  const pw = $('am-periodo-wrap'), ps = $('am-periodo');
+  if (pw && ps) {
+    const e1314 = causale === 'acconto_13' || causale === 'acconto_14';
+    pw.style.display = e1314 ? 'flex' : 'none';
+    if (e1314) {
+      const prima = ps.dataset.causale === causale && ps.dataset.scelto ? ps.value : null; // resta solo una scelta fatta a mano
+      ps.innerHTML = periodi1314(causale, $('am-data') && $('am-data').value).map(o => `<option value="${o.annoInizio}">${o.lbl}</option>`).join('');
+      if (prima && [...ps.options].some(o => o.value === prima)) ps.value = prima;
+      ps.dataset.causale = causale;
+    }
+  }
   const wrap = $('am-mese-wrap');
   if (wrap) wrap.style.display = (causale === 'stipendio') ? 'flex' : 'none';
   if (causale === 'stipendio' && $('am-mese-rif') && $('am-mese-rif').options.length === 0) {
@@ -30816,6 +30839,8 @@ async function salvaAccontoMassivo() {
   const note     = $('am-note').value.trim();
   if (!data) { showMsg('am-msg','Inserisci la data','err'); return; }
   let meseRif = null, annoRif = null;
+  const periodoAnnoInizio = (causale === 'acconto_13' || causale === 'acconto_14') && $('am-periodo') && $('am-periodo').value ? parseInt($('am-periodo').value) : null;
+  if ((causale === 'acconto_13' || causale === 'acconto_14') && !periodoAnnoInizio) { showMsg('am-msg', 'Scegli di quale anno è la ' + (causale === 'acconto_13' ? '13ª' : '14ª'), 'err'); return; }
   if (causale === 'stipendio' && $('am-mese-rif') && $('am-mese-rif').value) {
     const [yRif, mRif] = $('am-mese-rif').value.split('-');
     meseRif = parseInt(mRif); annoRif = parseInt(yRif);
@@ -30855,6 +30880,7 @@ async function salvaAccontoMassivo() {
   if (causale === 'stipendio' && meseRif && annoRif) {
     meseRifLbl = ' di '+new Date(annoRif, meseRif-1, 1).toLocaleDateString('it-IT',{month:'long',year:'numeric'});
   }
+  if (periodoAnnoInizio != null) meseRifLbl = ' ' + annoCompetenza1314(causale, periodoAnnoInizio);
 
   let riusciti = 0, totaleInviato = 0, falliti = [];
   try {
@@ -30862,7 +30888,7 @@ async function salvaAccontoMassivo() {
       try {
         const dip = _amAccDipendenti.find(d => d.id === riga.dipId);
         const nomeDip = dip ? dip.nome+(dip.cognome?' '+dip.cognome:'') : '';
-        const vocabolarioTipo = (vocabolarioBase[causale] || 'un pagamento') + (causale === 'stipendio' ? meseRifLbl : '');
+        const vocabolarioTipo = (vocabolarioBase[causale] || 'un pagamento') + (causale === 'stipendio' || periodoAnnoInizio != null ? meseRifLbl : '');
         const notaParti = riga.parti.length > 1 ? 'Pagato in due parti: bonifico ' + _accSplitEur(riga.parti[0].importo) + ' + contanti ' + _accSplitEur(riga.parti[1].importo) + '.' : '';
         const notaRiga = [note, notaParti].filter(Boolean).join(' — ') || null;
         const fatti = [];
@@ -30873,6 +30899,7 @@ async function salvaAccontoMassivo() {
               importo: parte.importo, data,
               causale, modalita: parte.modalita,
               mese_riferimento: meseRif, anno_riferimento: annoRif,
+              periodo_anno_inizio: periodoAnnoInizio,
               note: notaRiga,
               registrato_da: ME.id,
               letto_dip: false
