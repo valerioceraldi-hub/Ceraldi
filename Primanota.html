@@ -590,7 +590,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.71.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.72.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -10160,7 +10160,7 @@ async function abdCerca(){
   let movs = [], giaAssegnati = [];
   try{
     movs = await sbFetch('movimenti_banca?select=id,data,importo,descrizione,tipo&tipo=eq.uscita&data=gte.'+fmtD(dal)+'&data=lte.'+fmtD(al));
-    giaAssegnati = await sbFetch('presenze_bonifici_stipendio?select=movimento_banca_id');
+    giaAssegnati = await sbFetchAll('presenze_bonifici_stipendio?select=movimento_banca_id'); // v10.72.0: a blocchi da 1.000
   }catch(e){ lista.innerHTML = '⚠️ Errore: '+String(e.message||e).slice(0,80); return; }
   const assegnatiSet = new Set(giaAssegnati.map(r=>r.movimento_banca_id));
   const testo = (document.getElementById('abdTesto').value||'').trim().toLowerCase();
@@ -10220,7 +10220,7 @@ async function apriRiconciliaStipendioSingolo(movId, data, importo, descrizione)
   // il cui storico recente è più vicino a questo bonifico — un indizio, non
   // una certezza, dichiarato come tale.
   let storico = [];
-  try{ storico = await sbFetch('presenze_bonifici_stipendio?select=dipendente_id,importo,data_movimento&order=data_movimento.desc&limit=200'); }
+  try{ storico = await sbFetch('presenze_bonifici_stipendio?select=dipendente_id,importo,data_movimento&causale=eq.stipendio&order=data_movimento.desc&limit=200'); } // v10.72.0: solo stipendi
   catch(e){ storico = []; }
   var storicoPerDip = {};
   (storico||[]).forEach(function(r){
@@ -17177,7 +17177,7 @@ async function caricaMovimentiBanca(){
   // sincronizzazione a parte. Qui si legge solo lo stato per mostrarlo.
   try{
     const [righeStip, dipendenti] = await Promise.all([
-      sbFetch('presenze_bonifici_stipendio?select=movimento_banca_id,dipendente_id,mese_riferimento,anno_riferimento,importo,fonte_copertura'),
+      sbFetchAll('presenze_bonifici_stipendio?select=movimento_banca_id,dipendente_id,mese_riferimento,anno_riferimento,importo,fonte_copertura,causale'), // v10.72.0: a blocchi da 1.000
       sbFetch('presenze_profili?select=id,nome,cognome')
     ]);
     const dipMap = {}; (dipendenti||[]).forEach(d => { dipMap[d.id] = d.nome + (d.cognome ? ' '+d.cognome : ''); });
@@ -40267,6 +40267,15 @@ function ricvSchedaFatturaHtml(f){
    Un bonifico «Beneficiari vari» non dice il nome: lo riconosce dall'importo
    esatto e dal giorno, e lo spiega. Un'attesa va a un solo bonifico.
    ══════════════════════════════════════════════════════════════════════ */
+/* v10.72.0 (18/12/2026) — ogni bonifico collegato a un dipendente dice cosa paga (colonna causale di
+   presenze_bonifici_stipendio): 'stipendio' oppure 13ª, 14ª, TFR, ferie, straordinari, altro. Solo gli
+   stipendi contano come stipendio del mese. Stessa regola di Presenze (pbsEStipendio). */
+function ricvPbsStipendio(b){ return !!b && (b.causale == null || b.causale === 'stipendio'); }
+function ricvAttesaStipendio(o){ return !o || o.fonte !== 'acconto' || !o.causale || o.causale === 'stipendio' || o.causale === 'acconto_stipendio'; }
+function ricvVoceDaAttesa(o){
+  if(o && o.fonte === 'acconto' && !ricvAttesaStipendio(o)) return { causale: o.causale, acconto_id: o.accontoId || null };
+  return { causale: 'stipendio', acconto_id: null };
+}
 function ricvMeseDi(d){ d = String(d || ''); return d.length >= 7 ? { anno: +d.slice(0, 4), mese: +d.slice(5, 7) } : null; }
 function ricvMeseNome(m, a){ return (PN_MESI_L[(m || 1) - 1] || m) + (a ? ' ' + a : ''); }
 async function ricvCaricaPaghe(){
@@ -40275,10 +40284,10 @@ async function ricvCaricaPaghe(){
   var r = await Promise.all([
     leggi('presenze_profili?select=id,nome,cognome,ruolo,attivo,percepisce_stipendio'),
     leggi('presenze_documenti?select=dipendente_id,anno,mese,netto_busta,categoria&netto_busta=not.is.null'),
-    leggi('presenze_acconti?select=id,dipendente_id,importo,data,modalita,mese_riferimento,anno_riferimento'),
+    leggi('presenze_acconti?select=id,dipendente_id,importo,data,modalita,mese_riferimento,anno_riferimento,causale'),
     leggi('presenze_liquidazioni?select=dipendente_id,anno,mese,bonifico,liquidato_il&bonifico=not.is.null'),
     leggi('presenze_compensi_soci?select=dipendente_id,anno,mese,netto'),
-    leggi('presenze_bonifici_stipendio?select=id,dipendente_id,movimento_banca_id,mese_riferimento,anno_riferimento,importo,data_movimento')
+    leggi('presenze_bonifici_stipendio?select=id,dipendente_id,movimento_banca_id,mese_riferimento,anno_riferimento,importo,data_movimento,causale,acconto_id')
   ]);
   if(!r[0] || !r[0].length) return P;            // niente accesso ai dati di Presenze: si lavora a mano
   P.ok = true;
@@ -40288,7 +40297,7 @@ async function ricvCaricaPaghe(){
   (r[2] || []).forEach(function(a){
     if(/contant/i.test(a.modalita || '')) return;
     var m = a.mese_riferimento ? { anno: a.anno_riferimento || +String(a.data).slice(0, 4), mese: a.mese_riferimento } : ricvMeseDi(a.data);
-    metti({ dip: a.dipendente_id, anno: m && m.anno, mese: m && m.mese, importo: +a.importo, data: String(a.data || '').slice(0, 10), fonte: 'acconto', certa: /bonif/i.test(a.modalita || ''), id: 'a' + a.id });
+    metti({ dip: a.dipendente_id, anno: m && m.anno, mese: m && m.mese, importo: +a.importo, data: String(a.data || '').slice(0, 10), fonte: 'acconto', certa: /bonif/i.test(a.modalita || ''), id: 'a' + a.id, causale: a.causale || 'stipendio', accontoId: a.id });
   });
   (r[3] || []).forEach(function(l){ metti({ dip: l.dipendente_id, anno: l.anno, mese: l.mese, importo: +l.bonifico, data: String(l.liquidato_il || '').slice(0, 10), fonte: 'saldo', certa: true, id: 'l' + l.dipendente_id + l.anno + l.mese }); });
   (r[1] || []).forEach(function(d){ if(d.categoria && !/busta/i.test(d.categoria)) return; metti({ dip: d.dipendente_id, anno: d.anno, mese: d.mese, importo: +d.netto_busta, data: '', fonte: 'busta', id: 'b' + d.dipendente_id + d.anno + d.mese + d.netto_busta }); });
@@ -40300,7 +40309,17 @@ async function ricvCaricaPaghe(){
   P.attesi = A.filter(function(o){ var k = chiave(o); if(!o.data && conData[k]) return false; if(visti[k + o.fonte + o.data]) return false; visti[k + o.fonte + o.data] = 1; return true; });
   // già collegati in Presenze: quelle attese sono coperte
   P.pbs = r[5] || [];
-  P.pbs.forEach(function(b){ var imp = Math.abs(+b.importo || 0); var a = P.attesi.find(function(o){ return !o.coperto && o.dip === b.dipendente_id && o.anno === b.anno_riferimento && o.mese === b.mese_riferimento && Math.abs(o.importo - imp) <= 1; }); if(a) a.coperto = true; });
+  // v10.72.0: un bonifico collegato copre solo un pagamento atteso della STESSA voce. Con il riferimento
+  // al pagamento (acconto_id) copre quello; altrimenti uno stipendio copre solo attese di stipendio
+  // (busta, saldo, acconto sullo stipendio, compenso) e una 13ª solo una 13ª. Prima un bonifico di
+  // stipendio poteva «coprire» la 13ª dello stesso mese, e viceversa.
+  P.pbs.forEach(function(b){
+    var imp = Math.abs(+b.importo || 0), stip = ricvPbsStipendio(b);
+    var a = b.acconto_id ? P.attesi.find(function(o){ return !o.coperto && o.accontoId === b.acconto_id; }) : null;
+    if(!a) a = P.attesi.find(function(o){ return !o.coperto && o.dip === b.dipendente_id && o.anno === b.anno_riferimento && o.mese === b.mese_riferimento && Math.abs(o.importo - imp) <= 1
+      && (stip ? ricvAttesaStipendio(o) : o.causale === b.causale); });
+    if(a) a.coperto = true;
+  });
   return P;
 }
 
@@ -40336,7 +40355,7 @@ function ricvStipProposte(M, ctx){
   if(!out.length && !scartato){
     var chi = ricvStipChi(M, P);
     if(chi){
-      var p = P.prof[chi.dip], m = ricvStipMeseProbabile(M, P, chi.dip), gia = P.pbs.filter(function(b){ return b.dipendente_id === chi.dip && b.anno_riferimento === m.anno && b.mese_riferimento === m.mese && String(b.movimento_banca_id) !== String(M.id); });
+      var p = P.prof[chi.dip], m = ricvStipMeseProbabile(M, P, chi.dip), gia = P.pbs.filter(function(b){ return ricvPbsStipendio(b) && b.dipendente_id === chi.dip && b.anno_riferimento === m.anno && b.mese_riferimento === m.mese && String(b.movimento_banca_id) !== String(M.id); });
       var mot = ['La causale cita ' + chi.come, 'Mese di competenza: ' + ricvMeseNome(m.mese, m.anno) + ' (' + m.come + ')'];
       var busta = P.attesi.find(function(o){ return o.dip === chi.dip && o.anno === m.anno && o.mese === m.mese && o.fonte === 'busta'; });
       var pti = chi.pieno ? (m.storico ? 95 : 75) : 55;
@@ -40366,7 +40385,7 @@ function ricvStipChi(M, P){
 // il mese a cui si riferisce: come gli altri bonifici dello stesso dipendente, altrimenti il mese prima (se pagato entro il 20)
 function ricvStipMeseProbabile(M, P, dip){
   var conta = {}, d0 = ricvMeseDi(M.data), g = +M.data.slice(8, 10);
-  P.pbs.forEach(function(b){ if(b.dipendente_id !== dip || !b.data_movimento) return; var m = ricvMeseDi(b.data_movimento); var sc = (m.anno * 12 + m.mese) - (b.anno_riferimento * 12 + b.mese_riferimento); if(sc >= 0 && sc <= 2) conta[sc] = (conta[sc] || 0) + 1; });
+  P.pbs.forEach(function(b){ if(b.dipendente_id !== dip || !b.data_movimento || !ricvPbsStipendio(b)) return; var m = ricvMeseDi(b.data_movimento); var sc = (m.anno * 12 + m.mese) - (b.anno_riferimento * 12 + b.mese_riferimento); if(sc >= 0 && sc <= 2) conta[sc] = (conta[sc] || 0) + 1; });
   var tot = Object.keys(conta).reduce(function(s, k){ return s + conta[k]; }, 0), sc = null, come = '';
   var storico = false;
   if(tot >= 2 && ricvMax(conta) >= 0.7){ sc = +ricvPiu(conta); come = 'come gli altri suoi bonifici'; storico = true; }
@@ -40380,7 +40399,8 @@ async function ricvCollegaStipendio(key, s, opz){
   var R = ricvTrovaRaw(key); if(!R || R.fonte !== 'banca') return false;
   var M = ricvMov(R.m, 'banca'), id = null;
   try{
-    var r = await sbFetch('presenze_bonifici_stipendio', { method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify({ dipendente_id: s.dip, movimento_banca_id: String(M.id), mese_riferimento: s.mese, anno_riferimento: s.anno, importo: Math.abs(M.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: M.descrizione, data_movimento: M.data }) });
+    var voce = ricvVoceDaAttesa(s.attesa); // v10.72.0: una 13ª resta 13ª, con il riferimento al suo pagamento
+    var r = await sbFetch('presenze_bonifici_stipendio', { method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify({ dipendente_id: s.dip, movimento_banca_id: String(M.id), mese_riferimento: s.mese, anno_riferimento: s.anno, importo: Math.abs(M.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: M.descrizione, data_movimento: M.data, causale: voce.causale, acconto_id: voce.acconto_id }) });
     id = r && r[0] && r[0].id;
   }catch(e){
     // 21/10/2026: «duplicate key» = il bonifico è GIÀ collegato a questa persona e a questo mese
@@ -42423,7 +42443,7 @@ async function rcoCaricaPresenze(forza){
   try{
     var res = await Promise.all([
       sbFetch('presenze_profili?select=id,nome,cognome,ruolo,attivo,eliminato,data_fine_rapporto,iban,netto_fisso_mensile').catch(function(){ return []; }),
-      sbFetch('presenze_bonifici_stipendio?select=dipendente_id,anno_riferimento,mese_riferimento,importo&anno_riferimento=gte.' + a).catch(function(){ return []; }),
+      sbFetchAll('presenze_bonifici_stipendio?select=dipendente_id,anno_riferimento,mese_riferimento,importo&causale=eq.stipendio&anno_riferimento=gte.' + a).catch(function(){ return []; }), // v10.72.0
       sbFetch('presenze_liquidazioni?select=dipendente_id,anno,mese,bonifico&anno=gte.' + a).catch(function(){ return []; }),
       sbFetch('presenze_compensi_soci?select=dipendente_id,anno,mese,netto&anno=gte.' + a).catch(function(){ return []; })
     ]);
