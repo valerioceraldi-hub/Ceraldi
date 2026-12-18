@@ -1,6 +1,6 @@
 // @ts-nocheck
 // ══════════════════════════════════════════════════════════════════════
-// CENTRALINA NOTIFICHE — Ceraldi (20/09/2026, aggiornata 23/09, 26/09, 06/10, 07/10, 20/10, 05/11, 30/11 e 05/12/2026)
+// CENTRALINA NOTIFICHE — Ceraldi (20/09/2026, aggiornata 23/09, 26/09, 06/10, 07/10, 20/10, 05/11, 30/11, 05/12 e 18/12/2026)
 //
 // Un solo punto da cui esce OGNI avviso delle app Ceraldi. Scrive la
 // notifica nella tabella `notifiche` e prova a consegnarla con push web
@@ -271,7 +271,17 @@ function serveRiserva(ultime: { confermata_il: string | null }[] | null, errore:
   if (!ultime || ultime.length < MANCATE_PER_RISERVA) return false;
   return !ultime.some((r) => !!r.confermata_il);
 }
-async function riservaNecessaria(db: any, persone: string[], tokens: string[], tabella: string | null) {
+// 18/12/2026 (Valerio: «non far perdere le push»): il Telegram di riserva torna per TUTTI gli avvisi
+// che hanno un Telegram. Misura dall'08/12 al 18/12 sugli avvisi SENZA riserva (regola del 30/11):
+// 53 su 214 non sono comparsi entro 150 secondi (35 mai, 18 ore dopo) e nessuno ha avuto il Telegram;
+// nessuno di quei 53 era arrivato al telefono entro 150 secondi, quindi il doppione del 30/11
+// (notifica mostrata ma conferma in ritardo) non si è più visto da quando la conferma la manda sw.js.
+// Doppioni possibili restano solo se iOS consegna una push «bloccata» ore dopo (4 casi in 18 giorni,
+// stessa causa corretta in #58). La vecchia regola resta sotto, non più usata.
+async function riservaNecessaria(_db: any, _persone: string[], _tokens: string[], _tabella: string | null) {
+  return true;
+}
+async function riservaNecessaria30_11(db: any, persone: string[], tokens: string[], tabella: string | null) {
   if (tabella && SEMPRE_RISERVA.includes(tabella)) return true;
   if (!persone.length) return true;
   try {
