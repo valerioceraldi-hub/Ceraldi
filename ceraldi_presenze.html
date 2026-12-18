@@ -1950,6 +1950,8 @@ html[data-theme="dark"] .theme-seg button.on{background:#48484A}
 .am-quota{font-size:13px;font-weight:700;color:var(--accent);flex-shrink:0}
 .am-dip-importo{width:92px;flex-shrink:0;border:1.5px solid var(--border);border-radius:10px;padding:8px 10px;font-size:15px;font-weight:600;text-align:right;background:var(--ds-field);color:var(--text);font-family:inherit}
 .am-dip-importo:focus{border-color:var(--accent);outline:none}
+.am-riga .am-dip-contanti{display:none}.am-lista.misto .am-riga{flex-wrap:wrap}.am-lista.misto .am-dip-importo,.am-lista.misto .am-dip-contanti{width:calc(50% - 6px)}
+.am-lista.misto .am-nome{flex-basis:calc(100% - 40px)}
 .am-griglia{display:grid;grid-template-columns:1fr 1fr;gap:8px 10px}
 .am-campo{display:flex;flex-direction:column;gap:4px;min-width:0}
 .am-campo>span{font-size:11.5px;font-weight:600;color:var(--muted)}
@@ -3469,7 +3471,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v90</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v91</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -5230,9 +5232,14 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
         <button type="button" class="btn-sm" id="am-modo-custom-btn" onclick="amSetModoImporto('personalizzato')"><b>Diverso per ognuno</b><small>Scrivi la cifra accanto a ogni nome</small></button>
       </div>
       <div id="am-importo-unico-wrap" class="am-unico" style="display:none">
-        <span class="am-eur">€</span>
+        <span class="am-eur" id="am-unico-ico">€</span>
         <input type="number" id="am-importo-unico" inputmode="decimal" placeholder="0,00" step="0.01" min="0" oninput="amAggiornaRiepilogo()">
-        <span class="am-cad">a testa</span>
+        <span class="am-cad" id="am-unico-cad">a testa</span>
+      </div>
+      <div id="am-contanti-unico-wrap" class="am-unico" style="display:none">
+        <span class="am-eur">💵</span>
+        <input type="number" id="am-contanti-unico" inputmode="decimal" placeholder="0,00" step="0.01" min="0" oninput="amAggiornaRiepilogo()">
+        <span class="am-cad">contanti a testa</span>
       </div>
 
       <div class="am-step"><span class="am-n">2</span><span id="am-dip-lbl">Dipendenti</span>
@@ -5254,9 +5261,10 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
           <select class="field-inp" id="am-mese-rif"></select></label>
         <label class="am-campo"><span>Data</span><input class="field-inp" type="date" id="am-data"></label>
         <label class="am-campo"><span>Pagato in</span>
-          <select class="field-inp" id="am-modalita">
+          <select class="field-inp" id="am-modalita" onchange="amSetModoImporto(_amModoImporto)">
             <option value="contanti">💵 Contanti</option>
             <option value="bonifico">🏦 Bonifico</option>
+            <option value="misto">🏦 + 💵 Bonifico e contanti</option>
           </select></label>
         <label class="am-campo am-largo"><span>Nota per tutti (facoltativa)</span><input class="field-inp" type="text" id="am-note" placeholder="es. anticipo di settembre"></label>
       </div>
@@ -30665,7 +30673,8 @@ async function apriAccontoMassivo() {
       <input type="checkbox" class="am-dip-cb" value="${d.id}" onchange="amAggiornaRiepilogo()">
       <span class="am-nome">${esc(d.nome+(d.cognome?' '+d.cognome:''))}</span>
       <span class="am-quota"></span>
-      <input type="number" inputmode="decimal" class="am-dip-importo" placeholder="€ 0" step="0.01" min="0" onclick="event.stopPropagation()" oninput="const c=this.closest('label').querySelector('.am-dip-cb');c.checked=parseFloat(this.value)>0;amAggiornaRiepilogo()">
+      <input type="number" inputmode="decimal" class="am-dip-importo" placeholder="€ 0" step="0.01" min="0" onclick="event.stopPropagation()" oninput="amRigaInput(this)">
+      <input type="number" inputmode="decimal" class="am-dip-importo am-dip-contanti" placeholder="💵 contanti" step="0.01" min="0" onclick="event.stopPropagation()" oninput="amRigaInput(this)">
     </label>`).join('');
   $('am-causale').value = 'stipendio';
   $('am-modalita').value = 'contanti';
@@ -30682,6 +30691,22 @@ async function apriAccontoMassivo() {
   openSheet('sh-accontoMassivo');
 }
 
+// v90: «Bonifico e contanti» anche nell'invio a più dipendenti (come nella scheda singola).
+// Un solo punto che legge le cifre: riepilogo e salvataggio usano questo.
+const _amMisto = () => $('am-modalita') && $('am-modalita').value === 'misto';
+const _amNum = el => Math.round((parseFloat(el && el.value) || 0) * 100) / 100;
+function amImportiRiga(r) { // r = <label class="am-riga">
+  if (_amModoImporto === 'uguale') {
+    const b = _amNum($('am-importo-unico')), c = _amMisto() ? _amNum($('am-contanti-unico')) : 0;
+    return _amMisto() ? { bonifico: b, contanti: c, tot: Math.round((b + c) * 100) / 100 } : { unico: b, tot: b };
+  }
+  const v = _amNum(r.querySelector('.am-dip-importo:not(.am-dip-contanti)')), c = _amMisto() ? _amNum(r.querySelector('.am-dip-contanti')) : 0;
+  return _amMisto() ? { bonifico: v, contanti: c, tot: Math.round((v + c) * 100) / 100 } : { unico: v, tot: v };
+}
+function amRigaInput(inp) {
+  const r = inp.closest('label'), cb = r.querySelector('.am-dip-cb');
+  cb.checked = amImportiRiga(r).tot > 0; amAggiornaRiepilogo();
+}
 function selezionaTuttiAmDip(sel) {
   document.querySelectorAll('.am-dip-cb').forEach(cb => { cb.checked = sel; });
   amAggiornaRiepilogo();
@@ -30737,15 +30762,23 @@ function amSetModoImporto(modo) {
   const inputUnico = $('am-importo-unico');
   const wrapUnico = $('am-importo-unico-wrap');
   if (modo !== 'uguale' && inputUnico) inputUnico.blur();
+  const misto = _amMisto();
   if (wrapUnico) wrapUnico.style.display = modo === 'uguale' ? 'flex' : 'none';
+  if ($('am-contanti-unico-wrap')) $('am-contanti-unico-wrap').style.display = modo === 'uguale' && misto ? 'flex' : 'none';
+  if ($('am-unico-ico')) $('am-unico-ico').textContent = misto ? '🏦' : '€';
+  if ($('am-unico-cad')) $('am-unico-cad').textContent = misto ? 'bonifico a testa' : 'a testa';
   document.querySelectorAll('.am-dip-importo').forEach(inp => {
-    if (modo !== 'personalizzato') inp.blur();
-    inp.style.display = modo === 'personalizzato' ? 'block' : 'none';
-    if (modo === 'uguale') inp.value = '';
+    const eContanti = inp.classList.contains('am-dip-contanti');
+    const vedi = modo === 'personalizzato' && (!eContanti || misto);
+    if (!vedi) inp.blur();
+    inp.style.display = vedi ? 'block' : 'none';
+    if (modo === 'uguale' || (eContanti && !misto)) inp.value = '';
+    if (!eContanti) inp.placeholder = misto ? '🏦 bonifico' : '€ 0';
   });
+  if (!misto && $('am-contanti-unico')) $('am-contanti-unico').value = '';
   const lbl = $('am-dip-lbl');
   if (lbl) lbl.textContent = modo === 'uguale' ? 'A chi lo dai' : 'A chi e quanto';
-  const _lista = $('am-dip-list'); if (_lista) _lista.classList.toggle('diverso', modo === 'personalizzato');
+  const _lista = $('am-dip-list'); if (_lista) { _lista.classList.toggle('diverso', modo === 'personalizzato'); _lista.classList.toggle('misto', modo === 'personalizzato' && misto); }
   hideMsg('am-msg');
   amAggiornaRiepilogo();
 }
@@ -30753,30 +30786,23 @@ function amSetModoImporto(modo) {
 function amAggiornaRiepilogo() {
   const el = $('am-riepilogo');
   if (!el) return;
-  let n = 0, tot = 0;
-  if (_amModoImporto === 'uguale') {
-    const importoUnico = parseFloat($('am-importo-unico') && $('am-importo-unico').value) || 0;
-    n = document.querySelectorAll('.am-dip-cb:checked').length;
-    tot = n * importoUnico;
-  } else {
-    document.querySelectorAll('.am-dip-cb:checked').forEach(cb => {
-      const inp = cb.closest('label').querySelector('.am-dip-importo');
-      const v = parseFloat(inp && inp.value) || 0;
-      if (v > 0) { n++; tot += v; }
-    });
-  }
+  let n = 0, tot = 0, totB = 0, totC = 0;
+  document.querySelectorAll('.am-dip-cb:checked').forEach(cb => {
+    const x = amImportiRiga(cb.closest('label'));
+    if (x.tot > 0) { n++; tot += x.tot; totB += x.bonifico || 0; totC += x.contanti || 0; }
+  });
+  tot = Math.round(tot * 100) / 100;
   // 2.3: riepilogo sempre visibile sopra il pulsante, con il tipo di divisione
   const _eur = v => '€ ' + v.toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const _unico = parseFloat($('am-importo-unico') && $('am-importo-unico').value) || 0;
   document.querySelectorAll('.am-riga').forEach(r => {
     const on = r.querySelector('.am-dip-cb').checked;
     r.classList.toggle('on', on);
-    const q = r.querySelector('.am-quota');
-    if (q) q.textContent = (_amModoImporto === 'uguale' && on && _unico > 0) ? _eur(_unico) : '';
+    const q = r.querySelector('.am-quota'), x = amImportiRiga(r);
+    if (q) q.textContent = (_amModoImporto === 'uguale' && on && x.tot > 0) ? _eur(x.tot) : '';
   });
   const _tipo = _amModoImporto === 'uguale' ? '<span class="am-tag">Uguale per tutti</span>' : '<span class="am-tag diverso">Importi diversi</span>';
   el.innerHTML = n
-    ? _tipo + '<span><b>' + n + '</b> dipendent' + (n === 1 ? 'e' : 'i') + ' · totale <b>' + _eur(tot) + '</b></span>'
+    ? _tipo + '<span><b>' + n + '</b> dipendent' + (n === 1 ? 'e' : 'i') + ' · totale <b>' + _eur(tot) + '</b>' + (_amMisto() ? ' (🏦 ' + _eur(totB) + ' + 💵 ' + _eur(totC) + ')' : '') + '</span>'
     : _tipo + '<span class="am-vuoto">' + (_amModoImporto === 'uguale' ? 'Scrivi la cifra e scegli i dipendenti' : 'Scrivi la cifra accanto ai nomi') + '</span>';
   const _b = $('am-btn-invia');
   if (_b && !_inviandoAccontoMassivo) _b.innerHTML = n ? '&#x2713; Invia ' + _eur(tot) + ' a ' + n + (n === 1 ? ' dipendente' : ' dipendenti') : '&#x2713; Invia';
@@ -30801,17 +30827,14 @@ async function salvaAccontoMassivo() {
   // bloccante — così si può spuntare "tutti" e lasciare a zero chi quel
   // giro non deve ricevere nulla, invece di doverlo deselezionare a mano.
   const righe = [];
-  if (_amModoImporto === 'uguale') {
-    const importoUnico = parseFloat($('am-importo-unico').value) || 0;
-    if (importoUnico <= 0) { showMsg('am-msg','Inserisci l\'importo da dare a ciascuno','err'); return; }
-    document.querySelectorAll('.am-dip-cb:checked').forEach(cb => { righe.push({ dipId: cb.value, importo: importoUnico }); });
-  } else {
-    document.querySelectorAll('.am-dip-cb:checked').forEach(cb => {
-      const inp = cb.closest('label').querySelector('.am-dip-importo');
-      const importo = parseFloat(inp && inp.value) || 0;
-      if (importo > 0) righe.push({ dipId: cb.value, importo });
-    });
-  }
+  if (_amModoImporto === 'uguale' && !(amImportiRiga(null).tot > 0)) { showMsg('am-msg', _amMisto() ? 'Scrivi quanto dai a ciascuno con bonifico e/o in contanti' : 'Inserisci l\'importo da dare a ciascuno', 'err'); return; }
+  document.querySelectorAll('.am-dip-cb:checked').forEach(cb => {
+    const x = amImportiRiga(cb.closest('label'));
+    if (!(x.tot > 0)) return;
+    // v90: le parti del pagamento — una riga per il bonifico e una per i contanti (solo quelle > 0), come nella scheda singola
+    const parti = _amMisto() ? [['bonifico', x.bonifico], ['contanti', x.contanti]].filter(q => q[1] > 0).map(q => ({ modalita: q[0], importo: q[1] })) : [{ modalita, importo: x.unico }];
+    righe.push({ dipId: cb.value, importo: x.tot, parti });
+  });
   if (!righe.length) { showMsg('am-msg','Seleziona almeno un dipendente e indica un importo per lui','err'); return; }
 
   _inviandoAccontoMassivo = true;
@@ -30840,25 +30863,34 @@ async function salvaAccontoMassivo() {
         const dip = _amAccDipendenti.find(d => d.id === riga.dipId);
         const nomeDip = dip ? dip.nome+(dip.cognome?' '+dip.cognome:'') : '';
         const vocabolarioTipo = (vocabolarioBase[causale] || 'un pagamento') + (causale === 'stipendio' ? meseRifLbl : '');
-        let accontoIns = null;
+        const notaParti = riga.parti.length > 1 ? 'Pagato in due parti: bonifico ' + _accSplitEur(riga.parti[0].importo) + ' + contanti ' + _accSplitEur(riga.parti[1].importo) + '.' : '';
+        const notaRiga = [note, notaParti].filter(Boolean).join(' — ') || null;
+        const fatti = [];
         try {
-          accontoIns = await DB.acconti.insert({
-            dipendente_id: riga.dipId,
-            importo: riga.importo, data,
-            causale, modalita,
-            mese_riferimento: meseRif, anno_riferimento: annoRif,
-            note: note || null,
-            registrato_da: ME.id,
-            letto_dip: false
-          });
-        } catch (eIns) { throw eIns; }
-        const accontoIdIns = accontoIns && accontoIns[0] && accontoIns[0].id;
-        if (modalita === 'contanti' && accontoIdIns) {
-          await presenzeScriviPrimaNota({
-            origineEsterna: 'presenze_acconto_'+accontoIdIns,
-            data, importo: riga.importo, fonte: _amAccFonte,
-            descrizione: nomeDip+' — '+vocabolarioTipo
-          });
+          for (const parte of riga.parti) {
+            const accontoIns = await DB.acconti.insert({
+              dipendente_id: riga.dipId,
+              importo: parte.importo, data,
+              causale, modalita: parte.modalita,
+              mese_riferimento: meseRif, anno_riferimento: annoRif,
+              note: notaRiga,
+              registrato_da: ME.id,
+              letto_dip: false
+            });
+            const accontoIdIns = accontoIns && accontoIns[0] && accontoIns[0].id;
+            if (accontoIdIns) fatti.push(accontoIdIns);
+            if (parte.modalita === 'contanti' && accontoIdIns) {
+              await presenzeScriviPrimaNota({
+                origineEsterna: 'presenze_acconto_'+accontoIdIns,
+                data, importo: parte.importo, fonte: _amAccFonte,
+                descrizione: nomeDip+' — '+vocabolarioTipo
+              });
+            }
+          }
+        } catch (eIns) {
+          // mai a metà: se la seconda parte non si salva, si toglie anche la prima
+          for (const id of fatti) { try { await presenzeEliminaPrimaNota('presenze_acconto_' + id); await sb.from('presenze_acconti').delete().eq('id', id); } catch (_) {} }
+          throw eIns;
         }
         const tgTestoAcc = '💶 <b>Ceraldi Presenze</b>\n\n'
           + 'Ciao <b>'+escTG(nomeDip)+'</b>, hai ricevuto '+vocabolarioTipo+'.\n'
