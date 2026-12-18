@@ -252,7 +252,7 @@
       var mid = dIso + '_-' + imp.toFixed(2) + '_VSDISP_RIF_' + ricIdN;
       movBanca.push({ id: mid, data: dIso, importo: -imp, descrizione: desc, tipo: 'uscita', sottotipo: 'Bonifico', banca: back === 1 && k % 2 === 0 ? 'SumUp' : 'BPM', abbinata: false });
       movBanca.push({ id: mid + '_c', data: dIso, importo: -1.1, descrizione: 'VS.DISP. RIF. MB0B' + (70000000 + ricIdN) + ' FAVORE ' + d.cognome.toUpperCase() + ' ' + d.nome.toUpperCase() + ' - ADD.SPE', tipo: 'uscita', sottotipo: 'Bonifico', banca: 'BPM' });
-      if (back >= 3) bonStip.push({ id: 1 + bonStip.length, dipendente_id: d.id, movimento_banca_id: mid, mese_riferimento: mm, anno_riferimento: aa, importo: imp, confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: desc, data_movimento: dIso, creato_il: new Date(gp.getTime() + 5 * 86400000).toISOString() });
+      if (back >= 3) bonStip.push({ id: 1 + bonStip.length, dipendente_id: d.id, movimento_banca_id: mid, mese_riferimento: mm, anno_riferimento: aa, importo: imp, confermato: true, fonte_copertura: 'bonifico', causale: 'stipendio', descrizione_movimento: desc, data_movimento: dIso, creato_il: new Date(gp.getTime() + 5 * 86400000).toISOString() });
     });
   }
   // un bonifico a nome di un dipendente che non è uno stipendio (rimborso)
@@ -460,6 +460,7 @@
       if (row.creato_il === undefined) row.creato_il = now;
       if (row.created_at === undefined) row.created_at = now;
       if (t === 'presenze_documenti' && row.inviato_dip === undefined) row.inviato_dip = true;
+      if (t === 'presenze_bonifici_stipendio' && row.causale === undefined) row.causale = 'stipendio'; // v88: come il default del database
       arr.push(row); out.push(row); regTrigger(t, 'insert', null, row);
     }
     return this.ret ? this._fin(out) : { data: null, error: null };
@@ -3452,7 +3453,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v87</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v88</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -5904,7 +5905,7 @@ async function presenzeCalcolaRiconciliazioneBonifici(){
     const [{ data: movs }, { data: giaAssegnati }] = await Promise.all([
       sb.from('movimenti_banca').select('id,data,importo,descrizione,tipo')
         .eq('tipo','uscita').gte('data', finMin.dal).lte('data', finMax.al),
-      sb.from('presenze_bonifici_stipendio').select('movimento_banca_id')
+      _tuttePagineQ(sb.from('presenze_bonifici_stipendio').select('movimento_banca_id')) // v88: a blocchi da 1.000
     ]);
     const assegnatiSet = new Set((giaAssegnati||[]).map(r => r.movimento_banca_id));
     const movsUtili = (movs||[]).filter(m => !_rsbECommissione(m.descrizione) && !assegnatiSet.has(m.id));
@@ -6074,10 +6075,17 @@ function _iconaCedolino(dipId, mese, anno){
   return `<button onclick="event.stopPropagation();apriDocumento('${doc.url}','${esc(doc.nome||'cedolino.pdf')}')" title="Vedi il cedolino" style="border:none;background:none;padding:2px 4px;cursor:pointer;font-size:15px;line-height:1">📄</button>`;
 }
 
+// v88 (18/12/2026): un bonifico collegato conta come STIPENDIO del mese solo se
+// la sua causale è 'stipendio' (le righe senza causale valgono stipendio). 13ª,
+// 14ª, TFR, ferie… collegati non fanno mai risultare uno stipendio pagato in più.
+// Unica regola: le letture dal database usano .eq('causale','stipendio'), i dati
+// già in memoria (RIC.D.bon) questa funzione.
+function pbsEStipendio(b) { return !!b && (b.causale == null || b.causale === 'stipendio'); }
+
 async function presenzeCalcolaPartitario(dipId){
   const [{ data: cedolini }, { data: bonifici }, { data: portaf }] = await Promise.all([
     sb.from('presenze_documenti').select('mese,anno,netto_busta').eq('dipendente_id',dipId).eq('categoria','busta_paga').not('netto_busta','is',null),
-    sb.from('presenze_bonifici_stipendio').select('*').eq('dipendente_id',dipId),
+    sb.from('presenze_bonifici_stipendio').select('*').eq('dipendente_id',dipId).eq('causale','stipendio'),
     sb.from('presenze_portafoglio_movimenti').select('*').eq('dipendente_id',dipId)
   ]);
   const righe = (cedolini||[]).map(c => {
@@ -6117,7 +6125,7 @@ async function presenzeQuadroDipendente(dipId, meseCentro, annoCentro){
   }
   const [{ data: cedolini }, { data: confermati }] = await Promise.all([
     sb.from('presenze_documenti').select('mese,anno,netto_busta').eq('dipendente_id',dipId).eq('categoria','busta_paga'),
-    sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo').eq('dipendente_id',dipId)
+    sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo').eq('dipendente_id',dipId).eq('causale','stipendio')
   ]);
   const cedMap = {}; (cedolini||[]).forEach(c => { if(c.netto_busta!=null) cedMap[c.mese+'|'+c.anno] = parseFloat(c.netto_busta); });
   const confMap = {};
@@ -14312,7 +14320,7 @@ function ricPartitario(dip, D) {
   D = D || RIC.D;
   const oggi = todayISO(), ym = oggi.slice(0, 7), ay = +oggi.slice(0, 4), my = +oggi.slice(5, 7), gg = +oggi.slice(8, 10);
   const ced = D.ced.filter(c => c.dipendente_id === dip.id);
-  const bon = D.bon.filter(b => b.dipendente_id === dip.id);
+  const bon = D.bon.filter(b => b.dipendente_id === dip.id && pbsEStipendio(b)); // v88: solo stipendi (13ª, TFR… non pagano il cedolino)
   const ecc = D.ecc.filter(e => e.dipendente_id === dip.id);
   const noCed = new Set(ecc.filter(e => e.tipo === 'nessun_cedolino').map(e => _rK(e.mese, e.anno)));
   const nonStip = new Set(D.ecc.filter(e => e.tipo === 'non_stipendio').map(e => e.movimento_banca_id));
@@ -14412,7 +14420,7 @@ function ricPartitario(dip, D) {
     const km = m === 12 ? _rK(1, a + 1) : k + 1; k = km;
   }
   // bonifici collegati a mesi fuori periodo non possono esserci (il periodo li include); movimenti usati due volte:
-  const usi = {}; D.bon.forEach(b => { if (b.movimento_banca_id) (usi[b.movimento_banca_id] = usi[b.movimento_banca_id] || []).push(b); });
+  const usi = {}; D.bon.forEach(b => { if (b.movimento_banca_id && pbsEStipendio(b)) (usi[b.movimento_banca_id] = usi[b.movimento_banca_id] || []).push(b); }); // v88: due cedolini sullo stesso bonifico
   bon.forEach(b => { if (b.movimento_banca_id && usi[b.movimento_banca_id].length > 1) add('err', 'Movimento usato due volte', 'Il bonifico del ' + _rD(b.data_movimento) + ' (' + _rE(b.importo) + ') è collegato a ' + usi[b.movimento_banca_id].length + ' cedolini.', 'Lascialo su un solo cedolino (Storico → annulla).', b.mese_riferimento, b.anno_riferimento); });
   // bonifici a nome del dipendente mai collegati (dal primo mese analizzato)
   liberi.filter(mv => !liberiUsati.has(mv.id)).forEach(mv => add('warn', 'Bonifico non collegato', 'Il ' + _rD(mv.data) + ' c\'è un bonifico di ' + _rE(Math.abs(mv.importo)) + ' a suo nome che non è collegato a nessun cedolino.', 'Collegalo al mese giusto oppure segnalo come "non è uno stipendio".', null, null));
@@ -14661,7 +14669,7 @@ async function ricCollegaApri(dipId, m, a, mv) {
   const render = () => {
     const [aa, mm] = ($('ric-cl-mese') ? $('ric-cl-mese').value : a + '-' + String(m).padStart(2, '0')).split('-').map(Number);
     const c = D.ced.filter(x => x.dipendente_id === dipId && x.mese === mm && x.anno === aa)[0] || null;
-    const gia = _rr2(D.bon.filter(b => b.dipendente_id === dipId && b.mese_riferimento === mm && b.anno_riferimento === aa && b.fonte_copertura !== 'portafoglio').reduce((s, b) => s + (+b.importo || 0), 0));
+    const gia = _rr2(D.bon.filter(b => b.dipendente_id === dipId && b.mese_riferimento === mm && b.anno_riferimento === aa && b.fonte_copertura !== 'portafoglio' && pbsEStipendio(b)).reduce((s, b) => s + (+b.importo || 0), 0));
     $('ric-cl-conf').innerHTML = '<div class="ric-flow">' + ricCedHtml(ricNome(dip), c, mm, aa, gia ? 'già collegati ' + _rE(gia) : '') + '<div class="ric-flow-link"><span>pagato con</span></div>' + ricMovHtml(mv, { ibanDip: dip && dip.iban }) + '</div>'
       + `<div class="ric-perche"><div class="ric-lbl">Controlli</div>${ricMotivi(mv, dip, mm, aa, c ? parseFloat(c.netto_busta) - gia : null)}</div>`
       + ricEsitoHtml(c && c.netto_busta != null ? parseFloat(c.netto_busta) : null, gia + Math.abs(+mv.importo))
@@ -15163,7 +15171,7 @@ if (typeof caricaDocumentiDip === 'function') {
       if (!ME || ME.ruolo === 'admin') return r;
       const [{ data: ced }, { data: bon }] = await Promise.all([
         sb.from('presenze_documenti').select('id,mese,anno,netto_busta').eq('dipendente_id', ME.id).eq('categoria', 'busta_paga'),
-        sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo,data_movimento,fonte_copertura').eq('dipendente_id', ME.id)]);
+        sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo,data_movimento,fonte_copertura').eq('dipendente_id', ME.id).eq('causale', 'stipendio')]);
       (ced || []).forEach(c => {
         const b = (bon || []).filter(x => x.mese_riferimento === c.mese && x.anno_riferimento === c.anno);
         if (!b.length) return;
@@ -25026,7 +25034,7 @@ async function presenzeCedoliniNonRiconciliati(){
   try {
     const [{ data: cedolini }, { data: coperture }, { data: dips }, { data: portaf }, { data: rnote }] = await Promise.all([
       sb.from('presenze_documenti').select('dipendente_id,mese,anno,netto_busta').eq('categoria','busta_paga').not('netto_busta','is',null),
-      sb.from('presenze_bonifici_stipendio').select('dipendente_id,mese_riferimento,anno_riferimento,importo'),
+      _tuttePagineQ(sb.from('presenze_bonifici_stipendio').select('dipendente_id,mese_riferimento,anno_riferimento,importo').eq('causale','stipendio')), // v88
       sb.from('presenze_profili').select('id,nome,cognome').eq('attivo',true),
       sb.from('presenze_portafoglio_movimenti').select('dipendente_id,importo,causale'),
       sb.from('presenze_riconciliazione_note').select('dipendente_id,importo,note')
@@ -25088,7 +25096,7 @@ async function presenzeCercaCandidatiCedolino(dipId, mese, anno, mancante){
     // descrizione) ha sempre sottotipo='Bonifico', senza eccezioni — quindi
     // filtrare per questo campo è sicuro, non nasconde nessun bonifico reale.
     sb.from('movimenti_banca').select('id,data,importo,descrizione,tipo,sottotipo').eq('tipo','uscita').eq('sottotipo','Bonifico').gte('data',fin.dal).lte('data',fin.al),
-    sb.from('presenze_bonifici_stipendio').select('movimento_banca_id')
+    _tuttePagineQ(sb.from('presenze_bonifici_stipendio').select('movimento_banca_id')) // v88: a blocchi da 1.000
   ]);
   const assegnatiSet = new Set((giaAssegnati||[]).map(r=>r.movimento_banca_id));
   const candidati = (movs||[]).filter(m => {
@@ -25272,7 +25280,7 @@ async function caricaStipendi() {
     // senza dover aprire "Riconciliazione bonifici" a parte per saperlo.
     DB.safe(() => sb.from('presenze_bonifici_stipendio')
       .select('dipendente_id,importo,data_movimento,descrizione_movimento')
-      .eq('mese_riferimento',parseInt(m)).eq('anno_riferimento',parseInt(y)), null),
+      .eq('mese_riferimento',parseInt(m)).eq('anno_riferimento',parseInt(y)).eq('causale','stipendio'), null),
   ]);
   const cedoliniMeseMap = {};
   const cedoliniDocIdMap = {}; // dipendente_id -> id del documento (cedolino) di questo mese, per "Salda cedolino"
@@ -28957,7 +28965,7 @@ const _cedE = v => '€ ' + _cedR2(v).toLocaleString('it-IT', { minimumFractionD
 const _cedMM = m => String(m).padStart(2, '0');
 async function cedStatoPagamenti(dipId, mese, anno) {
   const [{ data: bon }, { data: port }, { data: note }, { data: liq }, { data: doc }] = await Promise.all([
-    sb.from('presenze_bonifici_stipendio').select('importo,fonte_copertura').eq('dipendente_id', dipId).eq('mese_riferimento', mese).eq('anno_riferimento', anno),
+    sb.from('presenze_bonifici_stipendio').select('importo,fonte_copertura').eq('dipendente_id', dipId).eq('mese_riferimento', mese).eq('anno_riferimento', anno).eq('causale', 'stipendio'),
     sb.from('presenze_portafoglio_movimenti').select('importo').eq('dipendente_id', dipId).eq('causale', 'eccedenza_bonifico_' + _cedMM(mese) + '_' + anno),
     sb.from('presenze_riconciliazione_note').select('importo,note').eq('dipendente_id', dipId),
     sb.from('presenze_liquidazioni').select('bonifico,contanti,importo_netto').eq('dipendente_id', dipId).eq('mese', mese).eq('anno', anno).maybeSingle(),
