@@ -3469,7 +3469,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v89</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v90</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -6907,8 +6907,9 @@ function showMsg(id, txt, tipo) {
 }
 function hideMsg(id) { $(id).className = 'msg'; }
 
-function openSheet(id)  { $(id).classList.add('on'); }
-function closeSheet(id) { const el = $(id); if (el && el._bloccato) return; el.classList.remove('on'); }
+// v90: la finestra aperta per ultima sta sempre sopra (stesso livello: conta l'ordine nella pagina)
+function openSheet(id)  { const el = $(id); if (!el.classList.contains('on') && el.parentNode && el.nextElementSibling) el.parentNode.appendChild(el); el.classList.add('on'); }
+function closeSheet(id) { const el = $(id); if (!el || el._bloccato) return; el.classList.remove('on'); } // v90: una finestra mai aperta non dà errore
 
 // Ricarica la pagina forzando lo scaricamento dell'ultima versione dal
 // server (bypassa la cache del browser aggiungendo un parametro sempre
@@ -14289,7 +14290,7 @@ async function _tuttePagineQ(q) {
 }
 async function _ricTutte(mk) { const out = []; for (let da = 0; da < 20000; da += 1000) { const { data, error } = await mk().range(da, da + 999); if (error) throw error; out.push(...(data || [])); if (!data || data.length < 1000) break; } return out; }
 async function ricCarica() {
-  const [prof, ced, bon, port, ecc, acc, rnote] = await Promise.all([
+  const [prof, ced, bon, port, ecc, acc, rnote, voci] = await Promise.all([
     _ricTutte(() => sb.from('presenze_profili').select('id,nome,cognome,ruolo,attivo,eliminato,percepisce_stipendio,iban,codice_fiscale,data_assunzione,data_fine_rapporto').order('id')),
     _ricTutte(() => sb.from('presenze_documenti').select('id,dipendente_id,mese,anno,netto_busta,url,nome_file,creato_il,versioni').eq('categoria', 'busta_paga').order('id')),
     _ricTutte(() => sb.from('presenze_bonifici_stipendio').select('*').order('id')),
@@ -14297,6 +14298,8 @@ async function ricCarica() {
     sb.from('presenze_riconciliazione_eccezioni').select('*').then(r => r.data || [], () => []),
     _ricTutte(() => sb.from('presenze_acconti').select('id,dipendente_id,importo,data,documento_id,modalita').not('documento_id', 'is', null).order('id')),
     sb.from('presenze_riconciliazione_note').select('dipendente_id,importo,note').then(r => r.data || [], () => []),
+    // v90: 13ª, 14ª, TFR, ferie… registrati con bonifico (da collegare al loro bonifico)
+    _ricTutte(() => sb.from('presenze_acconti').select('id,dipendente_id,importo,data,causale,modalita,mese_riferimento,anno_riferimento,periodo_anno_inizio,saldo_periodo,letto_dip,letto_il,note').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').order('id')),
   ]);
   // movimenti bancari collegati (per mostrare sempre i dati originali della banca)
   const ids = [...new Set(bon.map(b => b.movimento_banca_id).filter(Boolean))];
@@ -14317,7 +14320,7 @@ async function ricCarica() {
     const usati = new Set(bon.map(b => b.movimento_banca_id).filter(Boolean));
     liberi = liberi.filter(m => !usati.has(m.id) && !_rsbECommissione(m.descrizione));
   }
-  const D = { prof, ced, bon, port, ecc, acc, rnote, movById, bancaFinoAl, liberi, generato: new Date() };
+  const D = { prof, ced, bon, port, ecc, acc, rnote, voci, movById, bancaFinoAl, liberi, generato: new Date() };
   RIC.D = D;
   return D;
 }
@@ -14576,7 +14579,8 @@ rbRenderLista = async function () {
       else r.movimenti = r.movimenti.filter(m => !ricECausaleNonStipendio(m.descrizione));
       r.somma = _rr2(r.movimenti.reduce((s, m) => s + Math.abs(m.importo), 0)); r.diff = _rr2(r.somma - r.netto); r.stato = Math.abs(r.diff) <= 0.5 ? 'saldato' : r.diff < 0 ? 'aperto' : 'eccedenza';
       r.movimenti.forEach(m => mvVisti.add(m.id)); return r.movimenti.length > 0; }); }
-  const intro = ricIntro(`<b>Come funziona</b>Per ogni cedolino l'app cerca nell'estratto conto i bonifici fatti dal 1° al 25 del mese dopo e ti dice perché li propone. Tu confermi: niente viene collegato da solo.
+  const intro = ricIntro(`<b>Come funziona</b>L'app cerca nell'estratto conto i bonifici ai dipendenti e li abbina ai cedolini e alle voci registrate (13ª, 14ª, TFR…). Quando nome o IBAN, importo al centesimo e causale combaciano li trovi già pronti: dai tu l'ok. Se qualcosa non torna te lo dice e decidi tu. Ogni passo si annulla.
+    <div class="ric-az-mov" style="margin-top:8px"><button class="btn-sm" onclick="ricEstrattoApri()">📄 Estratto conto</button><button class="btn-sm" onclick="apriStoricoRiconciliazioni()">🕘 Collegamenti fatti</button></div>
     <div class="ric-intro-meta"><span>🏦 Estratto conto fino al <b>${_rD(D.bancaFinoAl)}</b></span><span>📄 <b>${_rbRisultati.length}</b> ${_rbRisultati.length === 1 ? 'proposta' : 'proposte'}</span></div>`, 'banca');
   const card = (r, idx) => {
     const dip = dipById[r.dipId], c = cedDi(r.dipId, r.mese, r.anno);
@@ -14614,6 +14618,10 @@ rbRenderLista = async function () {
   // bonifici a nome di un dipendente, mai collegati a un cedolino
   const nonStip = new Set(D.ecc.filter(e => e.tipo === 'non_stipendio').map(e => e.movimento_banca_id));
   const giaProposti = new Set(_rbRisultati.flatMap(r => r.movimenti.map(m => m.id)));
+  // v90: voci registrate (13ª, 14ª, TFR…) con il loro bonifico
+  RIC.vociScartati = RIC.vociScartati || new Set();
+  const vp = ricVociProposte(D, giaProposti).map(x => (x.best && RIC.vociScartati.has(x.v.id + '|' + x.best.mv.id)) ? Object.assign(x, { best: null, esatto: false }) : x);
+  RIC.vociProp = vp; vp.forEach(x => { if (x.best) giaProposti.add(x.best.mv.id); });
   const liberi = [];
   ricDipendenti(D).forEach(dip => ricPartitario(dip, D).liberi.forEach(mv => { if (!giaProposti.has(mv.id) && !nonStip.has(mv.id)) liberi.push({ mv, dip }); }));
   liberi.sort((a, b) => b.mv.data.localeCompare(a.mv.data));
@@ -14621,27 +14629,78 @@ rbRenderLista = async function () {
   const liberiHtml = liberi.length ? `${ricSez('Bonifici a nome di un dipendente, non collegati', liberi.length)}
     <div class="ric-nota">Possono essere stipendi da collegare, oppure altro (rimborsi, finanziamenti). Decidi tu: così non restano in sospeso.</div>
     ${liberi.slice(0, 40).map((x, i) => `<div class="ric-card sm"><div class="ric-card-h">${ricAv(x.dip, 'sm')}<div class="ric-card-n"><b>${esc(ricNome(x.dip))}</b><small>Non collegato a nessun cedolino</small></div></div>${ricMovHtml(x.mv, { ibanDip: x.dip.iban })}
-      <div class="ric-az-mov"><button class="btn-sm primary" onclick="ricCollegaLibero(${i})">Collega a un cedolino</button><button class="btn-sm" onclick="rcStorico('${esc(x.dip.id)}','${esc(x.mv.id)}')">📅 Tutti i suoi bonifici</button><button class="btn-sm" onclick="ricNonStipendio(${i})">Non è uno stipendio</button></div></div>`).join('')}` : '';
+      <div class="ric-az-mov"><button class="btn-sm primary" onclick="ricCollegaLibero(${i})">Collega…</button><button class="btn-sm" onclick="rcStorico('${esc(x.dip.id)}','${esc(x.mv.id)}')">📅 Tutti i suoi bonifici</button><button class="btn-sm" onclick="ricNonStipendio(${i})">Non è uno stipendio</button></div></div>`).join('')}` : '';
   const distinte = (_rbNonAssociati || []).filter(m => !nonStip.has(m.id));
   const distinteHtml = distinte.length ? `${ricSez('Distinte "beneficiari vari" senza corrispondenza', distinte.length)}
     <div class="ric-nota">Il bonifico non riporta il nome e l'importo non corrisponde a nessun cedolino aperto. Se è uno stipendio, collegalo a mano.</div>
     ${distinte.slice(0, 20).map(m => `<div class="ric-card sm">${ricMovHtml(m)}<div class="ric-az-mov"><button class="btn-sm" onclick="apriAgganciaManuale()">Collega a mano</button></div></div>`).join('')}` : '';
   // abbinamenti esatti (nome nel bonifico + importo identico al netto): si confermano tutti con un tocco
-  const esatti = _rbRisultati.map((r, i) => ({ r, i })).filter(({ r }) => r.movimenti.length === 1 && r.movimenti[0].certo && r.movimenti[0].fonte !== 'segnalato' && Math.abs(r.somma - r.netto) <= 0.5 && _rsbNomeMatchaDescrizione(r.movimenti[0].descrizione, (dipById[r.dipId] ? dipById[r.dipId].nome + ' ' + (dipById[r.dipId].cognome || '') : r.nome)) && r.movimenti[0].data >= _rsbFinestraMese(r.mese, r.anno).dal && r.movimenti[0].data <= _rsbFinestraMese(r.mese, r.anno).al);
+  // v90: ESATTO = nome o IBAN + importo identico al centesimo + causale con il mese (prima: 0,50 € di tolleranza, causale non guardata)
+  const esatti = _rbRisultati.map((r, i) => ({ r, i })).filter(({ r }) => r.movimenti.length === 1 && r.movimenti[0].fonte !== 'segnalato' && _ricCent(r.somma, r.netto) && ricBenefOk(r.movimenti[0], dipById[r.dipId]) && ricCausaleDiceMese(r.movimenti[0].descrizione, r.mese, r.anno) && r.movimenti[0].data >= _rsbFinestraMese(r.mese, r.anno).dal && r.movimenti[0].data <= _rsbFinestraMese(r.mese, r.anno).al);
   RIC.esatti = esatti.map(x => x.r);
-  const bulk = esatti.length > 1 ? `<div class="ric-bulk"><div class="ric-bulk-h"><span class="ric-bulk-n">${esatti.length}</span><div><b>Abbinamenti esatti</b><small>Nome nel bonifico, importo identico al netto, data nel periodo di pagamento.</small></div></div>
-    <div class="ric-bulk-l">${RIC.esatti.slice(0, 8).map(r => { const d = dipById[r.dipId]; return `<span>${ricAv(d, 'xs')}${esc(d ? _tc27(d.nome) : r.nome)} · ${RIC_MESI[r.mese].slice(0, 3)}</span>`; }).join('')}${esatti.length > 8 ? `<span>+${esatti.length - 8}</span>` : ''}</div>
-    <button class="btn-primary" onclick="ricConfermaEsatti()">✓ Conferma tutti e ${esatti.length}</button></div>` : '';
-  el.innerHTML = intro + bulk + (_rbRisultati.length ? (bulk ? ricSez('Una per una', _rbRisultati.length) : '') + _rbRisultati.map(card).join('') : '<div class="ric-vuoto ok"><span>✓</span><b>Nessun nuovo bonifico da collegare</b><small>Tutto ciò che l\'app ha trovato è già confermato.</small></div>') + liberiHtml + distinteHtml;
+  RIC.esattiVoci = vp.filter(x => x.esatto);
+  const nPronti = esatti.length + RIC.esattiVoci.length;
+  const bulk = nPronti ? `<div class="ric-bulk"><div class="ric-bulk-h"><span class="ric-bulk-n">${nPronti}</span><div><b>Pronti da confermare</b><small>Nome o IBAN nel bonifico, importo identico al centesimo, causale con il mese o la voce.</small></div></div>
+    <div class="ric-bulk-l">${RIC.esatti.slice(0, 8).map(r => { const d = dipById[r.dipId]; return `<span>${ricAv(d, 'xs')}${esc(d ? _tc27(d.nome) : r.nome)} · ${RIC_MESI[r.mese].slice(0, 3)}</span>`; }).join('')}${RIC.esattiVoci.slice(0, 8).map(x => `<span>${ricAv(x.dip, 'xs')}${esc(_tc27(x.dip.nome))} · ${esc((RIC_VOCI[x.v.causale] || '').split(' ')[0])}</span>`).join('')}</div>
+    <button class="btn-primary" onclick="ricConfermaEsatti()">✓ Conferma ${nPronti === 1 ? '' : 'tutti e ' + nPronti}</button></div>` : '';
+  const vociHtml = vp.length ? ricSez('13ª, 14ª, TFR e altre voci pagate con bonifico', vp.length) + ricVociHtml(vp) : '';
+  el.innerHTML = intro + bulk + (_rbRisultati.length ? ricSez('Stipendi: uno per uno', _rbRisultati.length) + _rbRisultati.map(card).join('') : (vp.length ? '' : '<div class="ric-vuoto ok"><span>✓</span><b>Nessun nuovo bonifico da collegare</b><small>Tutto ciò che l\'app ha trovato è già confermato.</small></div>')) + vociHtml + liberiHtml + distinteHtml;
 };
-async function ricConfermaEsatti() {
-  const L = RIC.esatti || []; if (!L.length) return;
-  if (!confirm('Confermo ' + L.length + ' collegamenti esatti?\n\n' + L.map(r => '• ' + r.nome.trim() + ' — ' + _rP(r.mese, r.anno) + ': ' + _rE(r.netto)).join('\n'))) return;
-  let ok = 0, ko = 0;
-  for (const r of L) { try { await presenzeConfermaMatchStipendio(r, r.movimenti); ok++; } catch (e) { ko++; } }
+// v90: le voci (13ª, 14ª, TFR…) con il loro bonifico — stessa lista nella schermata vecchia e in «Riconcilia stipendi»
+function ricVociHtml(vp) {
+  const card = (x, i) => {
+    const st = x.esatto ? ['ok', 'Combacia'] : x.best ? ['warn', 'Da decidere'] : ['nd', 'Non trovato in banca'];
+    return `<div class="ric-card"><div class="ric-card-h">${ricAv(x.dip)}<div class="ric-card-n"><b>${esc(ricNome(x.dip))}</b><small>${esc((RIC_VOCI[x.v.causale] || x.v.causale).replace(/^\S+\s/, ''))}</small></div>${ricChip(st[0], st[1])}</div>
+      <div class="ric-flow">${ricVoceBox(x.v)}<div class="ric-flow-link"><span>pagato con</span></div>${x.best ? ricMovHtml(x.best.mv, { ibanDip: x.dip.iban }) : `<div class="ric-nota">Nessun bonifico a suo nome nell'estratto conto entro un mese dal ${_rD(x.v.data)}${D.bancaFinoAl && D.bancaFinoAl < x.v.data ? ' (l\'estratto conto arriva al ' + _rD(D.bancaFinoAl) + ')' : ''}.</div>`}</div>
+      ${x.best ? `<div class="ric-perche"><div class="ric-lbl">${x.esatto ? 'Perché combacia' : 'Cosa non torna'}</div>${ricVoceMotivi(x)}</div>` : ''}
+      <div class="ric-az-mov">${x.esatto ? `<button class="btn-sm primary" onclick="ricVoceConfermaEsatta(${i})">✓ Conferma</button>` : x.best ? `<button class="btn-sm primary" onclick="ricCollegaVoceApri('${x.v.id}', RIC.vociProp[${i}].best.mv)">Decidi…</button>` : ''}${x.best ? `<button class="btn-sm" onclick="RIC.vociScartati.add('${x.v.id}|' + RIC.vociProp[${i}].best.mv.id);ricVociRidisegna()">✕ Non è questo</button>` : ''}<button class="btn-sm" onclick="ricEstrattoApri()">📄 Cerca nell'estratto conto</button></div></div>`;
+  };
+  const conBon = [];
+  vp.forEach((x, i) => { if (x.best) conBon.push(card(x, i)); });
+  // senza bonifico: in vista solo le recenti; le più vecchie restano raccolte (non spariscono)
+  const lim = new Date(Date.now() - 45 * 864e5).toISOString().slice(0, 10);
+  const rec = [], vec = [];
+  vp.forEach((x, i) => { if (!x.best) (x.v.data >= lim ? rec : vec).push(card(x, i)); });
+  return conBon.join('') + rec.join('') + (vec.length ? `<details class="ric-vecchie"><summary>${vec.length} ${vec.length === 1 ? 'voce più vecchia' : 'voci più vecchie'} senza bonifico trovato ›</summary><div class="ric-nota">Registrate con bonifico più di 45 giorni fa, ma l'app non trova il bonifico a parte (per esempio perché è dentro lo stipendio). Aprile se vuoi collegarle a mano.</div>${vec.join('')}</details>` : '');
+}
+function ricVociRidisegna() {
+  if ($('sh-ric-voci') && $('sh-ric-voci').classList.contains('on')) ricVociRender();
+  if ($('sh-riconcBonifici') && $('sh-riconcBonifici').classList.contains('on')) rbRenderLista();
+}
+// Da «Riconcilia stipendi»: 13ª, 14ª, TFR e altre voci registrate con bonifico
+async function ricVociApri() {
+  const body = _sheetDinamico('sh-ric-voci', '13ª, 14ª, TFR pagati con bonifico');
+  openSheet('sh-ric-voci');
+  body.innerHTML = '<div class="ric-carica"><div class="spinner"></div>Cerco i bonifici…</div>';
+  try { await ricCarica(); } catch (e) { body.innerHTML = '<div class="ric-errore">Non riesco a leggere i dati: ' + esc(e.message || e) + '</div>'; return; }
+  ricVociRender();
+}
+function ricVociRender() {
+  const body = _sheetDinamico('sh-ric-voci', '13ª, 14ª, TFR pagati con bonifico');
+  const D = RIC.D; RIC.vociScartati = RIC.vociScartati || new Set();
+  const vp = ricVociProposte(D, new Set()).map(x => (x.best && RIC.vociScartati.has(x.v.id + '|' + x.best.mv.id)) ? Object.assign(x, { best: null, esatto: false }) : x);
+  RIC.vociProp = vp; RIC.esattiVoci = vp.filter(x => x.esatto);
+  const n = RIC.esattiVoci.length;
+  body.innerHTML = ricIntro('<b>Pagamenti registrati in Presenze con bonifico</b>Per ognuno l\'app cerca il bonifico in banca: stessa persona (nome o IBAN), stesso importo al centesimo, causale con la voce. Se combacia confermi con un tocco; se c\'è una differenza decidi tu come chiuderla. Ogni passo si può annullare.', 'banca')
+    + (n ? `<div class="ric-bulk"><div class="ric-bulk-h"><span class="ric-bulk-n">${n}</span><div><b>Pronti da confermare</b><small>Nome o IBAN nel bonifico, importo identico al centesimo, causale con la voce.</small></div></div><button class="btn-primary" onclick="ricConfermaEsatti(true)">✓ Conferma ${n === 1 ? '' : 'tutti e ' + n}</button></div>` : '')
+    + (vp.length ? ricVociHtml(vp) : '<div class="ric-vuoto ok"><span>✓</span><b>Niente da collegare</b><small>Tutte le 13ª, 14ª e TFR pagate con bonifico sono già collegate al loro bonifico.</small></div>')
+    + `<button class="btn-secondary ric-cta" onclick="ricEstrattoApri()">📄 Apri l'estratto conto</button>`;
+}
+async function ricConfermaEsatti(soloVoci) {
+  const L = soloVoci ? [] : (RIC.esatti || []), V = RIC.esattiVoci || []; if (!L.length && !V.length) return;
+  if (!confirm('Confermo ' + (L.length + V.length) + ' collegamenti che combaciano al centesimo?\n\n' + L.map(r => '• ' + r.nome.trim() + ' — ' + _rP(r.mese, r.anno) + ': ' + _rE(r.netto)).concat(V.map(x => '• ' + ricNome(x.dip) + ' — ' + (RIC_VOCI[x.v.causale] || '').replace(/^\S+\s/, '') + ': ' + _rE(x.v.importo))).join('\n'))) return;
+  let ok = 0, ko = 0; const fatti = [];
+  for (const r of L) { try { await presenzeConfermaMatchStipendio(r, r.movimenti); ok++; fatti.push({ mov: r.movimenti[0].id, dip: r.dipId, m: r.mese, a: r.anno }); } catch (e) { ko++; } }
+  for (const x of V) { try { const c = ricVoceCompetenza(x.v); const ins = await ricPbsInserisci({ dipendente_id: x.v.dipendente_id, movimento_banca_id: x.best.mv.id, mese_riferimento: c.m, anno_riferimento: c.a, importo: x.best.imp, descrizione_movimento: x.best.mv.descrizione, data_movimento: x.best.mv.data, causale: x.v.causale, acconto_id: x.v.id }); ok++; fatti.push({ id: ins.id }); } catch (e) { ko++; } }
   toast('✓ ' + ok + ' collegamenti confermati' + (ko ? ' · ' + ko + ' non collegati (già usati)' : ''));
-  _rbRisultati = _rbRisultati.filter(r => !L.includes(r));
-  await rbRenderLista();
+  if (fatti.length) ricUndoPush(ok + ' collegamenti confermati', async () => {
+    for (const f of fatti) {
+      if (f.id) { await ricPbsTogli(f.id); continue; }
+      const r = await sb.from('presenze_bonifici_stipendio').delete().eq('movimento_banca_id', f.mov).eq('dipendente_id', f.dip).eq('mese_riferimento', f.m).eq('anno_riferimento', f.a).eq('causale', 'stipendio'); if (r.error) throw r.error;
+    }
+  });
+  if (L.length) _rbRisultati = _rbRisultati.filter(r => !L.includes(r));
+  await ricAggiornaViste();
 }
 function ricScarta(idx, mi) {
   const r = _rbRisultati[idx]; if (!r) return;
@@ -14666,19 +14725,19 @@ async function ricNonStipendio(i) {
   const x = (RIC.liberi || [])[i]; if (!x) return;
   const motivo = prompt('Che cos\'è questo bonifico di ' + _rE(Math.abs(x.mv.importo)) + ' a ' + ricNome(x.dip) + '? (es. rimborso, finanziamento soci)', '');
   if (motivo === null) return;
-  const { error } = await sb.from('presenze_riconciliazione_eccezioni').insert({ dipendente_id: x.dip.id, tipo: 'non_stipendio', movimento_banca_id: x.mv.id, motivo: motivo.trim() || null });
+  const { data: ecc, error } = await sb.from('presenze_riconciliazione_eccezioni').insert({ dipendente_id: x.dip.id, tipo: 'non_stipendio', movimento_banca_id: x.mv.id, motivo: motivo.trim() || null }).select('id').single();
   if (error) { toast('Non salvato: ' + error.message); return; }
-  toast('✓ Segnato: non è uno stipendio'); await ricCarica(); rbRenderLista();
+  ricUndoPush('Segnato «non è uno stipendio»', async () => { const r = await sb.from('presenze_riconciliazione_eccezioni').delete().eq('id', ecc.id); if (r.error) throw r.error; });
+  await ricAggiornaViste();
 }
 function ricCollegaLibero(i) {
   const x = (RIC.liberi || [])[i]; if (!x) return;
-  // mese proposto: quello prima della data del bonifico (lo stipendio di M si paga in M+1)
-  const d = new Date(x.mv.data + 'T12:00:00'); d.setDate(1); d.setMonth(d.getMonth() - 1);
-  ricCollegaApri(x.dip.id, d.getMonth() + 1, d.getFullYear(), x.mv);
+  ricCollegaScegli(x.dip.id, x.mv); // v90: prima si sceglie cosa paga (stipendio o voce registrata)
 }
 // Collegamento guidato di UN movimento a UN cedolino, con confronto e controlli
-async function ricCollegaApri(dipId, m, a, mv) {
+async function ricCollegaApri(dipId, m, a, mv, sost) {
   const D = RIC.D || await ricCarica();
+  RIC._clSost = sost || null; // v90: «Cambia» aggiorna la riga esistente in un passo
   const dip = D.prof.find(p => p.id === dipId);
   const body = _sheetDinamico('sh-ric-collega', 'Collega bonifico e cedolino');
   const mesiOpt = _opzioniMese(24, 1, a + '-' + String(m).padStart(2, '0'));
@@ -14693,20 +14752,29 @@ async function ricCollegaApri(dipId, m, a, mv) {
   };
   body.innerHTML = `<div class="ric-card-h">${ricAv(dip)}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>Scegli il mese e controlla il confronto</small></div></div>
     <div class="field-lbl">Stipendio di quale mese</div><select class="field-inp" id="ric-cl-mese" onchange="RIC._clRender()">${mesiOpt}</select><div id="ric-cl-conf"></div>
-    <button class="btn-primary ric-cta" onclick="ricCollegaSalva('${dipId}')">✓ Collega</button>`;
+    <button class="btn-primary ric-cta" onclick="ricCollegaSalva('${dipId}')">✓ ${sost ? 'Cambia' : 'Collega'}</button>`;
   RIC._clRender = render; RIC._clMov = mv;
   openSheet('sh-ric-collega'); render();
 }
 async function ricCollegaSalva(dipId) {
-  const mv = RIC._clMov; const [a, m] = $('ric-cl-mese').value.split('-').map(Number);
-  const { data: gia } = await sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,dipendente_id').eq('movimento_banca_id', mv.id);
-  if (gia && gia.length) { toast('⚠️ Questo bonifico è già collegato a ' + _rP(gia[0].mese_riferimento, gia[0].anno_riferimento) + ': non lo collego due volte'); return; }
-  const { error } = await sb.from('presenze_bonifici_stipendio').insert({ dipendente_id: dipId, movimento_banca_id: mv.id, mese_riferimento: m, anno_riferimento: a, importo: Math.abs(+mv.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: mv.descrizione, data_movimento: mv.data });
-  if (error) { toast(/duplicate|unique/i.test(error.message) ? '⚠️ Questo bonifico è già collegato a un altro cedolino' : 'Non collegato: ' + error.message); return; }
-  ['sh-ric-collega', 'sh-ric-cand'].forEach(id => { if ($(id)) closeSheet(id); }); toast('✓ Collegato a ' + _rP(m, a));
-  await ricCarica();
+  const mv = RIC._clMov, sost = RIC._clSost; const [a, m] = $('ric-cl-mese').value.split('-').map(Number);
+  const riga = { dipendente_id: dipId, movimento_banca_id: mv.id, mese_riferimento: m, anno_riferimento: a, importo: Math.abs(+mv.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: 'stipendio', acconto_id: null };
+  let inversa;
+  if (sost) {
+    const prima = _ricPbsCampi(sost);
+    const { error } = await sb.from('presenze_bonifici_stipendio').update(riga).eq('id', sost.id);
+    if (error) { toast(/duplicate|unique/i.test(error.message) ? '⚠️ Questo bonifico è già collegato a quello stipendio' : 'Non cambiato: ' + error.message); return; }
+    inversa = async () => { const r = await sb.from('presenze_bonifici_stipendio').update(prima).eq('id', sost.id); if (r.error) throw r.error; };
+  } else {
+    const { data: gia } = await sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,dipendente_id').eq('movimento_banca_id', mv.id).eq('causale', 'stipendio');
+    if (gia && gia.length) { toast('⚠️ Questo bonifico è già collegato a ' + _rP(gia[0].mese_riferimento, gia[0].anno_riferimento) + ': non lo collego due volte'); return; }
+    let ins; try { ins = await ricPbsInserisci(riga); } catch (e) { toast('Non collegato: ' + (e.message || e)); return; }
+    inversa = async () => ricPbsTogli(ins.id);
+  }
+  ['sh-ric-collega', 'sh-ric-cand'].forEach(id => { if ($(id)) closeSheet(id); });
+  ricUndoPush((sost ? 'Cambiato in stipendio di ' : 'Collegato allo stipendio di ') + _rP(m, a), inversa);
+  await ricAggiornaViste();
   if ($('sh-cedoliniNR') && $('sh-cedoliniNR').classList.contains('on')) { _cnrRisultati = await presenzeCedoliniNonRiconciliati(); await cnrRenderLista(); }
-  if ($('sh-riconcBonifici') && $('sh-riconcBonifici').classList.contains('on')) rbRenderLista();
   if ($('sh-ric-quadro') && $('sh-ric-quadro').classList.contains('on')) ricQuadro(dipId);
 }
 // Aggancio manuale (ricerca libera): stessa scheda guidata con confronto e controlli
@@ -14765,7 +14833,8 @@ function ricStoricoRender() {
   bon.sort((x, y) => (y.creato_il || '').localeCompare(x.creato_il || ''));
   if (!bon.length) { box.innerHTML = '<div class="ric-vuoto"><span>🗂</span><b>Nessun collegamento</b><small>' + (q || RIC.stDip ? 'Prova a cambiare il filtro.' : 'Quando confermi un bonifico in Riconciliazione, compare qui.') + '</small></div>'; return; }
   let gruppo = '';
-  box.innerHTML = `<div class="ric-somma"><span>${bon.length} ${bon.length === 1 ? 'collegamento' : 'collegamenti'}</span><b>${_rE(tot)}</b></div>` + bon.slice(0, 200).map(b => {
+  const ult = (RIC.ultime || []).filter(u => !u.fatto).slice(0, 5);
+  box.innerHTML = (ult.length ? ricSez('Ultime azioni') + ult.map(u => `<div class="ric-st-piede"><span>${esc(u.t)} · ${u.quando.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}</span><button class="ric-del" onclick="ricUndoEsegui(${u.id})">↶ Annulla</button></div>`).join('') : '') + `<div class="ric-somma"><span>${bon.length} ${bon.length === 1 ? 'collegamento' : 'collegamenti'}</span><b>${_rE(tot)}</b></div>` + bon.slice(0, 200).map(b => {
     const dip = dipById[b.dipendente_id], r = statoMese(b.dipendente_id, b.mese_riferimento, b.anno_riferimento);
     const mb = b.movimento_banca_id ? D.movById[b.movimento_banca_id] : null;
     const mv = { id: b.movimento_banca_id, data: b.data_movimento || (mb && mb.data), importo: b.importo, descrizione: (mb && mb.descrizione) || b.descrizione_movimento, banca: mb && mb.banca };
@@ -14774,7 +14843,7 @@ function ricStoricoRender() {
     const g = (b.creato_il || '').slice(0, 7), gTxt = g ? _rPc(+g.slice(5, 7), +g.slice(0, 4)) : '—';
     const testa = g !== gruppo ? (gruppo = g, `<div class="ric-gruppo">Collegati a ${gTxt}</div>`) : '';
     return testa + `<div class="ric-st">
-      <div class="ric-card-h">${ricAv(dip, 'sm')}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>Stipendio di ${_rP(b.mese_riferimento, b.anno_riferimento)}</small></div>${r ? ricChip(ricTono(r.stato), RIC_STATI_BREVE[r.stato] || '') : ''}</div>
+      <div class="ric-card-h">${ricAv(dip, 'sm')}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>${esc(ricVoceLbl(b))}</small></div>${r && pbsEStipendio(b) ? ricChip(ricTono(r.stato), RIC_STATI_BREVE[r.stato] || '') : ''}</div>
       <div class="ric-cmp">
         <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ced xs">${ic('doc')}</span>Cedolino</div><b>${c && c.netto_busta != null ? _rE(c.netto_busta) : '—'}</b>${c && c.url ? `<button class="ric-link" onclick="apriDocumento('${esc(c.url)}','${esc((c.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : `<small class="ric-warn">${c ? 'PDF non disponibile' : 'cedolino mancante'}</small>`}</div>
         <div class="ric-cmp-ar">→</div>
@@ -14782,22 +14851,371 @@ function ricStoricoRender() {
       </div>
       ${port ? '' : `<div class="ric-st-det">${esc(p.beneficiario || '')}${p.iban ? ' · ' + esc(_ibanB28(p.iban)) : ''}${p.causale ? ' · «' + esc(p.causale) + '»' : ''}${mv.banca ? ' · ' + esc(mv.banca) : ''}${p.rif ? ' · rif. ' + esc(p.rif) : ''}</div>`}
       ${perso ? '<div class="ric-avviso">Il movimento non è più presente nei movimenti bancari: annulla e ricollega quello giusto.</div>' : ''}
-      <div class="ric-st-piede"><span>🔗 Collegato il ${_rD((b.creato_il || '').slice(0, 10))}</span><button onclick="ricStoricoApriQuadro('${b.dipendente_id}')">Situazione ›</button><button class="ric-del" onclick="ricAnnullaCollegamento(${b.id})">Annulla</button></div>
+      <div class="ric-st-piede"><span>🔗 Collegato il ${_rD((b.creato_il || '').slice(0, 10))}</span><button onclick="ricStoricoApriQuadro('${b.dipendente_id}')">Situazione ›</button>${port ? '' : `<button onclick="ricCambiaCollegamento(${b.id})">Cambia</button>`}<button class="ric-del" onclick="ricAnnullaCollegamento(${b.id})">Scollega</button></div>
     </div>`;
   }).join('') + (bon.length > 200 ? '<div class="ric-nota">Mostrati i 200 più recenti: filtra per dipendente per vedere tutto.</div>' : '');
 }
 function ricStoricoApriQuadro(id) { ricQuadro(id); }
 async function ricAnnullaCollegamento(id) {
   const b = RIC.D.bon.find(x => x.id === id); if (!b) return;
-  if (!confirm('Annullare il collegamento di ' + _rE(b.importo) + ' (bonifico del ' + _rD(b.data_movimento) + ') con il cedolino di ' + _rP(b.mese_riferimento, b.anno_riferimento) + '?\nIl bonifico torna "da collegare"; resta traccia nel registro legale.')) return;
+  if (!confirm('Scollegare il bonifico di ' + _rE(b.importo) + ' del ' + _rD(b.data_movimento) + ' da «' + ricVoceLbl(b) + '»?\nIl bonifico torna "da collegare". Puoi annullare subito con ↶ Annulla; resta traccia nel registro legale.')) return;
   const { error } = await sb.from('presenze_bonifici_stipendio').delete().eq('id', id);
-  if (error) { toast('Non annullato: ' + error.message); return; }
+  if (error) { toast('Non scollegato: ' + error.message); return; }
   if (b.portafoglio_movimento_id) await sb.from('presenze_portafoglio_movimenti').delete().eq('id', b.portafoglio_movimento_id);
-  toast('✓ Collegamento annullato');
-  await ricCarica();
-  if ($('sh-ric-storico') && $('sh-ric-storico').classList.contains('on')) ricStoricoRender();
+  // passo indietro: la stessa riga torna (il portafoglio, se c'era, va ricollegato a mano)
+  if (!b.portafoglio_movimento_id) ricUndoPush('Scollegato «' + ricVoceLbl(b) + '»', async () => { await ricPbsInserisci(Object.assign(_ricPbsCampi(b), { portafoglio_movimento_id: null })); });
+  else toast('✓ Collegamento tolto');
+  await ricAggiornaViste();
   if ($('sh-ric-quadro') && $('sh-ric-quadro').classList.contains('on')) ricQuadro(b.dipendente_id);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   v90 (18/12/2026) — RICONCILIAZIONE DEGLI STIPENDI SOLO DA PRESENZE
+   Valerio: «la riconciliazione degli stipendi parte solo da Presenze; Fatture
+   la mostra in sola lettura e rimanda qui. Se beneficiario, causale e importo
+   combaciano al centesimo l'app li collega e me li mostra, io do l'ok; se c'è
+   una discrepanza me la fa notare, mi propone il collegamento e decido io.
+   Ogni collegamento si può cambiare. Un passo avanti, uno indietro. In
+   entrambe le app voglio vedere l'estratto conto riga per riga.»
+   1. Regole deterministiche (niente somiglianze): ESATTO = nome o IBAN del
+      dipendente nel bonifico + importo identico al centesimo + causale che
+      dice il mese (stipendio) o la voce (13ª, 14ª, TFR, ferie…).
+   2. Voci registrate in Presenze con bonifico (13ª, 14ª, TFR, ferie,
+      straordinari, altro): si collegano al bonifico con il riferimento al
+      pagamento (acconto_id); se l'importo è diverso si sceglie: va bene così,
+      differenza in contanti, lascia aperto.
+   3. «Cambia» e «Scollega» su ogni collegamento; «↶ Annulla» dopo ogni passo.
+   4. Estratto conto riga per riga (mese per mese, per conto, con ricerca).
+   ══════════════════════════════════════════════════════════════════════ */
+const RIC_VOCI = { acconto_13: '🎄 13ª mensilità', acconto_14: '☀️ 14ª mensilità', acconto_tfr: '🏦 TFR', ferie_non_godute: '🌴 Ferie non godute', straordinari: '⏱ Straordinari', altro: '📋 Altro' };
+const _ricNorm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9ªº° ]+/g, ' ').replace(/\s+/g, ' ').trim();
+// Che voce dichiara la causale del bonifico (null = non lo dice)
+function ricCausaleVoce(desc) {
+  const p = ricParse(desc), c = ' ' + _ricNorm(p.causale || desc) + ' ';
+  if (/ tredicesim| 13 ?(a|ª|°|ma|esima)? ?mensilit| 13ma | 13a | 13 ?(ª|°|esima) | xiii /.test(c)) return 'acconto_13';
+  if (/ quattordicesim| 14 ?(a|ª|°|ma|esima)? ?mensilit| 14ma | 14a | 14 ?(ª|°|esima) | xiv /.test(c)) return 'acconto_14';
+  if (/ tfr | trattamento di fine rapporto| fine rapporto /.test(c)) return 'acconto_tfr';
+  if (/ ferie /.test(c)) return 'ferie_non_godute';
+  if (/ straordinar/.test(c)) return 'straordinari';
+  if (/ stip| stipend| salari| retribuz| busta paga| paga /.test(c)) return 'stipendio';
+  return null;
+}
+// La causale dice proprio quel mese (e, se c'è un anno, quell'anno)?
+function ricCausaleDiceMese(desc, m, a) {
+  const p = ricParse(desc), c = ' ' + _ricNorm(p.causale || '') + ' ';
+  if (!p.causale) return false;
+  const nome = RIC_MESI[m], breve = nome.slice(0, 3);
+  const haMese = c.includes(' ' + nome + ' ') || new RegExp(' ' + breve + '(\\.| |$)').test(c);
+  if (!haMese) return false;
+  const anni = (c.match(/ (20\d\d) /g) || []).map(x => +x.trim());
+  return !anni.length || anni.includes(a);
+}
+// Il bonifico è per questo dipendente? (nome e cognome scritti, oppure il suo IBAN)
+function ricBenefOk(mv, dip) {
+  if (!dip) return false;
+  if (_rsbNomeMatchaDescrizione(mv.descrizione, dip.nome + ' ' + (dip.cognome || ''))) return true;
+  const ib = ricParse(mv.descrizione).iban;
+  return !!(ib && dip.iban && _ibanNorm(ib) === _ibanNorm(dip.iban));
+}
+const _ricCent = (a, b) => Math.abs(Math.abs(+a || 0) - Math.abs(+b || 0)) < 0.005;
+// Etichetta di un collegamento (stipendio del mese oppure la voce)
+function ricVoceLbl(b) {
+  if (!b || !b.causale || b.causale === 'stipendio') return 'Stipendio di ' + _rP(b.mese_riferimento, b.anno_riferimento);
+  const v = (RIC_VOCI[b.causale] || b.causale).replace(/^\S+\s/, '');
+  return v + (b.causale === 'acconto_13' || b.causale === 'acconto_14' ? ' ' + b.anno_riferimento : ' · ' + _rP(b.mese_riferimento, b.anno_riferimento));
+}
+// Mese e anno di competenza di una voce registrata
+function ricVoceCompetenza(v) {
+  if (v.mese_riferimento && v.anno_riferimento) return { m: v.mese_riferimento, a: v.anno_riferimento };
+  return { m: +String(v.data).slice(5, 7), a: +String(v.data).slice(0, 4) };
+}
+// Voci registrate con bonifico non ancora collegate a un movimento della banca
+function ricVociAperte(D) {
+  const collegate = new Set(D.bon.filter(b => b.acconto_id).map(b => b.acconto_id));
+  return (D.voci || []).filter(v => !collegate.has(v.id));
+}
+// Proposte per le voci: per ognuna il bonifico migliore tra quelli liberi, con il perché
+function ricVociProposte(D, esclusi) {
+  const dipById = {}; D.prof.forEach(p => dipById[p.id] = p);
+  const usati = new Set(esclusi || []), out = [];
+  ricVociAperte(D).sort((x, y) => String(x.data).localeCompare(String(y.data))).forEach(v => {
+    const dip = dipById[v.dipendente_id]; if (!dip) return;
+    const d0 = new Date(v.data + 'T12:00:00');
+    const cand = (D.liberi || []).filter(mv => !usati.has(mv.id) && ricBenefOk(mv, dip) && Math.abs((new Date(mv.data + 'T12:00:00') - d0) / 864e5) <= 31)
+      .map(mv => { const imp = Math.abs(+mv.importo), voce = ricCausaleVoce(mv.descrizione);
+        return { mv, imp, diff: _rr2(imp - +v.importo), impOk: _ricCent(imp, v.importo), voceOk: voce === v.causale, voce }; })
+      .filter(x => x.impOk || x.voceOk || Math.abs(x.diff) <= Math.max(10, +v.importo * 0.02));
+    cand.sort((a, b) => (b.impOk && b.voceOk) - (a.impOk && a.voceOk) || b.voceOk - a.voceOk || Math.abs(a.diff) - Math.abs(b.diff));
+    const best = cand[0] || null;
+    if (best) usati.add(best.mv.id);
+    out.push({ v, dip, best, esatto: !!(best && best.impOk && best.voceOk) });
+  });
+  return out;
+}
+// Cosa combacia e cosa no, scritto per esteso
+function ricVoceMotivi(p) {
+  const x = p.best, out = [];
+  out.push({ ok: true, t: 'Il bonifico è per ' + ricNome(p.dip) + ' (nome o IBAN nel bonifico)' });
+  out.push(x.impOk ? { ok: true, t: 'Importo identico al centesimo: ' + _rE(x.imp) } : { ok: null, t: 'Importo diverso: in banca ' + _rE(x.imp) + ', registrato ' + _rE(p.v.importo) + ' (' + (x.diff > 0 ? '+' : '−') + _rE(Math.abs(x.diff)) + ')' });
+  out.push(x.voceOk ? { ok: true, t: 'La causale dice ' + (RIC_VOCI[p.v.causale] || '').replace(/^\S+\s/, '') } : { ok: false, t: x.voce ? 'La causale dice ' + (x.voce === 'stipendio' ? 'stipendio' : (RIC_VOCI[x.voce] || x.voce).replace(/^\S+\s/, '')) + ', non ' + (RIC_VOCI[p.v.causale] || '').replace(/^\S+\s/, '') : 'La causale non dice a cosa si riferisce' });
+  return `<ul class="ric-motivi">${out.map(o => `<li class="${o.ok === true ? 'ok' : o.ok === false ? 'ko' : 'nd'}"><i>${o.ok === true ? '✓' : o.ok === false ? '!' : '≈'}</i><span>${esc(o.t)}</span></li>`).join('')}</ul>`;
+}
+function ricVoceBox(v) {
+  const c = ricVoceCompetenza(v);
+  return `<div class="ric-box ced"><div class="ric-box-h"><span class="ric-ico ced">${ic('doc')}</span><div class="ric-box-t"><div class="ric-lbl">Registrato in Presenze · ${esc((RIC_VOCI[v.causale] || v.causale).replace(/^\S+\s/, ''))}</div><b>${_rD(v.data)}</b></div><div class="ric-imp">${_rE(v.importo)}<small>con bonifico</small></div></div>
+    <div class="ric-box-s">${v.causale === 'acconto_13' || v.causale === 'acconto_14' ? 'Competenza ' + (v.periodo_anno_inizio || c.a) : 'Competenza ' + _rP(c.m, c.a)}${v.letto_dip ? ' · ✓✓ confermato dal dipendente' : ''}</div></div>`;
+}
+
+/* ── «↶ Annulla»: ogni passo ha il suo passo indietro ── */
+RIC.ultime = RIC.ultime || [];
+function ricUndoPush(etichetta, inversa) {
+  const voce = { id: Date.now() + Math.random(), t: etichetta, quando: new Date(), fn: inversa, fatto: false };
+  RIC.ultime.unshift(voce); RIC.ultime = RIC.ultime.slice(0, 15);
+  let bar = $('ric-undo-bar');
+  if (!bar) { bar = document.createElement('div'); bar.id = 'ric-undo-bar'; bar.style.cssText = 'position:fixed;left:12px;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:99999;background:#1f2430;color:#fff;border-radius:14px;padding:12px 14px;display:flex;align-items:center;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.3);font-size:13px'; document.body.appendChild(bar); }
+  bar.innerHTML = `<span style="flex:1">✓ ${esc(etichetta)}</span><button style="background:#fff;color:#1f2430;border:0;border-radius:10px;padding:8px 12px;font-weight:800" onclick="ricUndoEsegui(${voce.id})">↶ Annulla</button>`;
+  bar.style.display = 'flex';
+  clearTimeout(RIC._undoT); RIC._undoT = setTimeout(() => { if ($('ric-undo-bar')) $('ric-undo-bar').style.display = 'none'; }, 20000);
+}
+async function ricUndoEsegui(id) {
+  const v = RIC.ultime.find(x => x.id === id); if (!v || v.fatto) return;
+  if ($('ric-undo-bar')) $('ric-undo-bar').style.display = 'none';
+  try { await v.fn(); v.fatto = true; toast('↶ Annullato: ' + v.t); }
+  catch (e) { toast('Non annullato: ' + (e.message || e)); return; }
+  await ricAggiornaViste();
+}
+async function ricAggiornaViste() {
+  await ricCarica();
+  if ($('sh-riconcBonifici') && $('sh-riconcBonifici').classList.contains('on')) { try { const c = await presenzeCalcolaRiconciliazioneBonifici(); _rbRisultati = c.risultati; _rbNonAssociati = c.nonAssociati; } catch (e) {} rbRenderLista(); }
+  if ($('sh-ric-storico') && $('sh-ric-storico').classList.contains('on')) ricStoricoRender();
+  if ($('sh-ric-estratto') && $('sh-ric-estratto').classList.contains('on')) ricEstrattoRender();
+  if ($('sh-ric-voci') && $('sh-ric-voci').classList.contains('on')) ricVociRender();
+  // «Riconcilia stipendi»: si ricalcola solo se è aperta, altrimenti alla prossima apertura
+  if (RC.dati && $('sh-rc') && $('sh-rc').classList.contains('on')) { try { await rcContaVoci(); await rcDopoScelta(); } catch (e) {} }
+  else RC.dati = null;
+}
+// inserisce un collegamento e restituisce la riga (serve l'id per poterlo annullare)
+async function ricPbsInserisci(row) {
+  const { data, error } = await sb.from('presenze_bonifici_stipendio').insert(Object.assign({ confermato: true, fonte_copertura: 'bonifico' }, row)).select('*').single();
+  if (error) throw new Error(/duplicate|unique/i.test(error.message) ? 'questo bonifico è già collegato a questa voce' : error.message);
+  return data;
+}
+async function ricPbsTogli(id) { const { error } = await sb.from('presenze_bonifici_stipendio').delete().eq('id', id); if (error) throw error; }
+const _ricPbsCampi = b => ({ dipendente_id: b.dipendente_id, movimento_banca_id: b.movimento_banca_id, mese_riferimento: b.mese_riferimento, anno_riferimento: b.anno_riferimento, importo: b.importo, confermato: b.confermato, descrizione_movimento: b.descrizione_movimento, data_movimento: b.data_movimento, fonte_copertura: b.fonte_copertura, portafoglio_movimento_id: b.portafoglio_movimento_id, causale: b.causale || 'stipendio', acconto_id: b.acconto_id || null });
+
+/* ── Scegli cosa paga un bonifico (stipendio di un mese o una voce registrata) ── */
+async function ricCollegaScegli(dipId, mv, sost) {
+  const D = RIC.D || await ricCarica();
+  const body = _sheetDinamico('sh-ric-scegli', sost ? 'Cambia il collegamento' : 'Collega il bonifico');
+  const dipById = {}; D.prof.forEach(p => dipById[p.id] = p);
+  if (!dipId) { // il bonifico non dice chi è: prima si sceglie la persona
+    const L = ricDipendenti(D).map(d => ({ d, ok: ricBenefOk(mv, d) })).sort((a, b) => b.ok - a.ok || ricNome(a.d).localeCompare(ricNome(b.d)));
+    body.innerHTML = ricMovHtml(mv) + ricSez('A chi è andato?') + L.map(x => `<button class="ric-scelta" onclick="ricCollegaScegli('${x.d.id}', RIC._scMv, RIC._scSost)">${ricAv(x.d, 'xs')}<b>${esc(ricNome(x.d))}</b>${x.ok ? '<small>✓ nome o IBAN nel bonifico</small>' : ''}</button>`).join('');
+    RIC._scMv = mv; RIC._scSost = sost || null; openSheet('sh-ric-scegli'); return;
+  }
+  const dip = dipById[dipId];
+  const vociDip = ricVociAperte(D).filter(v => v.dipendente_id === dipId);
+  if (sost && sost.acconto_id) { const vv = (D.voci || []).find(v => v.id === sost.acconto_id); if (vv && !vociDip.includes(vv)) vociDip.unshift(vv); }
+  const voceBanca = ricCausaleVoce(mv.descrizione);
+  const d = new Date(mv.data + 'T12:00:00'); d.setDate(1); d.setMonth(d.getMonth() - 1);
+  RIC._scMv = mv; RIC._scSost = sost || null;
+  body.innerHTML = `<div class="ric-card-h">${ricAv(dip)}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>Cosa paga questo bonifico? Decidi tu, anche se causale o importo dicono altro.</small></div></div>`
+    + ricMovHtml(mv, { ibanDip: dip.iban })
+    + ricSez('Cosa paga')
+    + `<button class="ric-scelta" onclick="closeSheet('sh-ric-scegli');ricCollegaApri('${dipId}',${d.getMonth() + 1},${d.getFullYear()},RIC._scMv,RIC._scSost)">💰 <b>Stipendio di un mese</b><small>${voceBanca === 'stipendio' ? '✓ la causale dice stipendio · ' : ''}si confronta con il cedolino</small></button>`
+    + vociDip.map(v => `<button class="ric-scelta" onclick="closeSheet('sh-ric-scegli');ricCollegaVoceApri('${v.id}',RIC._scMv,RIC._scSost)">${(RIC_VOCI[v.causale] || '').split(' ')[0]} <b>${esc((RIC_VOCI[v.causale] || v.causale).replace(/^\S+\s/, ''))} · registrata ${_rE(v.importo)} il ${_rD(v.data)}</b><small>${voceBanca === v.causale ? '✓ la causale dice questa voce · ' : ''}${_ricCent(mv.importo, v.importo) ? '✓ stesso importo' : 'differenza ' + _rE(Math.abs(Math.abs(+mv.importo) - +v.importo))}</small></button>`).join('')
+    + (vociDip.length ? '' : '<div class="ric-nota">Per ' + esc(ricNome(dip)) + ' non ci sono 13ª, 14ª, TFR o altre voci registrate con bonifico da collegare. Se il bonifico paga una di queste, registrala prima in Stipendi (💰 Liquida periodo o + Acconto, modalità bonifico) e poi torna qui.</div>')
+    + `<button class="ric-scelta" onclick="closeSheet('sh-ric-scegli');ricNonStipendioMov('${dipId}',RIC._scMv)">🚫 <b>Non riguarda gli stipendi</b><small>rimborso, finanziamento… esce da questo elenco</small></button>`;
+  openSheet('sh-ric-scegli');
+}
+async function ricNonStipendioMov(dipId, mv) {
+  const motivo = prompt('Che cos\'è questo bonifico di ' + _rE(Math.abs(mv.importo)) + '? (es. rimborso, finanziamento soci)', ''); if (motivo === null) return;
+  const { data, error } = await sb.from('presenze_riconciliazione_eccezioni').insert({ dipendente_id: dipId, tipo: 'non_stipendio', movimento_banca_id: mv.id, motivo: motivo.trim() || null }).select('id').single();
+  if (error) { toast('Non salvato: ' + error.message); return; }
+  ricUndoPush('Segnato «non è uno stipendio»', async () => { const r = await sb.from('presenze_riconciliazione_eccezioni').delete().eq('id', data.id); if (r.error) throw r.error; });
+  await ricAggiornaViste();
+}
+
+/* ── Collega un bonifico a una voce registrata (13ª, 14ª, TFR…) e decidi la differenza ── */
+async function ricCollegaVoceApri(voceId, mv, sost) {
+  const D = RIC.D || await ricCarica();
+  const v = (D.voci || []).find(x => x.id === voceId); if (!v) { toast('Pagamento non trovato: ricarica'); return; }
+  const dip = D.prof.find(p => p.id === v.dipendente_id);
+  const imp = Math.abs(+mv.importo), diff = _rr2(imp - +v.importo), pari = _ricCent(imp, v.importo);
+  const body = _sheetDinamico('sh-ric-voce', sost ? 'Cambia il collegamento' : 'Collega alla voce');
+  RIC._vcMv = mv; RIC._vcSost = sost || null;
+  // scelta proposta: piccola differenza = arrotondamento; bonifico molto più alto = paga anche altro; molto più basso = lascia aperto
+  const piccola = Math.abs(diff) <= Math.max(10, +v.importo * 0.02), sugg = piccola ? 'ok' : diff > 0 ? 'parte' : 'aperto';
+  body.innerHTML = `<div class="ric-card-h">${ricAv(dip)}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>${esc((RIC_VOCI[v.causale] || '').replace(/^\S+\s/, ''))}</small></div>${pari ? ricChip('ok', 'Importo esatto') : ricChip('warn', 'Importo diverso')}</div>
+    <div class="ric-flow">${ricVoceBox(v)}<div class="ric-flow-link"><span>pagato con</span></div>${ricMovHtml(mv, { ibanDip: dip && dip.iban })}</div>
+    <div class="ric-perche"><div class="ric-lbl">Controlli</div>${ricVoceMotivi({ v, dip, best: { mv, imp, diff, impOk: pari, voceOk: ricCausaleVoce(mv.descrizione) === v.causale, voce: ricCausaleVoce(mv.descrizione) } })}</div>
+    ${pari ? '' : `<div class="ric-ecc"><div class="ric-ecc-t">Il bonifico è ${_rE(Math.abs(diff))} ${diff < 0 ? 'in meno' : 'in più'} di quanto registrato. Come chiudi la differenza?</div>
+      ${diff > 0 && !piccola ? `<label class="ric-opz"><input type="radio" name="ric-vc-diff" value="parte"${sugg === 'parte' ? ' checked' : ''}> <span><b>Il bonifico paga anche altro (es. lo stipendio)</b><small>A questa voce vanno solo ${_rE(v.importo)}. Gli altri ${_rE(diff)} del bonifico li colleghi allo stipendio da «Riconcilia stipendi».</small></span></label>` : ''}
+      <label class="ric-opz"><input type="radio" name="ric-vc-diff" value="ok"${sugg === 'ok' ? ' checked' : ''}> <span><b>Va bene così (arrotondamento)</b><small>Il pagamento registrato diventa ${_rE(imp)}, come il bonifico. La differenza resta scritta nella nota.</small></span></label>
+      ${diff < 0 ? `<label class="ric-opz"><input type="radio" name="ric-vc-diff" value="contanti"> <span><b>La differenza l'ho data in contanti</b><small>Si registra ${_rE(-diff)} in contanti (va in Prima Nota). Totale pagato ${_rE(v.importo)}.</small></span></label>` : ''}
+      <label class="ric-opz"><input type="radio" name="ric-vc-diff" value="aperto"${sugg === 'aperto' ? ' checked' : ''}> <span><b>Lascia la differenza</b><small>Si collega il bonifico e il pagamento registrato resta ${_rE(v.importo)}: la differenza di ${_rE(Math.abs(diff))} resta da chiarire.</small></span></label></div>`}
+    <button class="btn-primary ric-cta" onclick="ricCollegaVoceSalva('${v.id}')">✓ ${sost ? 'Cambia' : 'Collega'}</button>`;
+  openSheet('sh-ric-voce');
+}
+async function ricCollegaVoceSalva(voceId) {
+  const D = RIC.D, mv = RIC._vcMv, sost = RIC._vcSost;
+  const v = (D.voci || []).find(x => x.id === voceId); if (!v || !mv) return;
+  const imp = Math.abs(+mv.importo), diff = _rr2(imp - +v.importo), pari = _ricCent(imp, v.importo);
+  const scelta = pari ? null : ((document.querySelector('input[name="ric-vc-diff"]:checked') || {}).value || 'ok');
+  const comp = ricVoceCompetenza(v);
+  const riga = { dipendente_id: v.dipendente_id, movimento_banca_id: mv.id, mese_riferimento: comp.m, anno_riferimento: comp.a, importo: scelta === 'parte' ? +v.importo : imp, descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: v.causale, acconto_id: v.id };
+  const inverse = []; // passi indietro, in ordine inverso
+  try {
+    // 1) il collegamento (nuovo, oppure la riga esistente cambiata in un solo passo)
+    if (sost) {
+      const prima = _ricPbsCampi(sost);
+      const { error } = await sb.from('presenze_bonifici_stipendio').update(riga).eq('id', sost.id); if (error) throw error;
+      inverse.unshift(async () => { const r = await sb.from('presenze_bonifici_stipendio').update(prima).eq('id', sost.id); if (r.error) throw r.error; });
+    } else {
+      const ins = await ricPbsInserisci(riga);
+      inverse.unshift(async () => ricPbsTogli(ins.id));
+    }
+    // 2) la differenza
+    const nota = s => (v.note ? v.note + ' — ' : '') + s;
+    if (scelta === 'ok') {
+      const primaAcc = { importo: v.importo, note: v.note, letto_dip: v.letto_dip, letto_il: v.letto_il || null };
+      const upd = { importo: imp, note: nota('Bonifico in banca ' + _rE(imp) + ' invece di ' + _rE(v.importo) + ': arrotondamento, va bene così (' + _rD(todayISO()) + ').'), modificato_il: new Date().toISOString() };
+      if (v.letto_dip) { upd.letto_dip = false; upd.letto_il = null; } // l'importo è cambiato: il dipendente riconferma, come per ogni correzione
+      const { error } = await sb.from('presenze_acconti').update(upd).eq('id', v.id); if (error) throw error;
+      inverse.unshift(async () => { const r = await sb.from('presenze_acconti').update(primaAcc).eq('id', v.id); if (r.error) throw r.error; });
+      if (v.letto_dip) { try { await inviaNotificaDipendente(v.dipendente_id, '✏️ <b>Pagamento corretto</b>\n\nUn pagamento registrato per te ora risulta <b>€ ' + imp.toFixed(2) + '</b>, come il bonifico arrivato in banca.\nApri l\'app per vederlo e confermarlo di nuovo.', '#stipendi'); } catch (e) {} }
+    } else if (scelta === 'contanti') {
+      const { data: c, error } = await sb.from('presenze_acconti').insert({ dipendente_id: v.dipendente_id, importo: -diff, data: mv.data, causale: v.causale, modalita: 'contanti', mese_riferimento: v.mese_riferimento, anno_riferimento: v.anno_riferimento, periodo_anno_inizio: v.periodo_anno_inizio, saldo_periodo: v.saldo_periodo, note: 'Differenza in contanti: bonifico ' + _rE(imp) + ' su ' + _rE(v.importo) + ' registrati.', registrato_da: ME.id, letto_dip: false }).select('id').single();
+      if (error) throw error;
+      const upd = { importo: imp, note: nota('Pagato con bonifico ' + _rE(imp) + ' + contanti ' + _rE(-diff) + '.'), modificato_il: new Date().toISOString() };
+      const primaAcc = { importo: v.importo, note: v.note, letto_dip: v.letto_dip, letto_il: v.letto_il || null };
+      if (v.letto_dip) { upd.letto_dip = false; upd.letto_il = null; }
+      const r2 = await sb.from('presenze_acconti').update(upd).eq('id', v.id); if (r2.error) throw r2.error;
+      inverse.unshift(async () => { const r = await sb.from('presenze_acconti').update(primaAcc).eq('id', v.id); if (r.error) throw r.error; });
+      const prof = D.prof.find(p => p.id === v.dipendente_id);
+      await presenzeScriviPrimaNota({ origineEsterna: 'presenze_acconto_' + c.id, data: mv.data, importo: -diff, descrizione: ricNome(prof) + ' — ' + (RIC_VOCI[v.causale] || '').replace(/^\S+\s/, '') + ' (differenza in contanti)' });
+      inverse.unshift(async () => { await presenzeEliminaPrimaNota('presenze_acconto_' + c.id); const r = await sb.from('presenze_acconti').delete().eq('id', c.id); if (r.error) throw r.error; });
+    }
+  } catch (e) {
+    // mai a metà: quello che è già stato scritto si rimette com'era
+    for (const f of inverse) { try { await f(); } catch (_) {} }
+    toast('Non collegato: ' + (e.message || e)); return;
+  }
+  closeSheet('sh-ric-voce');
+  ricUndoPush((sost ? 'Cambiato in ' : 'Collegato a ') + (RIC_VOCI[v.causale] || '').replace(/^\S+\s/, '') + (scelta === 'ok' ? ' · va bene così' : scelta === 'contanti' ? ' · differenza in contanti' : scelta === 'aperto' ? ' · differenza aperta' : scelta === 'parte' ? ' · solo ' + _rE(v.importo) + ' del bonifico' : ''),
+    async () => { for (const f of inverse) await f(); });
+  await ricAggiornaViste();
+}
+// Conferma con un tocco una voce esatta (stesso salvataggio, nessuna differenza)
+async function ricVoceConfermaEsatta(i) {
+  const p = (RIC.vociProp || [])[i]; if (!p || !p.best) return;
+  RIC._vcMv = p.best.mv; RIC._vcSost = null; await ricCollegaVoceSalva(p.v.id);
+}
+
+/* ── Storico: «Cambia» un collegamento in un passo ── */
+function ricCambiaCollegamento(id) {
+  const D = RIC.D, b = D && D.bon.find(x => x.id === id); if (!b) return;
+  const mb = D.movById[b.movimento_banca_id];
+  const mv = { id: b.movimento_banca_id, data: b.data_movimento || (mb && mb.data), importo: -Math.abs(+b.importo), descrizione: (mb && mb.descrizione) || b.descrizione_movimento, banca: mb && mb.banca };
+  ricCollegaScegli(b.dipendente_id, mv, b);
+}
+
+/* ── Estratto conto riga per riga ── */
+RIC.est = RIC.est || { mese: null, conto: '', q: '', tipo: '' };
+async function ricEstrattoApri(movId) {
+  const body = _sheetDinamico('sh-ric-estratto', 'Estratto conto');
+  openSheet('sh-ric-estratto');
+  if (!RIC.D) { body.innerHTML = '<div class="ric-carica"><div class="spinner"></div>Caricamento…</div>'; await ricCarica(); }
+  RIC.est.evid = null;
+  if (movId) {
+    const { data: m } = await sb.from('movimenti_banca').select('id,data').eq('id', movId).maybeSingle();
+    if (m) { RIC.est.mese = m.data.slice(0, 7); RIC.est.evid = m.id; RIC.est.q = ''; RIC.est.conto = ''; }
+  }
+  if (!RIC.est.mese) RIC.est.mese = (RIC.D.bancaFinoAl || todayISO()).slice(0, 7);
+  body.innerHTML = ricIntro('<b>Estratto conto, riga per riga</b>Tutti i movimenti della banca del mese. Accanto a ogni bonifico a un dipendente vedi a cosa è collegato; quelli da collegare si collegano da qui. Ogni riga si apre anche in Ceraldi Fatture.', 'banca')
+    + `<div class="ric-filtri"><button class="btn-sm" onclick="ricEstrattoMese(-1)">‹</button><select class="field-inp" id="ric-est-mese" onchange="RIC.est.mese=this.value;ricEstrattoRender()">${_opzioniMese(36, 1, RIC.est.mese)}</select><button class="btn-sm" onclick="ricEstrattoMese(1)">›</button></div>
+    <div class="ric-filtri"><select class="field-inp" id="ric-est-conto" onchange="RIC.est.conto=this.value;ricEstrattoRender()"><option value="">Tutti i conti</option><option value="BPM">BPM</option><option value="SumUp">SumUp</option></select>
+      <select class="field-inp" id="ric-est-tipo" onchange="RIC.est.tipo=this.value;ricEstrattoRender()"><option value="">Entrate e uscite</option><option value="uscita">Solo uscite</option><option value="entrata">Solo entrate</option><option value="dip">Solo bonifici ai dipendenti</option></select></div>
+    <div class="ric-cerca">${ic('cerca')}<input id="ric-est-q" placeholder="Cerca testo o importo…" value="${esc(RIC.est.q)}" oninput="RIC.est.q=this.value;clearTimeout(RIC._estT);RIC._estT=setTimeout(ricEstrattoRender,250)"></div>
+    <div id="ric-est-lista"></div>`;
+  if ($('ric-est-conto')) $('ric-est-conto').value = RIC.est.conto; if ($('ric-est-tipo')) $('ric-est-tipo').value = RIC.est.tipo;
+  ricEstrattoRender();
+}
+function ricEstrattoMese(d) { const [a, m] = RIC.est.mese.split('-').map(Number); const x = new Date(a, m - 1 + d, 1); RIC.est.mese = x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0'); if ($('ric-est-mese')) $('ric-est-mese').value = RIC.est.mese; ricEstrattoRender(); }
+async function ricEstrattoRender() {
+  const box = $('ric-est-lista'); if (!box) return;
+  box.innerHTML = '<div class="ric-carica"><div class="spinner"></div>Leggo l\'estratto conto…</div>';
+  const [a, m] = RIC.est.mese.split('-').map(Number);
+  const dal = RIC.est.mese + '-01', al = RIC.est.mese + '-' + String(new Date(a, m, 0).getDate()).padStart(2, '0');
+  const chiave = RIC.est.mese;
+  if (!RIC._estCache || RIC._estCache.k !== chiave || RIC._estCache.t < Date.now() - 60000) {
+    const { data, error } = await _tuttePagineQ(sb.from('movimenti_banca').select('id,data,importo,descrizione,banca,tipo,sottotipo').gte('data', dal).lte('data', al));
+    if (error) { box.innerHTML = '<div class="ric-errore">Non riesco a leggere i movimenti: ' + esc(error.message) + '</div>'; return; }
+    RIC._estCache = { k: chiave, t: Date.now(), righe: data || [] };
+  }
+  const D = RIC.D, dipById = {}; D.prof.forEach(p => dipById[p.id] = p);
+  const perMov = {}; D.bon.forEach(b => { if (b.movimento_banca_id) (perMov[b.movimento_banca_id] = perMov[b.movimento_banca_id] || []).push(b); });
+  const nonStip = new Set(D.ecc.filter(e => e.tipo === 'non_stipendio').map(e => e.movimento_banca_id));
+  const dips = ricDipendenti(D);
+  const q = _ricNorm(RIC.est.q || ''), qn = parseFloat(String(RIC.est.q || '').replace(/\./g, '').replace(',', '.'));
+  let L = RIC._estCache.righe.slice().sort((x, y) => (y.data || '').localeCompare(x.data || '') || String(y.id).localeCompare(String(x.id)));
+  if (RIC.est.conto) L = L.filter(r => (r.banca || '') === RIC.est.conto);
+  if (RIC.est.tipo === 'uscita') L = L.filter(r => +r.importo < 0); else if (RIC.est.tipo === 'entrata') L = L.filter(r => +r.importo > 0);
+  const dipDi = r => perMov[r.id] ? dipById[perMov[r.id][0].dipendente_id] : (+r.importo < 0 ? dips.find(d => ricBenefOk(r, d)) : null);
+  if (RIC.est.tipo === 'dip') L = L.filter(r => perMov[r.id] || dipDi(r));
+  if (q) L = L.filter(r => _ricNorm(r.descrizione).includes(q) || (!isNaN(qn) && _ricCent(r.importo, qn)));
+  const ent = _rr2(L.filter(r => +r.importo > 0).reduce((s, r) => s + +r.importo, 0)), usc = _rr2(L.filter(r => +r.importo < 0).reduce((s, r) => s - +r.importo, 0));
+  RIC._estRighe = L;
+  const fino = D.bancaFinoAl ? '<div class="ric-nota">Estratto conto caricato fino al <b>' + _rD(D.bancaFinoAl) + '</b>' + (D.bancaFinoAl < al ? ': i giorni dopo non ci sono ancora.' : '.') + '</div>' : '';
+  box.innerHTML = fino + `<div class="ric-somma"><span>${L.length} ${L.length === 1 ? 'movimento' : 'movimenti'} · entrate ${_rE(ent)}</span><b>uscite ${_rE(usc)}</b></div>`
+    + (L.length ? L.map((r, i) => {
+      const lk = perMov[r.id], dip = dipDi(r), p = ricParse(r.descrizione), uscita = +r.importo < 0;
+      let stato = '';
+      if (lk) stato = lk.map(b => `<span class="ric-chip ok"><i>✓</i>${esc(ricNome(dipById[b.dipendente_id]))} · ${esc(ricVoceLbl(b))}</span>`).join(' ');
+      else if (nonStip.has(r.id)) stato = '<span class="ric-chip nd"><i>…</i>Non è uno stipendio</span>';
+      else if (uscita && dip) stato = `<span class="ric-chip warn"><i>!</i>${esc(ricNome(dip))} · da collegare</span>`;
+      const azioni = (uscita && (dip || lk || /bonifico/i.test(r.sottotipo || '')))
+        ? `<div class="ric-az-mov">${lk ? `<button class="btn-sm" onclick="ricCambiaCollegamento(${lk[0].id})">Cambia</button><button class="btn-sm" onclick="ricAnnullaCollegamento(${lk[0].id})">Scollega</button>` : `<button class="btn-sm primary" onclick="ricCollegaScegli(${dip ? `'${dip.id}'` : 'null'}, RIC._estRighe[${i}])">Collega…</button>`}<a class="btn-sm" href="${ricMovLink(r.id)}" target="_blank" rel="noopener">Apri in Fatture ›</a></div>`
+        : `<div class="ric-az-mov"><a class="btn-sm" href="${ricMovLink(r.id)}" target="_blank" rel="noopener">Apri in Fatture ›</a></div>`;
+      return `<details class="ric-est-r${RIC.est.evid === r.id ? ' evid' : ''}" ${RIC.est.evid === r.id ? 'open id="ric-est-evid"' : ''}><summary><span class="ric-est-d">${_rD(r.data).slice(0, 5)}</span><span class="ric-est-t">${esc(p.beneficiario || r.descrizione || '').slice(0, 80)}${p.causale ? '<small>' + esc(p.causale).slice(0, 80) + '</small>' : ''}${stato ? '<small>' + stato + '</small>' : ''}</span><b class="${uscita ? 'ric-est-u' : 'ric-est-e'}">${uscita ? '−' : '+'}${_rE(Math.abs(+r.importo))}</b></summary>
+        <div class="ric-est-x"><dl class="ric-dl"><dt>Conto</dt><dd>${esc(r.banca || '—')}${r.sottotipo ? ' · ' + esc(r.sottotipo) : ''}</dd>${p.iban ? `<dt>IBAN</dt><dd>${esc(_ibanB28(p.iban))}</dd>` : ''}${p.rif ? `<dt>Riferimento</dt><dd class="ric-mono">${esc(p.rif)}</dd>` : ''}</dl><div class="ric-orig-t">${esc(r.descrizione || '')}</div>${azioni}</div></details>`;
+    }).join('') : '<div class="ric-vuoto"><span>🏦</span><b>Nessun movimento</b><small>Prova a cambiare mese o filtro.</small></div>');
+  const ev = $('ric-est-evid'); if (ev) setTimeout(() => ev.scrollIntoView({ block: 'center' }), 50);
+}
+// Arrivo da Ceraldi Fatture: ceraldi_presenze.html#banca:<id movimento>
+function ricDaLinkBanca(hIniziale) {
+  const h = decodeURIComponent(hIniziale || location.hash || '');
+  if (h === '#riconcilia' && ME && ME.ruolo === 'admin') { // da Ceraldi Fatture: «Riconcilia stipendi»
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    setTimeout(() => rcApri(), 400); return true;
+  }
+  if (!h.startsWith('#banca') || !ME || ME.ruolo !== 'admin') return false;
+  const id = h.indexOf(':') > 0 ? h.slice(h.indexOf(':') + 1) : null;
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  setTimeout(() => ricEstrattoApri(id), 400);
+  return true;
+}
+window.addEventListener('hashchange', () => { ricDaLinkBanca(); });
+
+(function () { // stile delle parti nuove (stessa grafica della riconciliazione)
+  try { const s = document.createElement('style'); s.textContent = `
+  .ric-scelta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:100%;text-align:left;background:var(--card,#fff);border:1px solid var(--border);border-radius:12px;padding:12px;margin:0 0 8px;font-size:14px;color:var(--text)}
+  .ric-scelta b{flex:1;min-width:60%}.ric-scelta small{flex-basis:100%;color:var(--muted);font-size:12px}
+  .ric-opz{display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid var(--border);border-radius:10px;margin-top:8px;background:var(--card,#fff)}
+  .ric-opz input{margin-top:3px;width:20px;height:20px;flex:none;-webkit-appearance:radio;appearance:auto;accent-color:var(--accent,#2b4acb);opacity:1;position:static;display:inline-block}
+  .ric-opz:has(input:checked){border-color:var(--accent,#2b4acb);background:rgba(43,74,203,.07);box-shadow:0 0 0 1px var(--accent,#2b4acb) inset}.ric-opz span{display:flex;flex-direction:column;gap:2px;font-size:13px}.ric-opz small{color:var(--muted);font-size:12px}
+  .ric-est-r{border-bottom:1px solid var(--border)}.ric-est-r.evid{background:rgba(43,74,203,.06);border-radius:10px}
+  .ric-est-r summary{display:flex;gap:10px;align-items:flex-start;padding:10px 4px;list-style:none;cursor:pointer}.ric-est-r summary::-webkit-details-marker{display:none}
+  .ric-est-d{font-size:12px;color:var(--muted);min-width:38px;padding-top:2px}.ric-est-t{flex:1;min-width:0;font-size:13px;line-height:1.35;word-break:break-word}
+  .ric-est-t small{display:block;color:var(--muted);font-size:11.5px;margin-top:3px}.ric-est-t small .ric-chip{margin-top:2px}
+  .ric-est-u{color:var(--red,#d93025);white-space:nowrap}.ric-est-e{color:var(--green,#2f8a5c);white-space:nowrap}
+  .ric-est-x{padding:0 4px 12px 52px}
+  .rc-strum{display:flex;gap:8px;margin:10px 0 4px}.rc-strum .btn-secondary{flex:1;margin:0;padding:10px 8px;font-size:13.5px}
+  .rc-badge{display:inline-block;min-width:18px;padding:1px 6px;border-radius:9px;background:#FF9F0A;color:#fff;font-size:11.5px;font-weight:800;margin-left:4px}
+  .ric-vecchie{margin:8px 0}.ric-vecchie>summary{cursor:pointer;color:var(--muted);font-size:13px;padding:8px 2px}.ric-orig-t{font-size:11.5px;color:var(--muted);margin:6px 0;word-break:break-word}`;
+  document.head.appendChild(s); } catch (e) {}
+})();
+
 
 /* ══════════════ 3. SITUAZIONE DEI DIPENDENTI e QUADRO DEL SINGOLO ══════════════ */
 async function ricPanoramica() {
@@ -15623,6 +16041,8 @@ function avviaApp(p) {
   shellAvvio(p);
   const badge = $('role-badge');
   setTimeout(pushAllAvvio, 1200); // notifiche push: riconferma/proposta (23/09)
+  const _hashArrivo = location.hash; // l'avvio qui sotto pulisce l'indirizzo: il link di Fatture va letto prima
+  setTimeout(() => { try { ricDaLinkBanca(_hashArrivo); } catch (e) {} }, 1500); // v90: arrivo da Fatture (#banca:<movimento>, #riconcilia)
   if (p.ruolo === 'admin') {
     badge.textContent = 'Admin'; badge.className = 'topbar-badge badge-admin';
     buildNav(NAV_ADMIN);
@@ -35557,6 +35977,26 @@ async function rcApri(vista) {
   if (!RC.dati) body.innerHTML = '<div class="ric-carica"><div class="spinner"></div>Il motore sta leggendo cedolini e banca…</div>';
   try { await rcCarica(false); } catch (e) { body.innerHTML = `<div class="ric-carica">${esc(e.message)}</div>`; return; }
   rcDisegna();
+  rcContaVoci().then(() => { if ($('sh-rc') && $('sh-rc').classList.contains('on')) rcDisegna(); });
+}
+// v90: quante 13ª, 14ª, TFR… registrate con bonifico negli ultimi 45 giorni non sono ancora collegate al loro bonifico
+async function rcContaVoci() {
+  try {
+    const dal = new Date(Date.now() - 45 * 864e5).toISOString().slice(0, 10);
+    const { data: v, error } = await sb.from('presenze_acconti').select('id').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').gte('data', dal).limit(1000);
+    if (error || !v || !v.length) { RC.nVoci = 0; return; }
+    const { data: c } = await sb.from('presenze_bonifici_stipendio').select('acconto_id').in('acconto_id', v.map(x => x.id));
+    const coll = new Set((c || []).map(x => x.acconto_id));
+    RC.nVoci = v.filter(x => !coll.has(x.id)).length;
+  } catch (e) { RC.nVoci = 0; }
+}
+// v90: un bonifico di «Riconcilia stipendi» che paga una 13ª, 14ª, TFR… (o lo stipendio, scelto a mano)
+async function rcCollegaVoce(movId) {
+  const mv = rcMov(movId); if (!mv) { toast('Bonifico non più presente in banca'); return; }
+  toast('Un attimo…');
+  try { await ricCarica(); } catch (e) { toast('Non riesco a leggere i dati: ' + (e.message || e)); return; }
+  const pers = rcPersoneDi(movId).filter(id => RC.dati.persone[id] && RC.dati.persone[id].kind === 'profilo');
+  ricCollegaScegli(pers.length === 1 ? pers[0] : null, rcMovPerRic(mv));
 }
 function rcDisegna() {
   const body = _sheetDinamico('sh-rc', 'Riconciliazione stipendi'), D = RC.dati;
@@ -35580,6 +36020,7 @@ function rcDisegna() {
   const link = (t, on) => `<a href="#" onclick="event.preventDefault();${on}">${t}</a>`;
   const vista = RC.vista === 'banca' ? 'banca' : 'persone';
   body.innerHTML = hero + rcBancaHtml(D) + cta
+    + `<div class="rc-strum"><button class="btn-secondary" onclick="ricEstrattoApri()">📄 Estratto conto</button><button class="btn-secondary" onclick="ricVociApri()">🎄 13ª, 14ª, TFR${RC.nVoci ? ` <span class="rc-badge">${RC.nVoci}</span>` : ''}</button></div>`
     + `<div class="rc-tabs"><button class="${vista === 'persone' ? 'on' : ''}" onclick="RC.vista='persone';rcDisegna()">Per persona</button><button class="${vista === 'banca' ? 'on' : ''}" onclick="RC.vista='banca';rcDisegna()">Bonifici in uscita</button></div>`
     + (vista === 'banca' ? rcVistaBanca()
       : `<div class="rc-avanz">Tocca un nome per vedere cedolini e bonifici mese per mese.</div>` + rcVistaPersone())
@@ -35752,7 +36193,7 @@ async function rcMovimento(movId) {
   else if (dec.length) h += ricSez('Cosa farebbe il motore', dec.length) + dec.map(d => `<div class="rc-card ${d.livello === 'auto' ? '' : 'warn'}">${riga(d, d.importo)}${motiviHtml(d.motivi)}<div class="rc-info">Affidabilità ${d.affidabilita}/100 · ${d.livello === 'auto' ? 'si applica da solo con «Applica»' : 'diventa una proposta con «Applica»'}</div></div>`).join('');
   { const Pm = (reg[0] && reg[0].persona) || (prop[0] && prop[0].persona) || rcPersoneDi(movId)[0]; if (Pm) h += rcBtnStorico(Pm, movId); }
   if (reg.length) h += `<button class="btn-primary ric-cta" onclick="closeSheet('sh-rc-m');rcDecisione('${esc(movId)}', true)">Cambia a cosa serve questo bonifico</button>`;
-  if (!reg.length && !prop.length) h += `<div class="rc-azioni"><button class="btn-secondary" onclick="rcNonStipendio('${esc(movId)}')">Non è uno stipendio</button><button class="btn-primary" onclick="rcCollegaManuale('${esc(movId)}')">Collega a mano</button></div>`;
+  if (!reg.length && !prop.length) h += `<div class="rc-azioni"><button class="btn-secondary" onclick="rcCollegaVoce('${esc(movId)}')">13ª, 14ª, TFR…</button><button class="btn-secondary" onclick="rcNonStipendio('${esc(movId)}')">Non è uno stipendio</button><button class="btn-primary" onclick="rcCollegaManuale('${esc(movId)}')">Collega a mano</button></div>`;
   body.innerHTML = h;
 }
 
@@ -35978,7 +36419,7 @@ function rcPersoneDi(movId) {
   (D.proposte || []).filter(r => r.mov === movId).forEach(r => add(r.persona));
   (D.registro || []).filter(r => r.mov === movId).forEach(r => add(r.persona));
   D.decisioni.filter(d => d.mov === movId).forEach(d => add(d.persona));
-  D.anomalie.filter(a => a.mov === movId).forEach(a => (a.alternative || []).forEach(x => add(x.persona)));
+  D.anomalie.filter(a => a.mov === movId).forEach(a => { add(a.persona); (a.alternative || []).forEach(x => add(x.persona)); }); // v90: anche la persona dell'avviso (13ª, 14ª, TFR)
   return out;
 }
 // mesi da mostrare per una persona: quelli vicini alla data del bonifico (3 prima, 1 dopo) + quelli tirati in ballo
@@ -36077,6 +36518,9 @@ function rcDecisione(movId, singola) {
   let h = tutti.length > 1 ? `<div class="rc-avanz">Bonifico ${Math.max(1, tutti.indexOf(movId) + 1)} di ${tutti.length} da decidere</div>` : '';
   // 1. il bonifico
   h += `<div class="rc-passo"><i>1</i>Il bonifico in banca</div>` + ricMovHtml(rcMovPerRic(mv));
+  { const vc = ricCausaleVoce(mv.desc), av = anom.find(a => a.voce);
+    const nomeV = av ? av.voce : vc && vc !== 'stipendio' ? (RIC_VOCI[vc] || '').replace(/^\S+\s/, '') : null;
+    if (nomeV) h += `<div class="ric-ecc"><div class="ric-ecc-t">La causale dice <b>${esc(nomeV)}</b>: non è lo stipendio di un mese.</div><button class="btn-primary ric-cta" onclick="rcCollegaVoce('${esc(movId)}')">Collega alla ${esc(nomeV)} registrata in Presenze ›</button></div>`; }
   // 2. la situazione della persona
   h += `<div class="rc-passo"><i>2</i>${persone.length ? 'I cedolini di ' + esc(persone.map(rcNome).join(' e ')) : 'Di chi è?'}</div>`;
   if (!persone.length) h += ricIntro(esc(anom.length ? anom[0].testo.charAt(0).toUpperCase() + anom[0].testo.slice(1) : 'Il motore non riconosce la persona') + '. Scegli tu con «Un\'altra soluzione».', 'info');
@@ -36098,6 +36542,7 @@ function rcDecisione(movId, singola) {
   h += `<div class="rc-alt">
       ${persone.length ? `<button onclick="rcCerca('${persone[0]}',${rcMeseCerca(opz, mv)})">Cerca un altro bonifico nell'estratto conto ›</button>` : ''}
       <button onclick="rcCollegaManuale('${esc(movId)}')">Un'altra soluzione (altro mese, altra persona, importo diviso a mano) ›</button>
+      <button onclick="rcCollegaVoce('${esc(movId)}')">È una 13ª, 14ª, TFR o altra voce ›</button>
       <button onclick="rcNonStipendio('${esc(movId)}')">Non è uno stipendio ›</button>
       <button class="grigio" onclick="${singola ? "closeSheet('sh-rc-d')" : 'rcSalta()'}">${singola ? 'Annulla, lascia com\'è' : 'Non lo so ora, decido dopo'} ›</button></div>
     <div class="rc-conferma"><button class="btn-primary" id="rc-ok" disabled onclick="rcConfermaScelta()">${opz.length ? 'Scegli una delle risposte sopra' : 'Usa una delle soluzioni sopra'}</button></div>`;
@@ -36257,10 +36702,10 @@ async function rcNonStipendio(movId) {
   try {
     const prop = (RC.dati.proposte || []).filter(r => r.mov === movId).map(r => r.id);
     if (prop.length) await rcRpcDecidi(prop, 'rifiuta');
-    const { error } = await sb.from('presenze_riconciliazione_eccezioni').insert({ tipo: 'non_stipendio', movimento_banca_id: movId, motivo: motivo || null });
+    const { data: ecc, error } = await sb.from('presenze_riconciliazione_eccezioni').insert({ tipo: 'non_stipendio', movimento_banca_id: movId, motivo: motivo || null }).select('id').single();
     if (error) throw new Error(error.message);
+    ricUndoPush('Segnato «non è uno stipendio»', async () => { const r = await sb.from('presenze_riconciliazione_eccezioni').delete().eq('id', ecc.id); if (r.error) throw r.error; });
   } catch (e) { toast('Non riuscito: ' + e.message); return; }
-  toast('Fatto: il motore non lo proporrà più come stipendio');
   closeSheet('sh-rc-m'); closeSheet('sh-rc-c');
   await rcDopoScelta();
 }
