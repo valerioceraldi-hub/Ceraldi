@@ -3475,7 +3475,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v93</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v94</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -35993,6 +35993,14 @@ function rcNome(id) {
   if (!p) return '—';
   return _tc27(p.nome || '') + ' ' + _tc27(p.cognome || '');
 }
+function rcVociMov(movId) { return ((RC.dati && RC.dati.voci) || []).filter(v => v.mov === movId); }
+// a cosa è collegato un bonifico, in parole
+function rcVoceTxt(r, mv) {
+  if (r.voce) return r.voce;
+  if (r.mese && (rcStip(r.tipo) || r.tipo === 'fuori_periodo')) return (r.tipo === 'compenso_admin' ? 'Compenso di ' : 'Stipendio di ') + rcMeseLow(r.mese, r.anno);
+  if (r.tipo === 'finanziamento_soci' && mv) return 'Finanziamento soci · ' + (mv.imp > 0 ? 'versato alla società' : 'restituito dalla società');
+  return RC_TIPO[r.tipo] || r.tipo;
+}
 function rcMov(id) { return (RC.dati && RC.dati.movimenti[id]) || null; }
 function rcMovPerRic(mv) { return mv ? { id: mv.id, data: mv.data, importo: mv.imp, banca: mv.banca, descrizione: mv.desc } : null; }
 function rcChiave(d) { return [d.mov, d.tipo, d.persona || '', d.controparte || '', d.anno || '', d.mese || '', Number(d.importo).toFixed(2)].join('|'); }
@@ -36010,6 +36018,11 @@ async function rcCarica(forza) {
     const { data: rif } = await sb.from('ric_collegamenti').select('movimento_id,evento_tipo,persona_id,controparte_id,anno,mese,importo').eq('ambito', 'stipendi').eq('stato', 'rifiutato');
     data.rifiutate = (rif || []).map(r => rcChiave({ mov: r.movimento_id, tipo: r.evento_tipo, persona: r.persona_id, controparte: r.controparte_id, anno: r.anno, mese: r.mese, importo: r.importo }));
   } catch (e) { data.rifiutate = []; }
+  // v94: bonifici collegati a 13ª, 14ª, TFR e altre voci (il motore riceve solo gli stipendi)
+  try {
+    data.voci = (await _ricTutte(() => sb.from('presenze_bonifici_stipendio').select('id,dipendente_id,movimento_banca_id,mese_riferimento,anno_riferimento,importo,causale').neq('causale', 'stipendio').not('movimento_banca_id', 'is', null).order('id')))
+      .map(b => ({ id: b.id, mov: b.movimento_banca_id, persona: b.dipendente_id, anno: b.anno_riferimento, mese: b.mese_riferimento, imp: +b.importo, voce: ricVoceLbl(b) }));
+  } catch (e) { data.voci = []; data.vociErrore = true; }
   RC.dati = data; RC.quando = Date.now();
   rcPrepara(data);
   return data;
@@ -36195,10 +36208,16 @@ async function rcPersona(id) {
         <div class="rc-mese-n rc-prog">Da inizio anno: ${Math.abs(prog) < 1 ? 'in pari' : prog > 0 ? 'ricevuto ' + _rE(prog) + ' in più dei cedolini' : 'mancano ' + _rE(-prog)}</div></summary>
       ${quote}${m.saldo > 1 ? `<button class="btn-secondary" style="width:100%;margin:2px 0 8px" onclick="rcCerca('${id}',${m.anno},${m.mese})">🔍 Cerca il bonifico (mancano ${_rE(m.saldo)})</button>` : ''}</details>`;
   }).join('');
-  const senza = D.decisioni.filter(d => d.persona === id && d.azione !== 'correzione' && (d.senza_cedolino || d.tipo === 'fuori_periodo' || d.tipo === 'finanziamento_soci' || d.tipo === 'rimborso_spese'));
-  const fuoriHtml = senza.length ? ricSez('Fuori dai cedolini', senza.length, '<small>non toccano il saldo del mese</small>')
-    + senza.map(d => rcQuotaHtml(d, true)).join('') : '';
-  body.innerHTML = hero + ricSez('Mese per mese', c.mesi.length) + righe + fuoriHtml
+  // v94: tutto il resto riconciliato con questa persona: 13ª, 14ª, TFR, finanziamenti, rimborsi, stipendi senza cedolino…
+  const nelMese = d => rcStip(d.tipo) && c.mesi.some(m => m.anno === d.anno && m.mese === d.mese);
+  const dataMov = q => String((rcMov(q.mov) || {}).data || '');
+  const altri = (D.voci || []).filter(v => v.persona === id).map(v => ({ mov: v.mov, importo: v.imp, azione: 'conferma', voce: v.voce }))
+    .concat(D.decisioni.filter(d => d.persona === id && d.azione !== 'correzione' && !d.rifiutata && !nelMese(d)))
+    .sort((x, y) => dataMov(y).localeCompare(dataMov(x)));
+  const fuoriHtml = (altri.length ? ricSez('Oltre agli stipendi del mese', altri.length)
+    + altri.map(d => rcQuotaHtml(d, rcVoceTxt(d, rcMov(d.mov)) + (rcStip(d.tipo) ? ' · senza cedolino' : ''))).join('') : '')
+    + (D.vociErrore ? ricIntro('Non sono riuscito a leggere 13ª, 14ª e TFR: chiudi e riapri.', 'info') : '');
+  body.innerHTML = hero + fuoriHtml + ricSez('Mese per mese', c.mesi.length) + righe
     + `<button class="btn-secondary ric-cta" onclick="ricQuadro('${id}')">Apri il quadro di prima (cedolini e strumenti)</button>`;
 }
 function rcBonificiDelMese(P, m) {
@@ -36210,12 +36229,12 @@ function rcBonificiDelMese(P, m) {
     const qs = per[movId], mv = rcMov(movId), qui = _rr2(qs.reduce((t, q) => t + q.importo, 0));
     const daConf = qs.some(q => q.azione !== 'conferma' && q.livello !== 'auto');
     // dove è andato il resto dello stesso bonifico (altri mesi)
-    const altrove = (D.registro || []).concat(D.proposte || []).filter(r => r.mov === movId && !(r.persona === P && r.anno === m.anno && r.mese === m.mese));
+    const altrove = (D.registro || []).concat(D.voci || [], D.proposte || []).filter(r => r.mov === movId && !(!r.voce && r.persona === P && r.anno === m.anno && r.mese === m.mese));
     const p = mv ? ricParse(mv.desc) : {};
     return `<button class="rc-q" onclick="rcMovimento('${esc(movId)}')">
       <div class="rc-q-h"><span>Bonifico del ${mv ? _rD(mv.data) + ' · ' + esc(mv.banca || '') : '?'}</span><b>${_rE(mv ? Math.abs(mv.imp) : qui)}</b></div>
       ${p.causale ? `<div class="rc-q-c">Causale: «${esc(p.causale)}»</div>` : '<div class="rc-q-c rc-parte">Nessuna causale nel testo della banca</div>'}
-      ${altrove.length ? `<div class="rc-q-c rc-parte">${_rE(qui)} su questo mese, il resto su ${altrove.map(r => (r.mese ? rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join(', ')}</div>` : ''}
+      ${altrove.length ? `<div class="rc-q-c rc-parte">${_rE(qui)} su questo mese, il resto su ${altrove.map(r => (r.voce ? esc(r.voce) : r.mese ? rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join(', ')}</div>` : ''}
       <div class="rc-q-f">${daConf ? rcChip('warn', 'da confermare') : rcChip('ok', 'collegato')}<span class="rc-q-m">tocca per vedere tutti gli estremi</span></div></button>`;
   }).join('');
 }
@@ -36227,7 +36246,7 @@ function rcQuotaHtml(q, conTipo) {
   const chi = mv ? esc(mv.benef || (mv.desc || '').slice(0, 60)) : esc(q.mov);
   const motivi = (dec && dec.motivi) || (reg && reg.motivi) || [];
   return `<button class="rc-q" onclick="rcMovimento('${esc(q.mov)}')">
-    <div class="rc-q-h"><span>${banca}${conTipo ? ' · ' + esc(RC_TIPO[q.tipo] || q.tipo) : ''}</span><b>${_rE(q.importo)}</b></div>
+    <div class="rc-q-h"><span>${banca}${typeof conTipo === 'string' ? '<b>' + esc(conTipo) + '</b>' : conTipo ? ' · ' + esc(RC_TIPO[q.tipo] || q.tipo) : ''}</span><b>${_rE(q.importo)}</b></div>
     <div class="rc-q-c">${chi}${mv && mv.causale && mv.causale !== mv.benef ? ' — ' + esc(mv.causale) : ''}</div>
     ${mv && Math.abs(Math.abs(mv.imp) - q.importo) > 0.01 ? `<div class="rc-q-c rc-parte">Parte di un bonifico di <b>${_rE(Math.abs(mv.imp))}</b> del ${_rD(mv.data)}${mv.rif ? ' · rif. ' + esc(mv.rif) : ''} — tocca per vederlo intero</div>` : mv && mv.rif ? `<div class="rc-q-c rc-parte">Rif. ${esc(mv.rif)}</div>` : ''}
     <div class="rc-q-f">${rcChip(liv[0], liv[1])}${motivi.length ? `<span class="rc-q-m">${esc(motivi.slice(1).join(' · ') || motivi[0])}</span>` : ''}</div></button>`;
@@ -36251,7 +36270,7 @@ async function rcMovimento(movId) {
   const gruppi = {};
   reg.forEach(r => { const k = [r.persona || r.controparte, r.tipo, r.anno, r.mese].join('|'); (gruppi[k] = gruppi[k] || []).push(r); });
   const gl = Object.values(gruppi);
-  if (reg.length) h += ricSez('Questo bonifico paga', gl.length) + gl.map(g => {
+  if (reg.length) h += ricSez('Questo bonifico paga', gl.length + rcVociMov(movId).length) + gl.map(g => {
     const r = g[0], tot = _rr2(g.reduce((t, x) => t + x.imp, 0));
     const st = rcStip(r.tipo) && r.persona && r.mese ? rcMeseSenza(r.persona, r.anno, r.mese, movId) : null;
     const eff = st ? rcEffetto(st, tot) : '';
@@ -36259,14 +36278,23 @@ async function rcMovimento(movId) {
       ${st && st.dare != null ? `<ul class="rc-motivi"><li>Cedolino ${_rE(st.dare)}${st.pagamenti.length ? ', altri bonifici ' + _rE(st.avere) : ''}</li><li>${eff.charAt(0).toUpperCase() + eff.slice(1)}</li></ul>` : ''}
       <div class="rc-azioni"><span class="rc-info">${g.every(x => x.origine === 'auto') ? 'deciso dal motore' : g.some(x => x.origine === 'legacy') ? 'collegato a mano' : 'confermato da te'}</span><button class="btn-secondary" onclick="rcAnnulla([${g.map(x => x.id).join(',')}])">Annulla</button></div></div>`;
   }).join('');
+  const voci = rcVociMov(movId), coperto = mv && _rr2(reg.concat(voci).reduce((t, x) => t + x.imp, 0)) >= Math.abs(mv.imp) - 0.5;
+  if (voci.length) h += (reg.length ? '' : ricSez('Questo bonifico paga', voci.length)) + voci.map(v => `<div class="rc-card"><div class="rc-coll"><div><b>${esc(rcNome(v.persona))}</b> · ${esc(v.voce)}</div><b>${_rE(v.imp)}</b></div>
+      <div class="rc-azioni"><button class="btn-secondary" onclick="rcVoceAzione(${v.id},false)">Scollega</button><button class="btn-primary" onclick="rcVoceAzione(${v.id},true)">Cambia</button></div></div>`).join('');
   if (prop.length) h += ricSez('Proposta da confermare', prop.length) + prop.map(r => `<div class="rc-card warn">${riga(r, r.imp)}${motiviHtml(r.motivi)}
       ${r.sostituisce ? '<div class="rc-info">È una correzione: sostituisce un collegamento fatto prima.</div>' : ''}
       <div class="rc-azioni"><button class="btn-secondary" onclick="rcDecidi([${r.id}],'rifiuta')">Non è così</button><button class="btn-primary" onclick="rcDecidi([${r.id}],'conferma')">Conferma</button></div></div>`).join('');
   else if (dec.length) h += ricSez('Cosa farebbe il motore', dec.length) + dec.map(d => `<div class="rc-card ${d.livello === 'auto' ? '' : 'warn'}">${riga(d, d.importo)}${motiviHtml(d.motivi)}<div class="rc-info">Affidabilità ${d.affidabilita}/100 · ${d.livello === 'auto' ? 'si applica da solo con «Applica»' : 'diventa una proposta con «Applica»'}</div></div>`).join('');
-  { const Pm = (reg[0] && reg[0].persona) || (prop[0] && prop[0].persona) || rcPersoneDi(movId)[0]; if (Pm) h += rcBtnStorico(Pm, movId); }
+  { const Pm = (reg[0] && reg[0].persona) || (prop[0] && prop[0].persona) || (voci[0] && voci[0].persona) || rcPersoneDi(movId)[0]; if (Pm) h += rcBtnStorico(Pm, movId); }
   if (reg.length) h += `<button class="btn-primary ric-cta" onclick="closeSheet('sh-rc-m');rcDecisione('${esc(movId)}', true)">Cambia a cosa serve questo bonifico</button>`;
-  if (!reg.length && !prop.length) h += `<div class="rc-azioni"><button class="btn-secondary" onclick="rcCollegaVoce('${esc(movId)}')">13ª, 14ª, TFR…</button><button class="btn-secondary" onclick="rcNonStipendio('${esc(movId)}')">Non è uno stipendio</button><button class="btn-primary" onclick="rcCollegaManuale('${esc(movId)}')">Collega a mano</button></div>`;
+  if (!reg.length && !prop.length && !(voci.length && coperto)) h += `<div class="rc-azioni"><button class="btn-secondary" onclick="rcCollegaVoce('${esc(movId)}')">13ª, 14ª, TFR…</button><button class="btn-secondary" onclick="rcNonStipendio('${esc(movId)}')">Non è uno stipendio</button><button class="btn-primary" onclick="rcCollegaManuale('${esc(movId)}')">Collega a mano</button></div>`;
   body.innerHTML = h;
+}
+
+async function rcVoceAzione(id, cambia) {
+  try { await ricCarica(); } catch (e) { toast('Non riesco a leggere i dati: ' + (e.message || e)); return; }
+  closeSheet('sh-rc-m');
+  return cambia ? ricCambiaCollegamento(id) : ricAnnullaCollegamento(id);
 }
 
 /* ── Da verificare ─────────────────────────────────────────────────── */
@@ -36663,7 +36691,7 @@ async function rcStorico(P, movId) {
   const movs = {}; banca.forEach(m => { movs[m.id] = { id: m.id, data: m.data, imp: +m.importo, banca: m.banca, desc: m.descrizione }; if (!rcMov(m.id)) D.movimenti[m.id] = movs[m.id]; });
   reg.forEach(r => { const m = rcMov(r.mov); if (m && m.data >= iso(da) && m.data <= iso(a, true)) movs[r.mov] = m; });
   if (mv) movs[mv.id] = mv;
-  const coll = {}; (D.registro || []).forEach(r => { (coll[r.mov] = coll[r.mov] || []).push(r); });
+  const coll = {}; (D.registro || []).concat(D.voci || []).forEach(r => { (coll[r.mov] = coll[r.mov] || []).push(r); });
   const proposte = {}; (D.proposte || []).forEach(r => { (proposte[r.mov] = proposte[r.mov] || []).push(r); });
   const acc = ((D.altre || {}).acconti || []).filter(x => x.dipendente_id === P && String(x.data || '') >= iso(da) && String(x.data || '') <= iso(a, true));
   const lista = Object.values(movs).sort((x, y) => String(x.data).localeCompare(String(y.data)));
@@ -36676,7 +36704,7 @@ async function rcStorico(P, movId) {
   h += ricSez('In ordine di data (estratto conto)', lista.length);
   h += lista.length ? '<div class="rc-sit">' + lista.map(m => {
     const c = coll[m.id] || [], pr = proposte[m.id] || [], qui = mv && m.id === mv.id;
-    const dove = c.length ? c.map(r => (r.persona === P ? '' : esc(rcNome(r.persona || r.controparte)) + ' · ') + (r.mese ? (rcMeseN(+m.data.slice(0, 4), +m.data.slice(5, 7)) === rcMeseN(r.anno, r.mese) && +m.data.slice(8, 10) < RC_GIORNO_PAGA ? 'acconto su ' : 'stipendio di ') + rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join(' + ')
+    const dove = c.length ? c.map(r => (r.persona === P ? '' : esc(rcNome(r.persona || r.controparte)) + ' · ') + (r.voce ? esc(r.voce) : r.mese ? (rcMeseN(+m.data.slice(0, 4), +m.data.slice(5, 7)) === rcMeseN(r.anno, r.mese) && +m.data.slice(8, 10) < RC_GIORNO_PAGA ? 'acconto su ' : 'stipendio di ') + rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join(' + ')
       : pr.length ? 'proposto: ' + pr.map(r => r.mese ? rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)).join(', ') + ' (da decidere)' : 'non collegato';
     return `<button class="rc-sit-m${qui ? ' qui' : ''}" style="width:100%;text-align:left;border:none;cursor:pointer;font:inherit" onclick="${qui ? '' : `closeSheet('sh-rc-st');rcApriMovimentoId('${esc(m.id)}')`}"><div class="rc-sit-t"><b>${_rD(m.data)} · ${_rE(Math.abs(m.imp))}</b>${qui ? '<span class="rc-tag">questo</span>' : '<span class="rc-apri">Apri ›</span>'}</div><div class="rc-sit-r"><span>${esc(String(m.desc || '').replace(/^.*?(FAVORE|ADD\.TOT)\s*/i, '').slice(0, 80))}</span></div><div class="rc-sit-r"><span>→ ${dove}</span></div></button>`;
   }).join('') + '</div>' : ricIntro('Nessun bonifico a suo nome in questo periodo.', 'info');
@@ -36913,7 +36941,7 @@ async function rcCercaEsegui(periodo) {
   const p = RC.dati.persone[C.P] || {}, cogn = String(p.cognome || '').toUpperCase(), nome = String(p.nome || '').toUpperCase();
   const st = rcMeseSenza(C.P, C.anno, C.mese, ''), manca = Math.max(0, st.resta);
   const q = C.testo.toUpperCase(), qNum = parseFloat(C.testo.replace(/\./g, '').replace(',', '.'));
-  const usato = {}; (RC.dati.registro || []).forEach(r => { (usato[r.mov] = usato[r.mov] || []).push(r); });
+  const usato = {}; (RC.dati.registro || []).concat(RC.dati.voci || []).forEach(r => { (usato[r.mov] = usato[r.mov] || []).push(r); });
   let lista = (data || []).filter(m => !/ADD\.SPE|COMM/.test(m.descrizione || '')).map(m => {
     const d = String(m.descrizione || '').toUpperCase(), imp = Math.abs(+m.importo);
     const perNome = cogn && d.includes(cogn) && (!nome || d.includes(nome));
@@ -36925,7 +36953,7 @@ async function rcCercaEsegui(periodo) {
   $('rc-s-l').innerHTML = (lista.length ? `<div class="rc-avanz">${q ? 'Risultati per «' + esc(C.testo) + '»' : 'Bonifici con il suo nome' + (manca > 1 ? ' o di ' + _rE(manca) : '')}: ${lista.length}</div>` : '')
     + lista.map(x => {
       const u = usato[x.m.id] || [], tot = u.reduce((t, r) => t + r.imp, 0), libero = _rr2(x.imp - tot);
-      const info = u.length ? `<div class="rc-gia" style="margin-top:6px">Già collegato: ${u.map(r => esc(rcNome(r.persona || r.controparte)) + ' · ' + (r.mese ? rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join('; ')}${libero > 0.5 ? ` · liberi ${_rE(libero)}` : ''}</div>` : '';
+      const info = u.length ? `<div class="rc-gia" style="margin-top:6px">Già collegato: ${u.map(r => esc(rcNome(r.persona || r.controparte)) + ' · ' + (r.voce ? esc(r.voce) : r.mese ? rcMeseLow(r.mese, r.anno) : esc(RC_TIPO[r.tipo] || r.tipo)) + ' ' + _rE(r.imp)).join('; ')}${libero > 0.5 ? ` · liberi ${_rE(libero)}` : ''}</div>` : '';
       return `<div style="margin:10px 0">${ricMovHtml({ id: x.m.id, data: x.m.data, importo: x.m.importo, banca: x.m.banca, descrizione: x.m.descrizione })}${info}
         <div class="rc-azioni">${libero > 0.5 ? `<button class="btn-primary" onclick="rcCercaScegli('${esc(x.m.id)}')">Collega a ${esc(rcMeseLow(C.mese, C.anno))}</button>` : '<span class="rc-info">tutto già collegato</span>'}${u.length ? `<button class="btn-secondary" onclick="rcCercaScegli('${esc(x.m.id)}', true)">Cambia</button>` : ''}</div></div>`;
     }).join('')
