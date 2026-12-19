@@ -606,7 +606,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.1</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -33560,11 +33560,12 @@ async function ceraldiPushRinnova(appKey, vapid, A){
     if(sub){
       vecchio = sub.endpoint;
       if(!(await A.sospetta(vecchio))) return false;
-      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ localStorage.setItem(corso, vecchio); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
       try{ await sub.unsubscribe(); }catch(e){}
     }else{
-      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      var incompleto = ''; try{ incompleto = localStorage.getItem(corso) || ''; }catch(e){}
       if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+      if(/^https:/.test(incompleto)) vecchio = incompleto;
     }
     var nuova = null;
     for(var n = 0; n < 2 && !nuova; n++){
@@ -33572,6 +33573,7 @@ async function ceraldiPushRinnova(appKey, vapid, A){
       catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
     }
     if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(vecchio) await A.eredita(vecchio, nuova.endpoint); // 19/12: la nuova resta dell'app a cui apparteneva la vecchia
     if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
     try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
     if(vecchio) await A.togli(vecchio);
@@ -33584,6 +33586,7 @@ function _ntfMigra(){ return ceraldiSwMigra('fatture', _ntfB64(_NTF_VAPID), {
   togli: async function(e){ try{ await sbFetch('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
 }); }
 function _ntfRinnova(){ return ceraldiPushRinnova('fatture', _ntfB64(_NTF_VAPID), {
+  eredita: async function(v, n){ try{ await sbFetch('rpc/push_eredita', { method: 'POST', body: JSON.stringify({ p_vecchio: v, p_nuovo: n }) }); }catch(e){} },
   sospetta: async function(e){ try{ var r = await sbFetch('rpc/push_da_rinnovare', { method: 'POST', body: JSON.stringify({ p_endpoint: e }), _az: true }); return r === true || r === 'true'; }catch(x){ return false; } },
   salva: async function(sub){ try{ await sbFetch('rpc/push_iscrivi', { method: 'POST', body: JSON.stringify({ p_endpoint: sub.endpoint, p_p256dh: _ntfChiave(sub, 'p256dh'), p_auth: _ntfChiave(sub, 'auth'), p_dispositivo: _ntfDispositivo(), p_app: 'fatture' }) }); return true; }catch(e){ return false; } },
   togli: async function(e){ try{ await sbFetch('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
@@ -33632,6 +33635,7 @@ async function _ntfAttiva(){
     await sbFetch('rpc/push_iscrivi',{method:'POST',
       body:JSON.stringify({p_endpoint:sub.endpoint, p_p256dh:_ntfChiave(sub,'p256dh'), p_auth:_ntfChiave(sub,'auth'),
         p_dispositivo:_ntfDispositivo(), p_app:'fatture'})});
+    await sbFetch('rpc/push_scegli_app',{method:'POST', body:JSON.stringify({p_endpoint:sub.endpoint, p_app:'fatture'})}); // 19/12: l'ha scelto la persona
     toast('🔔 Notifiche attive su questo ' + _ntfDispositivo().toLowerCase());
     return true;
   }catch(e){ toast('⚠️ Iscrizione non riuscita: '+String(e.message||e).slice(0,50)); return false; }

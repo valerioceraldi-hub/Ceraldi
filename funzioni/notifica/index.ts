@@ -1,103 +1,6 @@
 // @ts-nocheck
-// ══════════════════════════════════════════════════════════════════════
-// CENTRALINA NOTIFICHE — Ceraldi (20/09/2026, aggiornata 23/09, 26/09, 06/10, 07/10, 20/10, 05/11, 30/11, 05/12 e 18/12/2026)
-//
-// Un solo punto da cui esce OGNI avviso delle app Ceraldi. Scrive la
-// notifica nella tabella `notifiche` e prova a consegnarla con push web
-// (VAPID) e Telegram (token dalla cassaforte `app_segreti`).
-// Regole di sicurezza, chiamate di sistema (x-sistema-secret), modo
-// compatibile di Presenze {bot,payload}, push prima di Telegram ("una sola
-// notifica"): invariati rispetto alla versione del 23/09.
-//
-// NOVITÀ 26/09 (Presenze 2.2 — RICEVUTA DI CONSEGNA): ogni messaggio del
-// blocco 1-bis destinato a un profilo di Presenze viene scritto nel REGISTRO
-// LEGALE dal server: via usata (push o Telegram), esito, numero e data del
-// messaggio restituiti da Telegram, testo. Se il chiamante indica tabella e
-// riferimento (es. un avviso), la consegna compare nello stato "consegnato".
-//
-// NOVITÀ 06/10 (solo la scelta del telefono/app a cui consegnare la push):
-// - Ordini e Richieste sono "gemelle": se la persona non ha attivato gli
-//   avvisi nell'app giusta, si prova prima la gemella e solo dopo Fatture
-//   e Presenze (prima una richiesta finiva subito in Fatture).
-// - Se la push arriva tramite un'altra app, il titolo dice da quale app
-//   viene (es. "Ordini · Richiesta da …"), così non si confonde.
-//
-// NOVITÀ 07/10 — PIANO B AFFIDABILE: prima Telegram partiva solo se
-// Apple/Google rifiutavano la push. Se la accettavano ma il telefono non
-// la mostrava (notifiche spente, app tolta dalla Home…) non arrivava
-// niente. Ora ogni push porta un codice "ack": il telefono (sw.js) lo
-// rimanda appena MOSTRA la notifica. Se entro il tempo di attesa non torna,
-// il controllo automatico (cron ogni minuto → azione "piano_b") manda il
-// messaggio Telegram che era stato messo da parte in `notifiche_attesa`.
-//
-// NOVITÀ 20/10 (Valerio: "le notifiche degli ordini devono arrivare solo in
-// Ceraldi Ordini e, toccandole, aprire la sezione giusta"): le notifiche
-// dell'app Ordini si consegnano SOLO alle iscrizioni dell'app Ordini, mai
-// ripiegando su Richieste, Fatture o Presenze (da un'altra app il tocco non
-// può aprire Ordini). Chi non ha attivato gli avvisi in Ordini la ritrova
-// comunque in Ordini e, se previsto, riceve il Telegram di riserva.
-//
-// NOVITÀ 05/11 — MAI PIÙ PUSH + TELEGRAM INSIEME. Il 05/11 alcuni hanno
-// ricevuto lo stesso avviso due volte. Cause trovate nei dati:
-//  a) Android mette in pausa il telefono inattivo e le push a priorità
-//     "normale" arrivavano anche dopo ore → intanto era già partito Telegram.
-//     Ora le push partono a priorità ALTA (arrivano subito anche in pausa).
-//  b) La push restava valida 24 ore: se arrivava dopo il Telegram di
-//     riserva, la persona le vedeva entrambe. Ora, quando esiste un Telegram
-//     di riserva, la push SCADE prima che il Telegram parta (PUSH_TTL_RISERVA):
-//     o arriva in tempo (e Telegram non parte), o non arriva più (e arriva
-//     solo Telegram). Le notifiche senza Telegram di riserva restano 24 ore.
-//  c) Attesa portata da 2 a 3 minuti, per lasciare al telefono il tempo di
-//     confermare anche quando arrivano molti avvisi di fila.
-//
-// NOVITÀ 06/11 — SEPARAZIONE TRA LE APP E FINE DEI DOPPIONI (4 correzioni):
-//  1) GARA DI TEMPI (causa vera dei doppioni): la riga d'attesa su cui il
-//     telefono scrive "ho ricevuto" si creava DOPO aver spedito tutte le
-//     push. Un telefono veloce confermava prima che la riga esistesse, la
-//     conferma andava persa e dopo 3 minuti partiva anche Telegram. Ora la
-//     riga si crea PRIMA di spedire la push; se nessuna push viene
-//     consegnata la riga si toglie e Telegram parte subito.
-//  2) Ogni avviso arriva SOLO tramite la sua app: niente più ripiego su
-//     un'altra app (un avviso di Fatture compariva dentro Presenze sui
-//     telefoni di chi aveva solo Presenze). Unica eccezione voluta:
-//     Richieste → Ordini (gemelle).
-//  3) Telegram solo con un bot che appartiene all'app (BOT_PER_APP): Fatture
-//     non ha un bot suo e quindi non usa più il bot di Presenze. Inoltre la
-//     chat Telegram deve essere di un destinatario autorizzato.
-//  4) Gli avvisi "per admin" arrivano solo agli admin che hanno il permesso
-//     su QUELL'app (campo permessi di ceraldi_accessi), non a tutti gli admin.
-//
-// NOVITÀ 30/11 — DOPPIONI ANCORA PRESENTI (Valerio: "troppe notifiche doppie
-// sia su app che su Telegram"). Cause trovate nei dati dal 23/11:
-//  a) la conferma del telefono a volte arriva tardi (anche dopo un'ora) o non
-//     arriva mai, anche se la notifica è comparsa: dopo 3 minuti partiva
-//     Telegram e la persona riceveva tutti e due (19 casi certi su 69).
-//  b) l'app chiamava due volte la centralina per lo stesso avviso (doppio
-//     tocco su "Invia cedolini" il 25/11): due notifiche identiche.
-//  c) il Telegram di riserva partiva anche per una richiesta già annullata.
-// Correzioni:
-//  1) IMPRONTA: lo stesso avviso alla stessa persona entro 60 secondi si
-//     scarta (funzione notifiche_impronta_nuova, tabella notifiche_impronte).
-//  2) TELEGRAM DI RISERVA SOLO A CHI NE HA BISOGNO: chi ha confermato almeno
-//     una delle ultime 3 notifiche di quell'app riceve SOLO la push (valida 24
-//     ore, nessun Telegram dopo 3 minuti). Chi ne ha 3 di fila senza conferma
-//     torna ad avere il Telegram di riserva, finché il telefono non conferma
-//     di nuovo. Chi non ha le notifiche attive riceve Telegram subito, come
-//     prima. Eccezione voluta: le timbrature mancanti hanno SEMPRE il
-//     Telegram di riserva (SEMPRE_RISERVA).
-//     La riga d'attesa si crea comunque (colonna riserva = false): serve a
-//     sapere se il telefono conferma.
-//  3) Prima di mandare un Telegram di riserva per una richiesta di Ordini si
-//     controlla che sia ancora da evadere: se annullata o già presa, non parte.
-// NOVITÀ 01/12 — SOLA MISURA, nessun cambio di comportamento: per ogni push
-// spedita a ogni iscrizione si annota in `notifiche_misure` quando è partita,
-// cosa ha risposto Apple/Google, quando il telefono l'ha ricevuta e se l'ha
-// mostrata (azione "ricevuta", chiamata da sw.js). Mai il testo del messaggio.
-// Se la misura non si può scrivere, la notifica parte comunque come prima.
-//     05/12: la stessa misura serve a riconoscere i telefoni che non ricevono più
-//     (iscrizione «morta» che Apple/Google accettano ma il telefono scarta): la
-//     funzione push_valuta_sospette() li segna e l'app li rinnova da sola.
-// ══════════════════════════════════════════════════════════════════════
+// CENTRALINA NOTIFICHE — Ceraldi. Un solo punto da cui esce OGNI avviso delle app.
+// Storia e motivi delle scelte: funzioni/notifica/STORIA.md (ultima modifica 19/12/2026).
 import { createClient } from 'jsr:@supabase/supabase-js@2';
 import webPush from 'npm:web-push@3.6.7';
 
@@ -135,6 +38,50 @@ const TOKEN_PRESENZE = ['tg_token_presenze_admin', 'tg_token_presenze_dip'];
 // 06/11: app per cui il campo `permessi` decide chi può ricevere gli avvisi
 const APP_CON_PERMESSI = ['fatture', 'ordini', 'richieste', 'presenze'];
 
+// 19/12: per questi avvisi il testo resta intero (recensioni pubbliche; ricevuta legale mandata al solo interessato)
+const TESTO_INTERO = (body: any) => body?.tabella === 'recensioni_google' || body?.tipo === 'ricevuta';
+// 19/12: toglie dal testo ciò che non deve comparire su uno schermo bloccato. Regole fisse, niente interpretazioni.
+function soloIndispensabile(html: string) {
+  let nota = false;
+  const righe = String(html || '').split('\n').filter((riga) => {
+    const puro = riga.replace(/<[^>]+>/g, '').trim();
+    if (/^(note|nota|nota admin|motivo)\s*:/i.test(puro)) { nota = true; return false; }
+    return !/^(tipo|importo|protocollo inps)\s*:/i.test(puro);
+  });
+  let t = righe.join('\n')
+    .replace(/\b[A-Z]{2}\d{2}\s?[A-Z]\s?(?:\d\s?){10}(?:[0-9A-Z]\s?){11}[0-9A-Z]\b/g, (x) => { const c = x.replace(/\s/g, ''); return c.slice(0, 2) + '•• … ' + c.slice(-4); })
+    .replace(/€\s*<b>\s*[+\-−–]?\s*\d[\d.,]*<\/b>/g, "importo nell'app")
+    .replace(/€\s*[+\-−–]?\s*\d+(?:[.,]\d+)*/g, "importo nell'app")
+    .replace(/\d+(?:[.,]\d+)*\s*(?:€|euro\b)/gi, "importo nell'app")
+    .replace(/\s*Senza rettifica del medico[^\n]*/gi, '')
+    .replace(/🤒|🩺/gu, '📋')
+    .replace(/certificat[oi] (?:di )?malattia/gi, 'Documento')
+    .replace(/\bla (<b>)?malattia( certificata)?/gi, "l'$1assenza")
+    .replace(/malattia certificata/gi, 'assenza')
+    .replace(/certificato fino al/gi, 'assenza fino al')
+    .replace(/una (<b>)?(?:malattia|maternità|gravidanza)/gi, "un'$1assenza")
+    .replace(/\b(?:malattia|infortunio|ricovero|gravidanza|legge 104)\b|maternità/gi, 'assenza');
+  if (nota) {
+    const i = t.search(/\n+<a\b/), frase = "\nC'è una nota: la leggi nell'app.";
+    t = i >= 0 ? t.slice(0, i) + frase + t.slice(i) : t + frase;
+  }
+  return t;
+}
+// 19/12: chi può far arrivare un messaggio a chi (solo per le chiamate fatte da una persona, non dal sistema)
+async function puoScrivereA(db: any, io: string, proprietari: string[]) {
+  if (proprietari.includes(io)) return true;
+  const { data: p } = await db.from('presenze_profili').select('ruolo,attivo,eliminato,responsabile_turni').eq('id', io).maybeSingle();
+  if (p && p.eliminato !== true && (p.ruolo === 'admin' || (p.attivo === true && p.responsabile_turni === true))) return true;
+  const { data: a } = await db.from('ceraldi_accessi').select('ruolo,stato').eq('id', io).maybeSingle();
+  if (a && a.stato === 'attivo' && a.ruolo === 'admin') return true;
+  for (const altro of proprietari) {
+    const { data: c } = await db.from('presenze_cambi_turno').select('id')
+      .in('richiedente_id', [io, altro]).in('collega_id', [io, altro]).limit(1);
+    if (c && c.length) return true;
+  }
+  return false;
+}
+
 let _segreti: Record<string, string> | null = null;
 async function segreti(db: any): Promise<Record<string, string>> {
   if (_segreti) return _segreti;
@@ -158,7 +105,7 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
   if (!utenti.length || !S.vapid_public || !S.vapid_private) return esito;
   webPush.setVapidDetails(S.vapid_subject || 'mailto:valerio.ceraldi@gmail.com', S.vapid_public, S.vapid_private);
   const { data: tutte } = await db.from('push_iscrizioni')
-    .select('id,utente,endpoint,p256dh,auth,app').in('utente', utenti).eq('attiva', true);
+    .select('id,utente,endpoint,p256dh,auth,app,sospetta_dal').in('utente', utenti).eq('attiva', true);
   const perUtente: Record<string, any[]> = {};
   (tutte || []).forEach((s: any) => { (perUtente[s.utente] = perUtente[s.utente] || []).push(s); });
   // 06/11: un avviso arriva SOLO tramite l'app a cui appartiene, mai ripiegando
@@ -169,6 +116,9 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
     const lista = perUtente[u];
     let gruppo: any[] = [];
     for (const a of ordine) { gruppo = lista.filter((s) => (s.app || 'fatture') === a); if (gruppo.length) break; }
+    // 19/12: le iscrizioni che non confermano mai non si usano se c'è un telefono buono o un Telegram di riserva
+    const buone = gruppo.filter((s) => !s.sospetta_dal);
+    if (buone.length || (ack && ack[u])) gruppo = buone;
     scelte.push(...gruppo);
   });
   esito.senza_app = Object.keys(perUtente).length - new Set(scelte.map((s) => String(s.utente))).size;
@@ -452,16 +402,24 @@ Deno.serve(async (req) => {
     let ammesso = !!chat && chat === String(S.tg_chat || '');
     let proprietari: string[] = [];
     if (chat) {
-      const { data: pc } = await db.from('presenze_profili').select('id,eliminato').eq('telegram_chat_id', chat);
-      proprietari = (pc || []).filter((r: any) => r.eliminato !== true).map((r: any) => r.id);
-      if ((pc || []).length) ammesso = true;
+      const { data: pc } = await db.from('presenze_profili').select('id,eliminato,ruolo').eq('telegram_chat_id', chat);
+      // 19/12: il bot admin scrive solo agli admin
+      const validi = (pc || []).filter((r: any) => r.eliminato !== true && (body.bot === 'dip' || r.ruolo === 'admin'));
+      proprietari = validi.map((r: any) => r.id);
+      if (validi.length || (body.bot === 'dip' && (pc || []).length)) ammesso = true;
     }
     if (!ammesso) return json({ ok: false, description: 'destinatario non ammesso' }, 200);
+    if (!isSistema && body.bot === 'dip' && !(await puoScrivereA(db, String(user.id), proprietari.map(String)))) {
+      return json({ ok: false, description: 'non puoi scrivere a questa persona' }, 403);
+    }
 
     // 30/11: stesso avviso alla stessa chat entro 60 secondi → doppione, non parte
     if (!(await impronta(db, ['tg', body.bot, chat, String(body.payload.text || '')].join('|')))) {
       return json({ ok: true, via: 'nessuna', doppione: true });
     }
+
+    // 19/12: da qui in poi (push, Telegram, riserva, registro) esiste solo il testo senza dati riservati
+    if (!TESTO_INTERO(body)) body.payload = { ...body.payload, text: soloIndispensabile(String(body.payload.text || '')) };
 
     let pushEsito: any = null;
     const ackId = crypto.randomUUID();
@@ -551,7 +509,7 @@ Deno.serve(async (req) => {
     // 06/11: solo gli admin con il permesso su QUELL'app (la stessa regola con cui
     // l'app mostra loro i dati), non tutti gli admin
     utenti = (adm || [])
-      .filter((r: any) => !APP_CON_PERMESSI.includes(app) || !!(r.permessi && r.permessi[app]))
+      .filter((r: any) => !APP_CON_PERMESSI.includes(app) || !!(r.permessi && r.permessi[app] && r.permessi[app] !== 'nessuno'))
       .map((r: any) => r.id);
   } else if (a === 'io') {
     utenti = [user.id];

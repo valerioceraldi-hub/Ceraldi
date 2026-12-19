@@ -477,7 +477,7 @@ function avvisoCreditoIA(){
 </nav>
 
 <script>
-var APP_VERSION='8.18.1';
+var APP_VERSION='8.18.2';
 var BUILD_VERSION=APP_VERSION, BUILD_NUM=APP_VERSION;
 var APP={key:'ordini',nome:'Ordini',versione:APP_VERSION,authKey:'or_auth_v2',oldAuthKey:'ceraldi_ordini_auth_session',
   markBg:'linear-gradient(145deg,#FFC04D 0%,#FF9F0A 50%,#C2410C 100%)',
@@ -976,11 +976,12 @@ async function ceraldiPushRinnova(appKey, vapid, A){
     if(sub){
       vecchio = sub.endpoint;
       if(!(await A.sospetta(vecchio))) return false;
-      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ localStorage.setItem(corso, vecchio); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
       try{ await sub.unsubscribe(); }catch(e){}
     }else{
-      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      var incompleto = ''; try{ incompleto = localStorage.getItem(corso) || ''; }catch(e){}
       if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+      if(/^https:/.test(incompleto)) vecchio = incompleto;
     }
     var nuova = null;
     for(var n = 0; n < 2 && !nuova; n++){
@@ -988,6 +989,7 @@ async function ceraldiPushRinnova(appKey, vapid, A){
       catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
     }
     if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(vecchio) await A.eredita(vecchio, nuova.endpoint); // 19/12: la nuova resta dell'app a cui apparteneva la vecchia
     if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
     try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
     if(vecchio) await A.togli(vecchio);
@@ -1000,6 +1002,7 @@ function ntfMigra(){ return ceraldiSwMigra(APP.key, _ntfB64(_NTF_VAPID), {
   togli: async function(e){ try{ await api('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
 }); }
 function ntfRinnova(){ return ceraldiPushRinnova(APP.key, _ntfB64(_NTF_VAPID), {
+  eredita: async function(v, n){ try{ await api('rpc/push_eredita', { method: 'POST', body: { p_vecchio: v, p_nuovo: n } }); }catch(e){} },
   sospetta: async function(e){ try{ var r = await api('rpc/push_da_rinnovare', { method: 'POST', body: { p_endpoint: e } }); return r === true || r === 'true'; }catch(x){ return false; } },
   salva: async function(sub){ try{ await api('rpc/push_iscrivi', { method: 'POST', body: { p_endpoint: sub.endpoint, p_p256dh: _ntfChiave(sub, 'p256dh'), p_auth: _ntfChiave(sub, 'auth'), p_dispositivo: _ntfDispositivo(), p_app: APP.key } }); return true; }catch(e){ return false; } },
   togli: async function(e){ try{ await api('push_iscrizioni?endpoint=eq.' + encodeURIComponent(e), { method: 'DELETE' }); }catch(e2){} }
@@ -1023,6 +1026,7 @@ async function ntfAttiva(){
     var sub = await r.pushManager.getSubscription();
     if(!sub) sub = await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: _ntfB64(_NTF_VAPID) });
     await api('rpc/push_iscrivi', { method: 'POST', body: { p_endpoint: sub.endpoint, p_p256dh: _ntfChiave(sub, 'p256dh'), p_auth: _ntfChiave(sub, 'auth'), p_dispositivo: _ntfDispositivo(), p_app: APP.key } });
+    await api('rpc/push_scegli_app', { method: 'POST', body: { p_endpoint: sub.endpoint, p_app: APP.key } }); // 19/12: l'ha scelto la persona
     toast('🔔 Notifiche attive su questo ' + _ntfDispositivo().toLowerCase());
     return true;
   }catch(e){ return _ntfNo('Iscrizione non riuscita: ' + String(e.message || e).slice(0, 140)); }
