@@ -3475,7 +3475,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v94</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v95</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -33040,11 +33040,12 @@ async function ceraldiPushRinnova(appKey, vapid, A){
     if(sub){
       vecchio = sub.endpoint;
       if(!(await A.sospetta(vecchio))) return false;
-      try{ localStorage.setItem(corso, '1'); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
+      try{ localStorage.setItem(corso, vecchio); }catch(e){}       // se si interrompe qui, alla prossima apertura si completa
       try{ await sub.unsubscribe(); }catch(e){}
     }else{
-      var incompleto = false; try{ incompleto = !!localStorage.getItem(corso); }catch(e){}
+      var incompleto = ''; try{ incompleto = localStorage.getItem(corso) || ''; }catch(e){}
       if(!incompleto) return false;                              // nessuna iscrizione e nessun rinnovo a metà: niente da fare
+      if(/^https:/.test(incompleto)) vecchio = incompleto;
     }
     var nuova = null;
     for(var n = 0; n < 2 && !nuova; n++){
@@ -33052,6 +33053,7 @@ async function ceraldiPushRinnova(appKey, vapid, A){
       catch(e){ if(n === 0) await new Promise(function(ok){ setTimeout(ok, 1500); }); }
     }
     if(!nuova) return false;                       // non riuscita: riprova alla prossima apertura
+    if(vecchio) await A.eredita(vecchio, nuova.endpoint); // 19/12: la nuova resta dell'app a cui apparteneva la vecchia
     if(!(await A.salva(nuova))) return false;      // non salvata: idem (l'iscrizione nuova esiste già sul telefono)
     try{ localStorage.setItem(chiave, String(Date.now())); localStorage.removeItem(corso); }catch(e){}
     if(vecchio) await A.togli(vecchio);
@@ -33064,6 +33066,7 @@ function pushMigra(){ return ceraldiSwMigra('presenze', pushB64(PUSH_VAPID), {
   togli: async function(e){ try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
 }); }
 function pushRinnova() { return ceraldiPushRinnova('presenze', pushB64(PUSH_VAPID), {
+  eredita: async function (v, n) { try { await sb.rpc('push_eredita', { p_vecchio: v, p_nuovo: n }); } catch (e) {} },
   sospetta: async function (e) { const { data, error } = await sb.rpc('push_da_rinnovare', { p_endpoint: e }); return !error && data === true; },
   salva: function (sub) { return pushSalva(sub); },
   togli: async function (e) { try { await sb.from('push_iscrizioni').delete().eq('endpoint', e); } catch (e2) {} }
@@ -33141,6 +33144,7 @@ async function pushAttiva() {
     let sub = await r.pushManager.getSubscription();
     if (!sub) sub = await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushB64(PUSH_VAPID) });
     if (!await pushSalva(sub)) { toast('⚠️ Attivate sul telefono ma non salvate: riprova'); return false; }
+    await sb.rpc('push_scegli_app', { p_endpoint: sub.endpoint, p_app: 'presenze' }); // 19/12: l'ha scelto la persona
     _pushAttivaQui = true;
     try { localStorage.removeItem('push_nonora_' + ME.id); } catch (e) {}
     toast('🔔 Notifiche attive su questo telefono');
