@@ -477,7 +477,7 @@ function avvisoCreditoIA(){
 </nav>
 
 <script>
-var APP_VERSION='8.19.0';
+var APP_VERSION='8.20.0';
 var BUILD_VERSION=APP_VERSION, BUILD_NUM=APP_VERSION;
 var APP={key:'ordini',nome:'Ordini',versione:APP_VERSION,authKey:'or_auth_v2',oldAuthKey:'ceraldi_ordini_auth_session',
   markBg:'linear-gradient(145deg,#FFC04D 0%,#FF9F0A 50%,#C2410C 100%)',
@@ -3750,10 +3750,23 @@ function aggiornaBarra(){
 }
 
 /* ── Scheda prodotto ─────────────────────────────────────────────── */
-var _schedaId = null;
+var _schedaId = null, _schedaForn = null;   // _schedaForn: fornitore toccato nella scheda, vale solo per questo ordine
+// Da chi si ordina il prodotto aperto: riga del carrello, poi scelta fatta qui, poi consigliato
+function fornScheda(p){
+  var r = carr().righe['p' + p.id]; if(r) return fornRiga(r);
+  return _schedaForn && fornDi(_schedaForn) && prezzoDi(p, _schedaForn) != null ? _schedaForn : migliore(p).forn;
+}
+function scegliFornScheda(forn){
+  var p = CATMAP[_schedaId]; if(!p || U.lettura) return;
+  _schedaForn = forn === migliore(p).forn ? null : forn;
+  if(inCarrello(p.id) && fornScheda(p) !== forn){ cambiaFornRiga('p' + p.id, forn); toast('Nel carrello: ora da ' + forn, { durata: 1500 }); }
+  renderScheda();
+}
+// Differenza di prezzo rispetto al fornitore consigliato, a parole
+function diffPrezzo(prezzo, m){ var d = r2(prezzo - m.prezzo); return d === 0 ? 'stesso prezzo di ' + m.forn : (d > 0 ? '+' : '−') + eur(Math.abs(d)) + ' rispetto a ' + m.forn; }
 function apriProdotto(id){
   var p = CATMAP[id]; if(!p) return;
-  _schedaId = id;
+  _schedaId = id; _schedaForn = null;
   apriSheet('shProd', { titolo: nomeBreve(p.name, 40), sotto: (nomeOriginale(p) ? 'orig. ' + esc(nomeOriginale(p)) + '<br>' : '') + esc([p.conf, catDi(p), repartiDi(p).join(' + ')].filter(Boolean).join(' · ')), corpo: '<div id="prodBody"></div>', piede: '<div id="prodPiede"></div>', alto: true, onChiudi: function(){ _schedaId = null; } });
   renderScheda();
 }
@@ -3763,15 +3776,19 @@ function renderScheda(){
   var sett = repartiDi(p).join(' + '), altri = lp.filter(function(x){ return !x.orfano && !fornCompatibileProdotto(x.forn, p); });
   lp = lp.filter(function(x){ return altri.indexOf(x) < 0; });
   var senza = fornSenzaPrezzo(p), daDef = fornPrezzoDaDefinire(p).map(function(f){ return f.nome; });
+  var att = fornScheda(p), validi = lp.filter(function(x){ return !x.orfano; }), pari = !m.fisso && validi.filter(function(x){ return r2(x.prezzo - m.prezzo) === 0; }).length > 1;
   var h = '<div class="sec-title">Prezzi · fornitori ' + esc(sett) + (ro ? '' : '<button class="lnk" onclick="aggiungiPrezzoForn()">+ fornitore</button>') + '</div><div class="grp">';
   h += lp.length || senza.length ? lp.map(function(x){
     var top = !x.orfano && x.forn === m.forn;
-    return '<div class="row"><span class="sup-av" style="background:' + coloreForn(x.forn) + '">' + esc(iniziali(x.forn)) + '</span><div class="row-main"><div class="row-t">' + esc(x.forn) + (top ? ' <span class="bdg g">' + (m.fisso ? '📌 scelto da te' : 'il più conveniente') + '</span>' : '') + (x.orfano ? ' <span class="bdg o">fornitore non più in elenco</span>' : '') + '</div>' +
-      (top || x.orfano || !m.prezzo ? '' : '<div class="row-s">+' + eur(x.prezzo - m.prezzo) + ' rispetto a ' + esc(m.forn) + '</div>') + '</div>' +
-      '<b class="tnum" style="font-size:16px">' + eur(x.prezzo) + '</b>' + (ro ? '' : '<button class="more-b" data-f="' + esc(x.chiave) + '" onclick="menuPrezzo(this.dataset.f)">⋯</button>') + '</div>';
+    var toc = !ro && !x.orfano && validi.length > 1;
+    return '<div class="row"' + (toc ? ' role="button" style="cursor:pointer" onclick="scegliFornScheda(' + jsq(x.forn) + ')"' : '') + '><span class="sup-av" style="background:' + coloreForn(x.forn) + '">' + esc(iniziali(x.forn)) + '</span><div class="row-main"><div class="row-t">' + esc(x.forn) + (top ? ' <span class="bdg g">' + (m.fisso ? '📌 scelto da te' : pari ? 'stesso prezzo' : 'il più conveniente') + '</span>' : '') + (x.orfano ? ' <span class="bdg o">fornitore non più in elenco</span>' : '') + '</div>' +
+      (top || x.orfano || !m.prezzo ? '' : '<div class="row-s">' + esc(diffPrezzo(x.prezzo, m)) + '</div>') + '</div>' +
+      (toc && x.forn === att ? '<b style="color:var(--blue);font-size:18px" aria-label="scelto per questo ordine">✓</b>' : '') +
+      '<b class="tnum" style="font-size:16px">' + eur(x.prezzo) + '</b>' + (ro ? '' : '<button class="more-b" data-f="' + esc(x.chiave) + '" onclick="event.stopPropagation();menuPrezzo(this.dataset.f)">⋯</button>') + '</div>';
   }).join('') + senza.map(function(f){ return '<button class="row"' + (ro ? ' disabled' : ' onclick="aggiungiPrezzoForn(' + jsq(f.nome) + ')"') + '><span class="sup-av" style="background:' + coloreForn(f.nome) + ';opacity:.45">' + esc(iniziali(f.nome)) + '</span><div class="row-main"><div class="row-t" style="color:var(--ink3)">' + esc(f.nome) + '</div><div class="row-s">' + (daDef.indexOf(f.nome) >= 0 ? 'prezzo da definire' : 'nessun prezzo') + (ro ? '' : ' · tocca per inserirlo') + '</div></div><b class="tnum" style="color:var(--ink3)">—</b></button>'; }).join('')
     : '<div class="row"><div class="row-main row-s">Nessun fornitore per il reparto ' + esc(sett) + '. Aggiungine uno.</div></div>';
   h += '</div>';
+  if(!ro && validi.length > 1) h += '<p class="hint" style="font-size:12.5px;margin:-4px 4px 10px">Tocca un fornitore per ordinare da lui, solo per questa volta.</p>';
   if(altri.length) h += '<p class="hint" style="font-size:12.5px;margin:-4px 4px 10px">Ci sono anche ' + altri.length + ' prezzi di fornitori di altri reparti (' + altri.map(function(x){ return esc(x.forn) + ' ' + eur(x.prezzo); }).join(', ') + '): non li uso per questo prodotto. Se quel fornitore serve anche ' + esc(sett) + ', aggiungi il reparto nella sua scheda.</p>';
   if(m.fisso && !ro) h += '<button class="lnk-btn" onclick="fissaFornitore(null)">Torna a scegliere in automatico il più conveniente</button>';
   // Ordine
@@ -3798,7 +3815,7 @@ function renderScheda(){
   b.innerHTML = h;
   var r = carr().righe['p' + p.id];
   document.getElementById('prodPiede').innerHTML = ro ? '' : (r ? '<div class="btn-row"><button class="btn btn-s" onclick="rimuoviRiga(\'p' + p.id + '\');renderScheda()">Togli dal carrello</button><div style="display:flex;align-items:center;justify-content:center;flex:1"><span class="stp"><button onclick="cambiaQ(\'p' + p.id + '\',-1);renderScheda()">−</button><b class="tq" data-q="p' + p.id + '" onclick="chiediQuantita(\'p' + p.id + '\')">' + r.qty + '</b><button onclick="cambiaQ(\'p' + p.id + '\',1);renderScheda()">+</button></span></div></div>'
-    : '<button class="btn btn-p" onclick="aggiungi(' + p.id + ');renderScheda()">Aggiungi al carrello' + (m.forn ? ' · ' + eur(m.prezzo) + ' da ' + esc(m.forn) : '') + '</button>');
+    : '<button class="btn btn-p" onclick="aggiungi(' + p.id + ',null,{forn:_schedaForn});renderScheda()">Aggiungi al carrello' + (att ? ' · ' + eur(prezzoDi(p, att)) + ' da ' + esc(att) : '') + '</button>');
   caricaStoricoPrezzi(p.id); caricaStoriaAcquisti(p.id);
 }
 function rigaCampo(ico, t, s, campo){ return '<button class="row" ' + (U.lettura ? 'disabled' : '') + ' onclick="modificaCampo(\'' + campo + '\')"><div class="row-ico">' + ico + '</div><div class="row-main"><div class="row-t">' + t + '</div><div class="row-s">' + esc(s) + '</div></div><span class="chev">›</span></button>'; }
@@ -3847,7 +3864,7 @@ async function togliPrezzo(forn){
     toast('Tolto ' + forn, { azione: 'Annulla', onAzione: function(){ impostaPrezzo(p.id, forn, vecchio).then(function(){ renderScheda(); aggiornaRiga(p.id); }); } });
   }catch(e){ toast('⚠️ ' + e.message); }
 }
-async function fissaFornitore(forn){ var p = CATMAP[_schedaId]; if(!p) return; try{ await aggiornaProdotto(p.id, { best_override: forn }); renderScheda(); aggiornaRiga(p.id); toast(forn ? 'Ordinerai sempre da ' + forn : 'Torna il più conveniente'); }catch(e){ toast('⚠️ ' + e.message); } }
+async function fissaFornitore(forn){ var p = CATMAP[_schedaId]; if(!p) return; try{ await aggiornaProdotto(p.id, { best_override: forn }); _schedaForn = null; renderScheda(); aggiornaRiga(p.id); toast(forn ? 'Ordinerai sempre da ' + forn : 'Torna il più conveniente'); }catch(e){ toast('⚠️ ' + e.message); } }
 function aggiungiPrezzoForn(scelto){
   var p = CATMAP[_schedaId]; if(!p) return;
   var liberi = fornSenzaPrezzo(p);
