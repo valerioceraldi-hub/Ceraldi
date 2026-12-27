@@ -106,6 +106,35 @@ function rcChi(lm, idx){
   return arr;
 }
 
+/* 27/12/2026: più cedolini nello stesso mese (stipendio + fine rapporto, conguaglio…). Il conto resta PER MESE:
+   il mese dovuto è la somma dei netti e si chiude solo quando sono pagati tutti. Questa funzione dice, dentro il
+   mese, quale busta è pagata e quanto resta. È la stessa, parola per parola, in ceraldi_presenze.html.
+   buste: [{id, tipo, netto}] con lo stipendio per primo · pagamenti: [{id, ref, imp}] nell'ordine in cui arrivano.
+   1. il pagamento con una busta indicata va lì; 2. se è uguale al centesimo a quanto resta di una busta, è quella;
+   3. altrimenti copre le buste in ordine. Quello che avanza resta sulla prima (pagato in più). */
+function rcRipartisciBuste(buste, pagamenti){
+  var r2 = function(n){ return Math.round((+n || 0) * 100) / 100; };
+  var out = (buste || []).map(function(b){ return { id: b.id, tipo: b.tipo, netto: r2(b.netto), pagato: 0, quote: [] }; });
+  if(!out.length) return out;
+  var metti = function(o, p, imp){ o.pagato = r2(o.pagato + imp); o.quote.push({ id: p.id, imp: r2(imp) }); };
+  var liberi = [];
+  (pagamenti || []).forEach(function(p){
+    var o = p.ref && out.find(function(x){ return x.id === p.ref; });
+    if(o) metti(o, p, p.imp); else liberi.push(p);
+  });
+  var resto = [];
+  liberi.forEach(function(p){
+    var o = out.find(function(x){ return x.netto - x.pagato > 0.005 && Math.abs(r2(x.netto - x.pagato) - r2(p.imp)) < 0.005; });
+    if(o) metti(o, p, p.imp); else resto.push(p);
+  });
+  resto.forEach(function(p){
+    var q = r2(p.imp);
+    out.forEach(function(x){ var m = r2(Math.min(q, x.netto - x.pagato)); if(m > 0.005){ metti(x, p, m); q = r2(q - m); } });
+    if(q > 0.005) metti(out[0], p, q);
+  });
+  return out;
+}
+
 function rcMotore(inp){
   var dal = inp.dal || '2026-01-01', al = inp.al || '2099-12-31', oggi = inp.oggi || new Date().toISOString().slice(0, 10);
   var meseDal = rcMeseDi(dal), meseOggi = rcMeseDi(oggi);
@@ -131,12 +160,20 @@ function rcMotore(inp){
     if(rcMeseNum(d.anno, d.mese) < meseDal) return;
     var k = d.persona + '|' + d.anno + '|' + d.mese;
     var pa = partite[k] || (partite[k] = { k: k, persona: d.persona, anno: d.anno, mese: d.mese, n: rcMeseNum(d.anno, d.mese),
-      tipo: d.tipo || 'cedolino', dare: 0, ref: d.id, avere: 0, proposto: 0, quote: [] });
+      tipo: d.tipo || 'cedolino', dare: 0, ref: d.id, avere: 0, proposto: 0, quote: [], buste: [] });
     pa.dare = rcR2(pa.dare + (+d.importo || 0));
+    pa.buste.push({ id: d.id, tipo: d.busta || 'stipendio', netto: +d.importo || 0 });
     (partitePer[d.persona] = partitePer[d.persona] || []).indexOf(pa) < 0 && partitePer[d.persona].push(pa);
   });
   Object.keys(partitePer).forEach(function(p){ partitePer[p].sort(function(a, b){ return a.n - b.n; }); });
   function residuo(pa, conProposte){ return rcR2(pa.dare - pa.avere - (conProposte ? pa.proposto : 0)); }
+  // buste del mese con quanto è già coperto (contando anche le proposte)
+  function busteDi(pa){ return rcRipartisciBuste(pa.buste, pa.quote.map(function(d){ return { id: d.mov, ref: d.ref, imp: d.importo }; })); }
+  // l'importo chiude il mese, oppure (se le buste sono più di una) chiude esattamente una di loro
+  function combacia(pa, imp){
+    if(Math.abs(residuo(pa, true) - imp) <= RC_TOLL) return true;
+    return pa.buste.length > 1 && busteDi(pa).some(function(b){ return b.netto - b.pagato > RC_TOLL && Math.abs(b.netto - b.pagato - imp) <= RC_TOLL; });
+  }
   // prima i mesi di cui il bonifico cade nel periodo di pagamento, poi gli altri dal più vecchio
   function perFinestra(lista, data){
     return lista.slice().sort(function(a, b){ return (rcInFinestra(b, data) - rcInFinestra(a, data)) || (a.n - b.n); });
@@ -145,6 +182,11 @@ function rcMotore(inp){
   var rifiutate = {};
   (inp.registro || []).forEach(function(r){ if(r.stato === 'rifiutato') rifiutate[[r.mov, r.persona || r.controparte || '', r.anno || '', r.mese || ''].join('|')] = true; });
   function decidi(d){
+    // più buste nel mese: se l'importo chiude una di loro (e non il mese intero) si annota quale
+    if(d.partita && d.azione === 'nuovo' && !d.ref && d.partita.buste.length > 1 && Math.abs(residuo(d.partita, true) - d.importo) > RC_TOLL){
+      var una = busteDi(d.partita).filter(function(b){ return b.netto - b.pagato > RC_TOLL && Math.abs(b.netto - b.pagato - d.importo) <= RC_TOLL; });
+      if(una.length === 1) d.ref = una[0].id;
+    }
     d.livello = rcLivello(d.affidabilita);
     if(d.livello !== 'auto' && rifiutate[[d.mov, d.persona || d.controparte || '', d.anno || '', d.mese || ''].join('|')]){
       d.livello = 'manuale'; d.rifiutata = true; d.motivi = d.motivi.concat(['questa proposta l\'avevi già rifiutata']);
@@ -167,7 +209,7 @@ function rcMotore(inp){
     if(r.ambito !== 'stipendi') { giaSpiegati[r.mov] = true; return; }
     giaSpiegati[r.mov] = true;
     var pa = partite[r.persona + '|' + r.anno + '|' + r.mese];
-    decidi({ azione: 'conferma', mov: r.mov, registro_id: r.id, persona: r.persona, controparte: r.controparte || null, origine: r.origine, tipo: r.tipo, anno: r.anno, mese: r.mese,
+    decidi({ azione: 'conferma', mov: r.mov, registro_id: r.id, persona: r.persona, controparte: r.controparte || null, origine: r.origine, tipo: r.tipo, anno: r.anno, mese: r.mese, ref: r.ref || undefined,
       importo: rcR2(r.imp), affidabilita: 100, motivi: ['collegamento già confermato'], partita: pa || null });
     if(!pa && (r.tipo === 'cedolino' || r.tipo === 'compenso_admin') && r.persona && rcMeseNum(r.anno, r.mese) >= meseDal){
       var sc = senzaCedLeg[r.persona] || (senzaCedLeg[r.persona] = { n: 0, imp: 0, mesi: {} });
@@ -247,6 +289,20 @@ function rcMotore(inp){
     // cedolino di un mese. Non va mai su un cedolino in automatico: si collega alla voce registrata in Presenze
     // (Riconcilia stipendi → 13ª, 14ª, TFR). Resta tra i bonifici da decidere, con il perché.
     var c13 = lm.parole.tredicesima || /(^|\D)13\s*(ª|°|esima)/i.test(lm.causale), c14 = lm.parole.quattordicesima || /(^|\D)14\s*(ª|°|esima)/i.test(lm.causale);
+    if(!lm.parole.stipendio && !c13 && !c14 && lm.parole.tfr){
+      // 27/12/2026: se c'è un cedolino di fine rapporto ancora da pagare con lo STESSO netto al centesimo, è il suo pagamento
+      var fr = [];
+      (partitePer[p.id] || []).forEach(function(pa){
+        if(!rcPagabile(pa, lm.data) || residuo(pa, true) < lm.abs - 0.005) return;
+        busteDi(pa).forEach(function(b){ if(b.tipo === 'fine_rapporto' && Math.abs(rcR2(b.netto - b.pagato) - lm.abs) < 0.005) fr.push({ pa: pa, b: b }); });
+      });
+      if(fr.length === 1){
+        decidi({ azione: 'nuovo', mov: lm.id, persona: p.id, tipo: p.tipo === 'admin' ? 'compenso_admin' : 'cedolino', anno: fr[0].pa.anno, mese: fr[0].pa.mese, ref: fr[0].b.id,
+          importo: lm.abs, affidabilita: Math.min(top.s, 95), partita: fr[0].pa,
+          motivi: [top.motivo, 'causale: TFR', 'importo identico al netto del cedolino di fine rapporto di ' + rcEtMese(fr[0].pa.anno, fr[0].pa.mese)] });
+        return;
+      }
+    }
     if(!lm.parole.stipendio && (c13 || c14 || lm.parole.tfr)){
       var voce = c13 ? '13ª' : c14 ? '14ª' : 'TFR';
       anomalie.push({ tipo: 'da_verificare', mov: lm.id, importo: lm.abs, data: lm.data, persona: p.id, voce: voce,
@@ -291,6 +347,7 @@ function rcMotore(inp){
             var esatto = Math.abs(imp - r) <= RC_TOLL, sopra = imp > r + RC_TOLL;
             var mot = ['causale: ' + rcEtMese(x.anno, x.mese)];
             if(esatto) mot.push(r === pa.dare ? 'importo uguale al netto' : 'chiude quanto restava (' + rcEur(r) + ')');
+            else if(!sopra && combacia(pa, imp)) mot.push('importo uguale a uno dei ' + pa.buste.length + ' cedolini del mese: restano ' + rcEur(r - imp));
             else if(sopra) mot.push('supera il netto di ' + rcEur(imp - r));
             else mot.push(lm.parole.acconto ? 'acconto: resta ' + rcEur(r - imp) : 'parziale: resta ' + rcEur(r - imp));
             quota(pa, imp, sopra ? 70 : 95, mot);
@@ -301,11 +358,12 @@ function rcMotore(inp){
           if(!admin || resto <= RC_TOLL / 2) { resto = Math.max(0, resto); it.resto = 0; return true; }
           return fine();
         }
-        var esatte = perFinestra(pp.filter(function(pa){ var r = residuo(pa, true); return r > RC_TOLL && rcPagabile(pa, lm.data) && pa.n >= nMov - 3 && Math.abs(r - resto) <= RC_TOLL; }), lm.data);
+        var esatte = perFinestra(pp.filter(function(pa){ var r = residuo(pa, true); return r > RC_TOLL && rcPagabile(pa, lm.data) && pa.n >= nMov - 3 && combacia(pa, resto); }), lm.data);
         if(esatte.length){
           var pa1 = esatte[0], r1 = residuo(pa1, true), fin1 = rcInFinestra(pa1, lm.data);
           quota(pa1, resto, esatte.length === 1 ? (fin1 ? 92 : 84) : (fin1 ? 80 : 72),
-            [r1 === pa1.dare ? 'importo uguale al netto di ' + rcEtMese(pa1.anno, pa1.mese) : 'chiude quanto restava di ' + rcEtMese(pa1.anno, pa1.mese),
+            [Math.abs(r1 - resto) > RC_TOLL ? 'importo uguale a uno dei ' + pa1.buste.length + ' cedolini di ' + rcEtMese(pa1.anno, pa1.mese)
+              : r1 === pa1.dare ? 'importo uguale al netto di ' + rcEtMese(pa1.anno, pa1.mese) : 'chiude quanto restava di ' + rcEtMese(pa1.anno, pa1.mese),
              fin1 ? rcPeriodoTxt(pa1) : 'pagato fuori dal solito periodo (25 del mese – 25 del mese dopo)',
              esatte.length > 1 ? 'anche altri mesi hanno lo stesso importo aperto' : 'unica partita aperta con questo importo']);
           resto = 0;
@@ -377,7 +435,7 @@ function rcMotore(inp){
     var nMov = rcMeseDi(lm.data), cand = [];
     Object.keys(partite).forEach(function(k){
       var pa = partite[k], r = residuo(pa, true);
-      if(r > RC_TOLL && rcPagabile(pa, lm.data) && pa.n >= nMov - 3 && Math.abs(r - lm.abs) <= RC_TOLL) cand.push(pa);
+      if(r > RC_TOLL && rcPagabile(pa, lm.data) && pa.n >= nMov - 3 && combacia(pa, lm.abs)) cand.push(pa);
     });
     // a parità di importo vince chi ha il bonifico nel suo periodo di pagamento
     var candFin = cand.filter(function(pa){ return rcInFinestra(pa, lm.data); });
@@ -472,7 +530,8 @@ function rcMotore(inp){
               : rp <= RC_TOLL ? 'probabile' : pa.avere > RC_TOLL ? 'saldo_aperto' : 'da_riconciliare';
     c.dare = rcR2(c.dare + pa.dare); c.avere = rcR2(c.avere + pa.avere); c.proposto = rcR2(c.proposto + pa.proposto);
     c.mesi.push({ anno: pa.anno, mese: pa.mese, tipo: pa.tipo, ref: pa.ref, dare: pa.dare, avere: pa.avere, proposto: pa.proposto,
-      saldo: r, stato: stato, scaduto: scaduto, quote: pa.quote.map(function(d){ return { mov: d.mov, importo: d.importo, livello: d.livello, azione: d.azione }; }) });
+      saldo: r, stato: stato, scaduto: scaduto, quote: pa.quote.map(function(d){ return { mov: d.mov, importo: d.importo, livello: d.livello, azione: d.azione }; }),
+      buste: pa.buste.length > 1 ? rcRipartisciBuste(pa.buste, pa.quote.filter(function(d){ return d.azione === 'conferma' || d.livello === 'auto'; }).map(function(d){ return { id: d.mov, ref: d.ref, imp: d.importo }; })) : undefined });
     if(stato === 'da_riconciliare' && scaduto)
       anomalie.push({ tipo: 'cedolino_senza_pagamento', persona: pa.persona, anno: pa.anno, mese: pa.mese, importo: pa.dare,
         testo: 'cedolino di ' + rcEtMese(pa.anno, pa.mese) + ' (' + rcEur(pa.dare) + ') senza pagamenti' });

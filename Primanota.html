@@ -606,7 +606,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.1</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.2</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -40185,11 +40185,11 @@ async function ricvCaricaPaghe(){
   var leggi = async function(q){ try{ return await sbFetchAll(q) || []; }catch(e){ return null; } };
   var r = await Promise.all([
     leggi('presenze_profili?select=id,nome,cognome,ruolo,attivo,percepisce_stipendio'),
-    leggi('presenze_documenti?select=dipendente_id,anno,mese,netto_busta,categoria&netto_busta=not.is.null'),
-    leggi('presenze_acconti?select=id,dipendente_id,importo,data,modalita,mese_riferimento,anno_riferimento,causale'),
+    leggi('presenze_documenti?select=id,dipendente_id,anno,mese,netto_busta,categoria,tipo_cedolino&netto_busta=not.is.null'),
+    leggi('presenze_acconti?select=id,dipendente_id,importo,data,modalita,mese_riferimento,anno_riferimento,causale,documento_id'),
     leggi('presenze_liquidazioni?select=dipendente_id,anno,mese,bonifico,liquidato_il&bonifico=not.is.null'),
     leggi('presenze_compensi_soci?select=dipendente_id,anno,mese,netto'),
-    leggi('presenze_bonifici_stipendio?select=id,dipendente_id,movimento_banca_id,mese_riferimento,anno_riferimento,importo,data_movimento,causale,acconto_id')
+    leggi('presenze_bonifici_stipendio?select=id,dipendente_id,movimento_banca_id,mese_riferimento,anno_riferimento,importo,data_movimento,causale,acconto_id,documento_id')
   ]);
   if(!r[0] || !r[0].length) return P;            // niente accesso ai dati di Presenze: si lavora a mano
   P.ok = true;
@@ -40199,16 +40199,16 @@ async function ricvCaricaPaghe(){
   (r[2] || []).forEach(function(a){
     if(/contant/i.test(a.modalita || '')) return;
     var m = a.mese_riferimento ? { anno: a.anno_riferimento || +String(a.data).slice(0, 4), mese: a.mese_riferimento } : ricvMeseDi(a.data);
-    metti({ dip: a.dipendente_id, anno: m && m.anno, mese: m && m.mese, importo: +a.importo, data: String(a.data || '').slice(0, 10), fonte: 'acconto', certa: /bonif/i.test(a.modalita || ''), id: 'a' + a.id, causale: a.causale || 'stipendio', accontoId: a.id });
+    metti({ dip: a.dipendente_id, anno: m && m.anno, mese: m && m.mese, importo: +a.importo, data: String(a.data || '').slice(0, 10), fonte: 'acconto', certa: /bonif/i.test(a.modalita || ''), id: 'a' + a.id, causale: a.causale || 'stipendio', accontoId: a.id, docId: a.documento_id || null });
   });
   (r[3] || []).forEach(function(l){ metti({ dip: l.dipendente_id, anno: l.anno, mese: l.mese, importo: +l.bonifico, data: String(l.liquidato_il || '').slice(0, 10), fonte: 'saldo', certa: true, id: 'l' + l.dipendente_id + l.anno + l.mese }); });
-  (r[1] || []).forEach(function(d){ if(d.categoria && !/busta/i.test(d.categoria)) return; metti({ dip: d.dipendente_id, anno: d.anno, mese: d.mese, importo: +d.netto_busta, data: '', fonte: 'busta', id: 'b' + d.dipendente_id + d.anno + d.mese + d.netto_busta }); });
+  (r[1] || []).forEach(function(d){ if(d.categoria && !/busta/i.test(d.categoria)) return; metti({ dip: d.dipendente_id, anno: d.anno, mese: d.mese, importo: +d.netto_busta, data: '', fonte: 'busta', id: 'b' + d.dipendente_id + d.anno + d.mese + d.netto_busta + (d.tipo_cedolino && d.tipo_cedolino !== 'stipendio' ? d.tipo_cedolino : ''), docId: d.id, tipoCed: d.tipo_cedolino || 'stipendio' }); });
   (r[4] || []).forEach(function(c){ metti({ dip: c.dipendente_id, anno: c.anno, mese: c.mese, importo: +c.netto, data: '', fonte: 'compenso', id: 'c' + c.dipendente_id + c.anno + c.mese + c.netto }); });
   // la stessa somma vista da due parti (busta e acconto/saldo dello stesso mese) è un solo pagamento
   var chiave = function(o){ return o.dip + '|' + o.anno + '|' + o.mese + '|' + o.importo.toFixed(2); };
   var conData = {}; A.forEach(function(o){ if(o.data) conData[chiave(o)] = 1; });
   var visti = {};
-  P.attesi = A.filter(function(o){ var k = chiave(o); if(!o.data && conData[k]) return false; if(visti[k + o.fonte + o.data]) return false; visti[k + o.fonte + o.data] = 1; return true; });
+  P.attesi = A.filter(function(o){ var k = chiave(o); if(!o.data && conData[k]) return false; var v = k + o.fonte + o.data + (o.tipoCed && o.tipoCed !== 'stipendio' ? o.tipoCed : ''); if(visti[v]) return false; visti[v] = 1; return true; }); // v10.74.2: due cedolini diversi dello stesso mese con lo stesso netto sono due pagamenti
   // già collegati in Presenze: quelle attese sono coperte
   P.pbs = r[5] || [];
   // v10.72.0: un bonifico collegato copre solo un pagamento atteso della STESSA voce. Con il riferimento
@@ -40218,6 +40218,7 @@ async function ricvCaricaPaghe(){
   P.pbs.forEach(function(b){
     var imp = Math.abs(+b.importo || 0), stip = ricvPbsStipendio(b);
     var a = b.acconto_id ? P.attesi.find(function(o){ return !o.coperto && o.accontoId === b.acconto_id; }) : null;
+    if(!a && b.documento_id) a = P.attesi.find(function(o){ return !o.coperto && o.docId === b.documento_id && Math.abs(o.importo - imp) <= 1; }); // il cedolino esatto indicato in Presenze
     if(!a) a = P.attesi.find(function(o){ return !o.coperto && o.dip === b.dipendente_id && o.anno === b.anno_riferimento && o.mese === b.mese_riferimento && Math.abs(o.importo - imp) <= 1
       && (stip ? ricvAttesaStipendio(o) : o.causale === b.causale); });
     if(a) a.coperto = true;
@@ -40259,7 +40260,7 @@ function ricvStipProposte(M, ctx){
     if(chi){
       var p = P.prof[chi.dip], m = ricvStipMeseProbabile(M, P, chi.dip), gia = P.pbs.filter(function(b){ return ricvPbsStipendio(b) && b.dipendente_id === chi.dip && b.anno_riferimento === m.anno && b.mese_riferimento === m.mese && String(b.movimento_banca_id) !== String(M.id); });
       var mot = ['La causale cita ' + chi.come, 'Mese di competenza: ' + ricvMeseNome(m.mese, m.anno) + ' (' + m.come + ')'];
-      var busta = P.attesi.find(function(o){ return o.dip === chi.dip && o.anno === m.anno && o.mese === m.mese && o.fonte === 'busta'; });
+      var delM = P.attesi.filter(function(o){ return o.dip === chi.dip && o.anno === m.anno && o.mese === m.mese && o.fonte === 'busta'; }), busta = delM.find(function(o){ return o.tipoCed === 'stipendio'; }) || delM[0];
       var pti = chi.pieno ? (m.storico ? 95 : 75) : 55;
       if(busta){ var r = imp / busta.importo; if(r > 0.3 && r < 1.3){ pti += 5; mot.push('Busta di ' + ricvMeseNome(m.mese) + ': netto ' + ricEur(busta.importo) + (r < 0.97 ? ' (questo è una parte: il resto in contanti o con un altro bonifico)' : '')); } }
       if(gia.length) mot.push('Per ' + ricvMeseNome(m.mese) + (gia.length === 1 ? ' c\'è già un bonifico collegato' : ' ci sono già ' + gia.length + ' bonifici collegati') + ' (' + gia.map(function(b){ return ricEur(Math.abs(+b.importo || 0)); }).join(', ') + '): questo si aggiunge');

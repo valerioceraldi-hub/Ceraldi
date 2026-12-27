@@ -285,6 +285,7 @@ try {
     presenze_prospetti_paghe: [], presenze_certificazioni: [], presenze_inviti: [], presenze_otp: [], presenze_correzioni: [],
     presenze_promemoria_log: [], presenze_turni_requisiti: [], presenze_turni_note: [], presenze_riconciliazione_note: [], push_iscrizioni: []
   };
+  DB.presenze_documenti.forEach(function (d) { if (d.tipo_cedolino === undefined) d.tipo_cedolino = 'stipendio'; });
   window.__DEMO_DB = DB;
 
   /* ── 2.4: dati dimostrativi delle nuove funzioni ── */
@@ -476,6 +477,7 @@ try {
       if (row.creato_il === undefined) row.creato_il = now;
       if (row.created_at === undefined) row.created_at = now;
       if (t === 'presenze_documenti' && row.inviato_dip === undefined) row.inviato_dip = true;
+      if (t === 'presenze_documenti' && row.tipo_cedolino === undefined) row.tipo_cedolino = 'stipendio'; // v96: come il default del database
       if (t === 'presenze_bonifici_stipendio' && row.causale === undefined) row.causale = 'stipendio'; // v88: come il default del database
       arr.push(row); out.push(row); regTrigger(t, 'insert', null, row);
     }
@@ -3475,7 +3477,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v95</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v96</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -4905,6 +4907,12 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
         <option value="11">Novembre</option><option value="12">Dicembre</option>
       </select>
       <div id="cd-busta-fields" style="display:none">
+        <div class="field-lbl" style="margin-top:0">Che cedolino è?</div>
+        <select class="field-inp" id="cd-tipo">
+          <option value="stipendio">Stipendio del mese</option>
+          <option value="fine_rapporto">Fine rapporto / TFR</option>
+          <option value="altro">Altro (conguaglio…): scrivi cosa nella descrizione</option>
+        </select>
         <div style="font-size:11px;color:var(--muted);margin:-4px 0 10px;line-height:1.5">Importi dal cedolino (opzionali, ma servono per la riconciliazione automatica in "Liquida").</div>
         <div style="display:flex;gap:8px">
           <div style="flex:1">
@@ -5901,7 +5909,7 @@ async function presenzeCalcolaRiconciliazioneBonifici(){
     const dipIds = dips.map(d => d.id);
 
     const { data: cedolini } = await sb.from('presenze_documenti')
-      .select('id,dipendente_id,mese,anno,netto_busta').eq('categoria','busta_paga')
+      .select('id,dipendente_id,mese,anno,netto_busta,tipo_cedolino').eq('categoria','busta_paga')
       .not('netto_busta','is',null).in('dipendente_id', dipIds);
     if (!cedolini || !cedolini.length) return vuoto;
 
@@ -5951,7 +5959,7 @@ async function presenzeCalcolaRiconciliazioneBonifici(){
     // extra) — quello che resta fuori va mostrato a parte, per decisione manuale.
     const usatiIds = new Set();
 
-    cedolini.forEach(c => {
+    cedMensili(cedolini).forEach(c => { // v96: più buste nel mese = un solo netto da coprire
       const dip = dipMap[c.dipendente_id];
       if (!dip) return;
       const nomeCompleto = dip.nome + ' ' + (dip.cognome || '');
@@ -5968,7 +5976,7 @@ async function presenzeCalcolaRiconciliazioneBonifici(){
       // bonifico può arrivare qualche giorno dopo la data segnalata in
       // app. Più affidabile del solo importo-residuo qui sotto, perché usa
       // anche la data che TU hai dichiarato di aver pagato.
-      const segnalati = segnalatiPerDoc[c.id] || [];
+      const segnalati = cedBuste(c).flatMap(x => segnalatiPerDoc[x.id] || []);
       const candSegnalati = [];
       segnalati.forEach(seg => {
         const importoSeg = parseFloat(seg.importo);
@@ -6073,9 +6081,9 @@ async function presenzeCalcolaRiconciliazioneBonifici(){
 let _cedoliniUrlMap = null;
 async function _caricaCedoliniUrlMap(){
   if (_cedoliniUrlMap) return _cedoliniUrlMap;
-  const { data } = await sb.from('presenze_documenti').select('dipendente_id,mese,anno,url,nome_file').eq('categoria','busta_paga').not('url','is',null);
+  const { data } = await sb.from('presenze_documenti').select('dipendente_id,mese,anno,url,nome_file,tipo_cedolino').eq('categoria','busta_paga').not('url','is',null);
   _cedoliniUrlMap = {};
-  (data||[]).forEach(d => { _cedoliniUrlMap[d.dipendente_id+'|'+d.mese+'|'+d.anno] = { url: d.url, nome: d.nome_file }; });
+  (data||[]).forEach(d => { const k = d.dipendente_id+'|'+d.mese+'|'+d.anno; (_cedoliniUrlMap[k] = _cedoliniUrlMap[k] || []).push({ url: d.url, nome: d.nome_file, tipo: cedTipoLbl(d) }); });
   return _cedoliniUrlMap;
 }
 // Bottoncino 📄 pronto da inserire in una riga — chiamare _caricaCedoliniUrlMap()
@@ -6101,9 +6109,89 @@ function _opzioniMese(mesiIndietro, mesiAvanti, selezionato){
 
 function _iconaCedolino(dipId, mese, anno){
   const doc = _cedoliniUrlMap ? _cedoliniUrlMap[dipId+'|'+mese+'|'+anno] : null;
-  if (!doc) return '';
-  return `<button onclick="event.stopPropagation();apriDocumento('${doc.url}','${esc(doc.nome||'cedolino.pdf')}')" title="Vedi il cedolino" style="border:none;background:none;padding:2px 4px;cursor:pointer;font-size:15px;line-height:1">📄</button>`;
+  if (!doc || !doc.length) return '';
+  return doc.map(x => `<button onclick="event.stopPropagation();apriDocumento('${x.url}','${esc(x.nome||'cedolino.pdf')}')" title="Vedi il cedolino${doc.length > 1 ? ' · ' + esc(x.tipo) : ''}" style="border:none;background:none;padding:2px 4px;cursor:pointer;font-size:15px;line-height:1">📄</button>`).join('');
 }
+
+/* ══════════════ v96 (27/12/2026) — PIÙ CEDOLINI NELLO STESSO MESE ══════════════
+   Valerio: «per qualche mese ci possono essere 2 cedolini, uno per il mese lavorato
+   e un altro per il TFR se il dipendente si è dimesso o è stato licenziato».
+   Regola: una busta per dipendente + mese + TIPO (vincolo anche nel database).
+   · lo stipendio (giorni × paga, Liquida) guarda SOLO la busta «Stipendio»;
+   · la riconciliazione resta PER MESE: il dovuto è la somma dei netti e il mese si
+     chiude quando sono pagate tutte le buste; dentro il mese si vede quale è pagata.
+   Con una busta sola tutto funziona esattamente come prima. */
+const CED_TIPI = { stipendio: 'Stipendio', fine_rapporto: 'Fine rapporto / TFR', altro: 'Altro cedolino' };
+const cedTipo = c => (c && c.tipo_cedolino) || 'stipendio';
+const cedEStip = c => cedTipo(c) === 'stipendio';
+const cedTipoLbl = c => CED_TIPI[cedTipo(c)] || 'Cedolino';
+const cedSuf = c => cedEStip(c) ? '' : ' · ' + cedTipoLbl(c); // si scrive solo quando non è la busta normale
+const _cedOrd = { stipendio: 0, fine_rapporto: 1, altro: 2 };
+// Le buste di UN mese viste come una sola: una → la busta stessa, com'è; più d'una → netto = somma,
+// e in _buste le singole (lo stipendio per primo). Doppioni dello stesso tipo: vale la più recente.
+function cedDelMese(lista) {
+  const per = {};
+  (lista || []).forEach(c => { const t = cedTipo(c); if (!per[t] || String(c.creato_il || '') > String(per[t].creato_il || '')) per[t] = c; });
+  const b = Object.values(per).sort((x, y) => (_cedOrd[cedTipo(x)] ?? 9) - (_cedOrd[cedTipo(y)] ?? 9));
+  if (b.length < 2) return b[0] || null;
+  const senza = b.some(c => c.netto_busta == null);
+  return Object.assign({}, b[0], { netto_busta: senza ? null : Math.round(b.reduce((t, c) => t + (parseFloat(c.netto_busta) || 0), 0) * 100) / 100, _buste: b });
+}
+// Da un elenco qualsiasi di buste a una voce per dipendente e mese (l'ordine non cambia)
+function cedMensili(lista) {
+  const per = {}, chiavi = [];
+  (lista || []).forEach(c => { const k = (c.dipendente_id || '') + '|' + c.mese + '|' + c.anno; if (!per[k]) { per[k] = []; chiavi.push(k); } per[k].push(c); });
+  return chiavi.map(k => cedDelMese(per[k]));
+}
+const cedBuste = c => c ? (c._buste || [c]) : [];
+/* Dentro un mese con più buste, quale è pagata e quanto resta. È la stessa funzione, parola per
+   parola, del motore sul server (funzioni/riconciliazione/riconciliazione_srv.mjs): vanno cambiate insieme.
+   1. il bonifico con una busta indicata va lì; 2. se è uguale al centesimo a quanto resta di una busta, è quella;
+   3. altrimenti copre le buste in ordine. Quello che avanza resta sulla prima (pagato in più). */
+function rcRipartisciBuste(buste, pagamenti){
+  var r2 = function(n){ return Math.round((+n || 0) * 100) / 100; };
+  var out = (buste || []).map(function(b){ return { id: b.id, tipo: b.tipo, netto: r2(b.netto), pagato: 0, quote: [] }; });
+  if(!out.length) return out;
+  var metti = function(o, p, imp){ o.pagato = r2(o.pagato + imp); o.quote.push({ id: p.id, imp: r2(imp) }); };
+  var liberi = [];
+  (pagamenti || []).forEach(function(p){
+    var o = p.ref && out.find(function(x){ return x.id === p.ref; });
+    if(o) metti(o, p, p.imp); else liberi.push(p);
+  });
+  var resto = [];
+  liberi.forEach(function(p){
+    var o = out.find(function(x){ return x.netto - x.pagato > 0.005 && Math.abs(r2(x.netto - x.pagato) - r2(p.imp)) < 0.005; });
+    if(o) metti(o, p, p.imp); else resto.push(p);
+  });
+  resto.forEach(function(p){
+    var q = r2(p.imp);
+    out.forEach(function(x){ var m = r2(Math.min(q, x.netto - x.pagato)); if(m > 0.005){ metti(x, p, m); q = r2(q - m); } });
+    if(q > 0.005) metti(out[0], p, q);
+  });
+  return out;
+}
+// Lo stesso, partendo dalle righe di presenze_documenti e presenze_bonifici_stipendio
+function cedRipartisci(buste, bonifici) {
+  return rcRipartisciBuste((buste || []).map(c => ({ id: c.id, tipo: cedTipo(c), netto: c.netto_busta })), (bonifici || []).map(b => ({ id: b.id, ref: b.documento_id, imp: +b.importo || 0 })))
+    .map((x, i) => Object.assign(x, { busta: buste[i], resta: Math.round((x.netto - x.pagato) * 100) / 100 }));
+}
+// Righe «quale busta, quanto, stato» (solo se le buste del mese sono più d'una)
+function cedBusteHtml(rip) {
+  return (rip || []).length < 2 ? '' : '<div class="ced-buste">' + rip.map(x => {
+    const c = x.busta || {}, ok = Math.abs(x.resta) <= 0.5;
+    return `<div class="ced-busta"><div><b>${esc(CED_TIPI[x.tipo] || 'Cedolino')}</b><small class="${ok ? 'ok' : x.resta > 0 ? 'warn' : ''}">${ok ? '✓ pagato' : x.resta > 0 ? (x.pagato > 0.005 ? 'manca ' + _rE(x.resta) : 'da pagare') : _rE(-x.resta) + ' in più'}</small></div><b>${_rE(x.netto)}</b>${c.url ? `<button class="ric-link" onclick="event.stopPropagation();apriDocumento('${esc(c.url)}','${esc((c.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : ''}</div>`;
+  }).join('') + '</div>';
+}
+(function () { try { const s = document.createElement('style'); s.textContent = `
+  .ced-buste{margin:8px 0 2px;border-top:1px solid var(--border)}
+  .ced-busta{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px}
+  .ced-busta>div{flex:1;min-width:0;display:flex;flex-direction:column}.ced-busta small{font-size:11.5px;color:var(--muted)}
+  .ced-busta small.ok{color:var(--green)}.ced-busta small.warn{color:var(--yellow)}
+  .ced-busta .ric-link{margin:0}
+  .ced-chip{display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(120,86,200,.12);color:#6b46c1;white-space:nowrap}
+  .ced-scelta{display:block;width:100%;text-align:left;background:var(--card,#fff);border:1.5px solid var(--border);border-radius:14px;padding:14px;margin:0 0 10px;font:inherit;color:var(--text);cursor:pointer}
+  .ced-scelta b{display:block;font-size:15px;margin-bottom:3px}.ced-scelta small{display:block;color:var(--muted);font-size:12.5px;line-height:1.45}
+  .ced-scelta.on{border-color:var(--accent);background:rgba(43,74,203,.06)}`; document.head.appendChild(s); } catch (e) {} })();
 
 // v88 (18/12/2026): un bonifico collegato conta come STIPENDIO del mese solo se
 // la sua causale è 'stipendio' (le righe senza causale valgono stipendio). 13ª,
@@ -6114,11 +6202,11 @@ function pbsEStipendio(b) { return !!b && (b.causale == null || b.causale === 's
 
 async function presenzeCalcolaPartitario(dipId){
   const [{ data: cedolini }, { data: bonifici }, { data: portaf }] = await Promise.all([
-    sb.from('presenze_documenti').select('mese,anno,netto_busta').eq('dipendente_id',dipId).eq('categoria','busta_paga').not('netto_busta','is',null),
+    sb.from('presenze_documenti').select('mese,anno,netto_busta,tipo_cedolino').eq('dipendente_id',dipId).eq('categoria','busta_paga').not('netto_busta','is',null),
     sb.from('presenze_bonifici_stipendio').select('*').eq('dipendente_id',dipId).eq('causale','stipendio'),
     sb.from('presenze_portafoglio_movimenti').select('*').eq('dipendente_id',dipId)
   ]);
-  const righe = (cedolini||[]).map(c => {
+  const righe = cedMensili(cedolini).map(c => {
     const chiave = c.mese+'|'+c.anno;
     const bonificiMese = (bonifici||[]).filter(b => b.mese_riferimento===c.mese && b.anno_riferimento===c.anno);
     const reali = bonificiMese.filter(b => b.fonte_copertura !== 'portafoglio');
@@ -6154,10 +6242,10 @@ async function presenzeQuadroDipendente(dipId, meseCentro, annoCentro){
     mesi.push({ mese: m, anno: a, offset });
   }
   const [{ data: cedolini }, { data: confermati }] = await Promise.all([
-    sb.from('presenze_documenti').select('mese,anno,netto_busta').eq('dipendente_id',dipId).eq('categoria','busta_paga'),
+    sb.from('presenze_documenti').select('mese,anno,netto_busta,tipo_cedolino').eq('dipendente_id',dipId).eq('categoria','busta_paga'),
     sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo').eq('dipendente_id',dipId).eq('causale','stipendio')
   ]);
-  const cedMap = {}; (cedolini||[]).forEach(c => { if(c.netto_busta!=null) cedMap[c.mese+'|'+c.anno] = parseFloat(c.netto_busta); });
+  const cedMap = {}; cedMensili(cedolini).forEach(c => { if(c.netto_busta!=null) cedMap[c.mese+'|'+c.anno] = parseFloat(c.netto_busta); });
   const confMap = {};
   (confermati||[]).forEach(c => {
     const k = c.mese_riferimento+'|'+c.anno_riferimento;
@@ -13330,6 +13418,15 @@ function stipCard(c) {
         : `<button class="btn-secondary st-btn" onclick="apriSaldaCedolino('${c.cedDocId}','${id}','${c.nomeOnclick}',${mm},${yy},${c.nettoCed})">🔗 ${c.versatoCed > 0.01 ? 'Completa il cedolino · ' + _e26(rest) : 'Salda il cedolino · ' + _e26(c.nettoCed)}</button>`; }
   }
 
+  // v96: fine rapporto e altri cedolini del mese — pagati a parte, non cambiano «quanto resta» dello stipendio
+  (c.cedAltre || []).forEach(x => {
+    const n = x.netto_busta != null ? parseFloat(x.netto_busta) : null, dato = Math.max(x.versato, x._pagatoBanca || 0), rest = n != null ? Math.round((n - dato) * 100) / 100 : null;
+    ced += `<div class="ced-buste"><div class="ced-busta"><div><b>${esc(cedTipoLbl(x))}</b><small>secondo cedolino del mese · non cambia lo stipendio</small></div><b>${n != null ? _e26(n) : 'senza netto'}</b>${x.url ? `<button type="button" class="ric-link" onclick="clickDocumento('${x.id}',true)">Apri ›</button>` : ''}</div></div>`
+      + (n == null ? '<div class="st-avviso giallo">Manca il netto: aprilo in Documenti → ✏️ Modifica e scrivilo per poterlo pagare da qui.</div>'
+        : rest <= 0.01 ? `<div class="st-avviso verde">✓ ${esc(cedTipoLbl(x))}: pagato (${_e26(n)})</div>`
+        : `<button class="btn-secondary st-btn" onclick="apriSaldaCedolino('${x.id}','${id}','${c.nomeOnclick}',${mm},${yy},${n},'${cedTipo(x)}')">🔗 ${esc(cedTipoLbl(x))}: ${dato > 0.01 ? 'completa · ' : 'registra il bonifico · '}${_e26(rest)}</button>`);
+  });
+
   // ── cifra nella testata (20/10/2026, richiesto da Valerio) ──
   // pagato tutto → quanto ha RICEVUTO nel mese (non la sola differenza dell'ultimo pagamento),
   // così a colpo d'occhio si vede il netto dato a ciascuno · pagato in parte → ricevuto finora
@@ -14306,14 +14403,14 @@ async function _ricTutte(mk) { const out = []; for (let da = 0; da < 20000; da +
 async function ricCarica() {
   const [prof, ced, bon, port, ecc, acc, rnote, voci] = await Promise.all([
     _ricTutte(() => sb.from('presenze_profili').select('id,nome,cognome,ruolo,attivo,eliminato,percepisce_stipendio,iban,codice_fiscale,data_assunzione,data_fine_rapporto').order('id')),
-    _ricTutte(() => sb.from('presenze_documenti').select('id,dipendente_id,mese,anno,netto_busta,url,nome_file,creato_il,versioni').eq('categoria', 'busta_paga').order('id')),
+    _ricTutte(() => sb.from('presenze_documenti').select('id,dipendente_id,mese,anno,netto_busta,url,nome_file,creato_il,versioni,tipo_cedolino').eq('categoria', 'busta_paga').order('id')),
     _ricTutte(() => sb.from('presenze_bonifici_stipendio').select('*').order('id')),
     _ricTutte(() => sb.from('presenze_portafoglio_movimenti').select('*').order('id')),
     sb.from('presenze_riconciliazione_eccezioni').select('*').then(r => r.data || [], () => []),
     _ricTutte(() => sb.from('presenze_acconti').select('id,dipendente_id,importo,data,documento_id,modalita').not('documento_id', 'is', null).order('id')),
     sb.from('presenze_riconciliazione_note').select('dipendente_id,importo,note').then(r => r.data || [], () => []),
     // v90: 13ª, 14ª, TFR, ferie… registrati con bonifico (da collegare al loro bonifico)
-    _ricTutte(() => sb.from('presenze_acconti').select('id,dipendente_id,importo,data,causale,modalita,mese_riferimento,anno_riferimento,periodo_anno_inizio,saldo_periodo,letto_dip,letto_il,note').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').order('id')),
+    _ricTutte(() => sb.from('presenze_acconti').select('id,dipendente_id,importo,data,causale,modalita,mese_riferimento,anno_riferimento,periodo_anno_inizio,saldo_periodo,letto_dip,letto_il,note,documento_id').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').order('id')),
   ]);
   // movimenti bancari collegati (per mostrare sempre i dati originali della banca)
   const ids = [...new Set(bon.map(b => b.movimento_banca_id).filter(Boolean))];
@@ -14390,7 +14487,9 @@ function ricPartitario(dip, D) {
     const bonM = bon.filter(b => b.mese_riferimento === m && b.anno_riferimento === a);
     const reali = bonM.filter(b => b.fonte_copertura !== 'portafoglio');
     const daPort = bonM.filter(b => b.fonte_copertura === 'portafoglio');
-    const c = cedM[0] || null;
+    const c = cedDelMese(cedM), cedDoppi = cedM.filter(x => !cedBuste(c).includes(x)); // v96: tipi diversi si sommano, stesso tipo due volte è un doppione
+    const buste = c && c._buste ? cedRipartisci(c._buste, bonM) : null;
+    const dett = buste ? ' (' + buste.map(x => CED_TIPI[x.tipo] + ' ' + _rE(x.netto) + (Math.abs(x.resta) <= 0.5 ? ' pagato' : x.resta > 0 ? ' manca ' + _rE(x.resta) : '')).join(', ') + ')' : '';
     const netto = c && c.netto_busta != null ? parseFloat(c.netto_busta) : null;
     const ricevuto = _rr2(reali.reduce((s, b) => s + (parseFloat(b.importo) || 0), 0));
     const coperturaPort = _rr2(daPort.reduce((s, b) => s + (parseFloat(b.importo) || 0), 0));
@@ -14426,19 +14525,19 @@ function ricPartitario(dip, D) {
       const mb = b.movimento_banca_id ? D.movById[b.movimento_banca_id] : null;
       return { id: b.id, movId: b.movimento_banca_id, data: b.data_movimento || (mb && mb.data), importo: parseFloat(b.importo) || 0, descrizione: (mb && mb.descrizione) || b.descrizione_movimento || '', banca: mb ? mb.banca : '', trovato: !!mb || !b.movimento_banca_id, importoBanca: mb ? Math.abs(parseFloat(mb.importo)) : null, riconciliatoIl: b.creato_il, p: ricParse((mb && mb.descrizione) || b.descrizione_movimento) };
     });
-    righe.push({ k, mese: m, anno: a, cedolino: c, cedDoppi: cedM.slice(1), netto, ricevuto, coperturaPort, diff, stato, statoTxt, mov, finestra: fin, trovati });
+    righe.push({ k, mese: m, anno: a, cedolino: c, cedDoppi, buste, netto, ricevuto, coperturaPort, diff, stato, statoTxt, mov, finestra: fin, trovati });
     // ── controlli ──
     const P = _rPc(m, a);
     if (stato === 'manca_cedolino') add('err', 'Cedolino mancante', P + ': non c\'è il cedolino.' + (trovati.length ? ' In banca però c\'è un pagamento a suo nome nel periodo di stipendio (' + trovatiTxt + ').' : ''), 'Caricalo da Documenti → Cedolini, oppure segna "nessun cedolino previsto" se quel mese non era in forza.', m, a);
     if (stato === 'senza_cedolino') add('err', 'Pagamento senza cedolino', P + ': risultano bonifici per ' + _rE(ricevuto) + ' ma nessun cedolino.', 'Carica il cedolino di quel mese oppure sposta il bonifico sul mese giusto.', m, a);
-    if (cedM.length > 1) add('err', 'Cedolino doppio', P + ': ci sono ' + cedM.length + ' cedolini (' + cedM.map(x => _rE(x.netto_busta)).join(', ') + '). Nel saldo conta solo il più recente.', 'Elimina da Documenti quello caricato per errore.', m, a);
+    if (cedDoppi.length) add('err', 'Cedolino doppio', P + ': ci sono ' + cedM.length + ' cedolini (' + cedM.map(x => _rE(x.netto_busta)).join(', ') + '). Nel saldo conta solo il più recente.', 'Elimina da Documenti quello caricato per errore.', m, a);
     if (stato === 'senza_netto') add('err', 'Cedolino senza netto', P + ': il cedolino non ha l\'importo netto, quindi non si può confrontare.', 'Apri il cedolino in Documenti → ✏️ Modifica e scrivi il netto.', m, a);
     if (stato === 'parziale' && eccReg(m, a) > 0.5) add('err', 'Eccedenza registrata non più giusta', P + ': manca ' + _rE(-diff) + ' ma per questo mese c\'è un\'eccedenza registrata di ' + _rE(eccReg(m, a)) + ' (il netto è cambiato dopo?).', 'Tocca «Sistema» per correggerla.', m, a, azSistema(m, a));
-    if (stato === 'parziale') add('warn', 'Pagato in parte', P + ': netto ' + _rE(netto) + ', bonifici ' + _rE(ricevuto) + ' · manca ' + _rE(-diff) + '.', 'Cerca il bonifico mancante (Riconciliazione → cerca manualmente) oppure verifica se è stato pagato in contanti.', m, a);
+    if (stato === 'parziale') add('warn', 'Pagato in parte', P + ': netto ' + _rE(netto) + dett + ', bonifici ' + _rE(ricevuto) + ' · manca ' + _rE(-diff) + '.', 'Cerca il bonifico mancante (Riconciliazione → cerca manualmente) oppure verifica se è stato pagato in contanti.', m, a);
     if (stato === 'in_piu') add('warn', 'Pagato in più', P + ': netto ' + _rE(netto) + ', bonifici ' + _rE(ricevuto + coperturaPort) + ' · ' + _rE(diff) + ' in più' + (eccReg(m, a) ? ' (eccedenza registrata ' + _rE(eccReg(m, a)) + ')' : '') + '.', 'Può essere un anticipo sul mese dopo, 13ª/14ª o ferie pagate insieme: verifica sul cedolino, poi «Sistema» per registrare la differenza.', m, a, azSistema(m, a));
     // cedolino definitivo diverso da quello di controllo: si vede sempre cosa è cambiato
-    const vPrec = c && Array.isArray(c.versioni) && c.versioni[0];
-    if (vPrec && vPrec.netto != null && netto != null && Math.abs(vPrec.netto - netto) > 0.01) add(Math.abs(diff) <= 0.5 || stato === 'in_arrivo' || stato === 'in_attesa' ? 'info' : 'warn', 'Cedolino definitivo diverso', P + ': il cedolino è stato sostituito il ' + _rD(String(vPrec.sostituito_il).slice(0, 10)) + ', netto ' + _rE(vPrec.netto) + ' → ' + _rE(netto) + ' (' + (netto > vPrec.netto ? '+' : '−') + _rE(Math.abs(netto - vPrec.netto)) + '). I bonifici si confrontano con il definitivo.', Math.abs(diff) <= 0.5 ? 'Nessuna: i pagamenti tornano.' : 'Controlla i pagamenti con «Sistema».', m, a, Math.abs(diff) <= 0.5 ? null : azSistema(m, a));
+    cedBuste(c).forEach(bu => { const vPrec = Array.isArray(bu.versioni) && bu.versioni[0], nB = bu.netto_busta != null ? parseFloat(bu.netto_busta) : null;
+    if (vPrec && vPrec.netto != null && nB != null && Math.abs(vPrec.netto - nB) > 0.01) add(Math.abs(diff) <= 0.5 || stato === 'in_arrivo' || stato === 'in_attesa' ? 'info' : 'warn', 'Cedolino definitivo diverso', P + cedSuf(bu) + ': il cedolino è stato sostituito il ' + _rD(String(vPrec.sostituito_il).slice(0, 10)) + ', netto ' + _rE(vPrec.netto) + ' → ' + _rE(nB) + ' (' + (nB > vPrec.netto ? '+' : '−') + _rE(Math.abs(nB - vPrec.netto)) + '). I bonifici si confrontano con il definitivo.', Math.abs(diff) <= 0.5 ? 'Nessuna: i pagamenti tornano.' : 'Controlla i pagamenti con «Sistema».', m, a, Math.abs(diff) <= 0.5 ? null : azSistema(m, a)); });
     // eccedenza registrata che non torna più (es. il definitivo ha cambiato il netto dopo la registrazione)
     if (netto != null && eccReg(m, a) > 0.5 && diff >= -0.5 && Math.abs(diff - eccReg(m, a)) > 0.5 && stato !== 'in_piu') add('err', 'Eccedenza registrata non più giusta', P + ': registrata un\'eccedenza di ' + _rE(eccReg(m, a)) + ', ma con il netto di ' + _rE(netto) + ' quella vera è ' + _rE(Math.max(0, diff)) + '.', 'Tocca «Sistema» per correggerla.', m, a, azSistema(m, a));
     if (stato === 'da_confermare') add('warn', 'Bonifico da confermare', P + ': in banca ' + (trovati.length === 1 ? 'c\'è un bonifico' : 'ci sono ' + trovati.length + ' bonifici') + ' a suo nome nel periodo di pagamento (' + trovatiTxt + '), non ancora ' + (trovati.length === 1 ? 'collegato' : 'collegati') + ' al cedolino.', 'Contabilità → Riconciliazione: controlla e conferma.', m, a);
@@ -14521,9 +14620,14 @@ const ricSez = (t, n, extra) => `<div class="ric-sez"><span>${esc(t)}</span>${n 
 function ricCedHtml(dipNome, c, m, a, extra) {
   const testa = (sub, imp) => `<div class="ric-box-h"><span class="ric-ico ced">${ic('doc')}</span><div class="ric-box-t"><div class="ric-lbl">${sub}</div><b>${_rPc(m, a)}</b></div>${imp || ''}</div>`;
   if (!c) return `<div class="ric-box ced vuoto">${testa('Cedolino')}<div class="ric-box-s ric-warn">Nessun cedolino caricato per questo mese</div></div>`;
-  return `<div class="ric-box ced">${testa('Cedolino' + (dipNome ? ' · ' + esc(dipNome) : ''), `<div class="ric-imp">${c.netto_busta != null ? _rE(c.netto_busta) : '—'}<small>netto in busta</small></div>`)}
+  const apri = (b, t) => b.url ? `<button class="ric-link" onclick="event.stopPropagation();apriDocumento('${esc(b.url)}','${esc((b.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">${t}</button>` : '';
+  const imp = `<div class="ric-imp">${c.netto_busta != null ? _rE(c.netto_busta) : '—'}<small>netto in busta</small></div>`;
+  // v96: più cedolini nel mese → il totale in alto e una riga per ciascuno
+  if (c._buste) return `<div class="ric-box ced">${testa(c._buste.length + ' cedolini' + (dipNome ? ' · ' + esc(dipNome) : ''), imp)}
+    ${extra ? `<div class="ric-box-s">${extra}</div>` : ''}<div class="ced-buste">${c._buste.map(b => `<div class="ced-busta"><div><b>${esc(cedTipoLbl(b))}</b><small>caricato il ${_rD((b.creato_il || '').slice(0, 10))}</small></div><b>${b.netto_busta != null ? _rE(b.netto_busta) : '—'}</b>${apri(b, 'Apri ›')}</div>`).join('')}</div></div>`;
+  return `<div class="ric-box ced">${testa('Cedolino' + esc(cedSuf(c)) + (dipNome ? ' · ' + esc(dipNome) : ''), imp)}
     <div class="ric-box-s">Caricato il ${_rD((c.creato_il || '').slice(0, 10))}${extra ? ' · ' + extra : ''}</div>
-    ${c.url ? `<button class="ric-link" onclick="event.stopPropagation();apriDocumento('${esc(c.url)}','${esc((c.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri il cedolino ›</button>` : '<div class="ric-box-s ric-warn">PDF non disponibile</div>'}</div>`;
+    ${apri(c, 'Apri il cedolino ›') || '<div class="ric-box-s ric-warn">PDF non disponibile</div>'}</div>`;
 }
 // Movimento bancario: data, importo, beneficiario, IBAN, causale, riferimento, banca, link a Fatture
 function ricMovHtml(mv, opt) {
@@ -14583,7 +14687,7 @@ rbRenderLista = async function () {
   const el = $('rb-lista'); if (!el) return;
   const D = await ricCarica(); // sempre dati freschi: dopo ogni conferma lo stato cambia
   const dipById = {}; D.prof.forEach(p => dipById[p.id] = p);
-  const cedDi = (id, m, a) => D.ced.filter(c => c.dipendente_id === id && c.mese === m && c.anno === a).sort((x, y) => (y.creato_il || '').localeCompare(x.creato_il || ''))[0] || null;
+  const cedDi = (id, m, a) => cedDelMese(D.ced.filter(c => c.dipendente_id === id && c.mese === m && c.anno === a));
   _rbRisultati.sort((a, b) => a.nome.localeCompare(b.nome) || (a.anno * 100 + a.mese) - (b.anno * 100 + b.mese));
   { const visti = new Set(), mvVisti = new Set();
     _rbRisultati = _rbRisultati.filter(r => { const k = r.dipId + '|' + r.mese + '|' + r.anno; if (visti.has(k)) return false; visti.add(k);
@@ -14598,7 +14702,7 @@ rbRenderLista = async function () {
     <div class="ric-intro-meta"><span>🏦 Estratto conto fino al <b>${_rD(D.bancaFinoAl)}</b></span><span>📄 <b>${_rbRisultati.length}</b> ${_rbRisultati.length === 1 ? 'proposta' : 'proposte'}</span></div>`, 'banca');
   const card = (r, idx) => {
     const dip = dipById[r.dipId], c = cedDi(r.dipId, r.mese, r.anno);
-    const segn = D.acc.filter(x => c && x.documento_id === c.id);
+    const segn = D.acc.filter(x => cedBuste(c).some(b => b.id === x.documento_id));
     const tuttiCerti = r.movimenti.every(m => m.certo);
     const movHtml = r.movimenti.map((m, mi) => `<div class="ric-prop ${m.certo ? 'certo' : 'debole'}">
         ${ricMovHtml(m, { ibanDip: dip && dip.iban })}
@@ -14757,22 +14861,33 @@ async function ricCollegaApri(dipId, m, a, mv, sost) {
   const mesiOpt = _opzioniMese(24, 1, a + '-' + String(m).padStart(2, '0'));
   const render = () => {
     const [aa, mm] = ($('ric-cl-mese') ? $('ric-cl-mese').value : a + '-' + String(m).padStart(2, '0')).split('-').map(Number);
-    const c = D.ced.filter(x => x.dipendente_id === dipId && x.mese === mm && x.anno === aa)[0] || null;
-    const gia = _rr2(D.bon.filter(b => b.dipendente_id === dipId && b.mese_riferimento === mm && b.anno_riferimento === aa && b.fonte_copertura !== 'portafoglio' && pbsEStipendio(b)).reduce((s, b) => s + (+b.importo || 0), 0));
+    const cM = cedDelMese(D.ced.filter(x => x.dipendente_id === dipId && x.mese === mm && x.anno === aa));
+    const bonM = D.bon.filter(b => b.dipendente_id === dipId && b.mese_riferimento === mm && b.anno_riferimento === aa && b.fonte_copertura !== 'portafoglio' && pbsEStipendio(b));
+    // v96: più cedolini nel mese → si sceglie quale; proposto quello che manca esattamente di questo importo
+    const rip = cM && cM._buste ? cedRipartisci(cM._buste, sost ? bonM.filter(b => b.id !== sost.id) : bonM) : null, wB = $('ric-cl-busta-w');
+    if (rip && RIC._clMese !== aa + '-' + mm) {
+      const pre = (sost && rip.find(x => x.id === sost.documento_id)) || rip.find(x => _ricCent(x.resta, mv.importo));
+      wB.innerHTML = `<div class="field-lbl">Quale cedolino paga?</div><select class="field-inp" id="ric-cl-busta" onchange="RIC._clRender()">${rip.map(x => `<option value="${x.id}"${pre && pre.id === x.id ? ' selected' : ''}>${esc(CED_TIPI[x.tipo])} · ${_rE(x.netto)}${x.pagato ? ' · resta ' + _rE(x.resta) : ''}</option>`).join('')}<option value=""${pre ? '' : ' selected'}>Tutti e ${rip.length}: li copre in ordine</option></select>`;
+    } else if (!rip) wB.innerHTML = '';
+    RIC._clMese = aa + '-' + mm;
+    const sel = rip && $('ric-cl-busta') && $('ric-cl-busta').value ? rip.find(x => x.id === $('ric-cl-busta').value) : null;
+    const c = sel ? sel.busta : cM;
+    const gia = sel ? sel.pagato : _rr2(bonM.reduce((s, b) => s + (+b.importo || 0), 0));
     $('ric-cl-conf').innerHTML = '<div class="ric-flow">' + ricCedHtml(ricNome(dip), c, mm, aa, gia ? 'già collegati ' + _rE(gia) : '') + '<div class="ric-flow-link"><span>pagato con</span></div>' + ricMovHtml(mv, { ibanDip: dip && dip.iban }) + '</div>'
       + `<div class="ric-perche"><div class="ric-lbl">Controlli</div>${ricMotivi(mv, dip, mm, aa, c ? parseFloat(c.netto_busta) - gia : null)}</div>`
       + ricEsitoHtml(c && c.netto_busta != null ? parseFloat(c.netto_busta) : null, gia + Math.abs(+mv.importo))
       + (!c ? '<div class="ric-avviso">Per questo mese non c\'è un cedolino: il bonifico risulterà "pagamento senza cedolino" finché non lo carichi.</div>' : '');
   };
   body.innerHTML = `<div class="ric-card-h">${ricAv(dip)}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>Scegli il mese e controlla il confronto</small></div></div>
-    <div class="field-lbl">Stipendio di quale mese</div><select class="field-inp" id="ric-cl-mese" onchange="RIC._clRender()">${mesiOpt}</select><div id="ric-cl-conf"></div>
+    <div class="field-lbl">Stipendio di quale mese</div><select class="field-inp" id="ric-cl-mese" onchange="RIC._clRender()">${mesiOpt}</select><div id="ric-cl-busta-w"></div><div id="ric-cl-conf"></div>
     <button class="btn-primary ric-cta" onclick="ricCollegaSalva('${dipId}')">✓ ${sost ? 'Cambia' : 'Collega'}</button>`;
-  RIC._clRender = render; RIC._clMov = mv;
+  RIC._clRender = render; RIC._clMov = mv; RIC._clMese = null;
   openSheet('sh-ric-collega'); render();
 }
 async function ricCollegaSalva(dipId) {
   const mv = RIC._clMov, sost = RIC._clSost; const [a, m] = $('ric-cl-mese').value.split('-').map(Number);
-  const riga = { dipendente_id: dipId, movimento_banca_id: mv.id, mese_riferimento: m, anno_riferimento: a, importo: Math.abs(+mv.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: 'stipendio', acconto_id: null };
+  const docId = ($('ric-cl-busta') && $('ric-cl-busta').value) || null; // v96: quale busta, se nel mese ce n'è più d'una
+  const riga = { dipendente_id: dipId, movimento_banca_id: mv.id, mese_riferimento: m, anno_riferimento: a, importo: Math.abs(+mv.importo), confermato: true, fonte_copertura: 'bonifico', descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: 'stipendio', acconto_id: null, documento_id: docId };
   let inversa;
   if (sost) {
     const prima = _ricPbsCampi(sost);
@@ -14859,7 +14974,7 @@ function ricStoricoRender() {
     return testa + `<div class="ric-st">
       <div class="ric-card-h">${ricAv(dip, 'sm')}<div class="ric-card-n"><b>${esc(ricNome(dip))}</b><small>${esc(ricVoceLbl(b))}</small></div>${r && pbsEStipendio(b) ? ricChip(ricTono(r.stato), RIC_STATI_BREVE[r.stato] || '') : ''}</div>
       <div class="ric-cmp">
-        <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ced xs">${ic('doc')}</span>Cedolino</div><b>${c && c.netto_busta != null ? _rE(c.netto_busta) : '—'}</b>${c && c.url ? `<button class="ric-link" onclick="apriDocumento('${esc(c.url)}','${esc((c.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : `<small class="ric-warn">${c ? 'PDF non disponibile' : 'cedolino mancante'}</small>`}</div>
+        <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ced xs">${ic('doc')}</span>Cedolino</div><b>${c && c.netto_busta != null ? _rE(c.netto_busta) : '—'}</b>${c && c._buste ? `<small>${c._buste.length} cedolini nel mese</small>` : c && c.url ? `<button class="ric-link" onclick="apriDocumento('${esc(c.url)}','${esc((c.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : `<small class="ric-warn">${c ? 'PDF non disponibile' : 'cedolino mancante'}</small>`}</div>
         <div class="ric-cmp-ar">→</div>
         <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ${port ? 'port' : 'mov'} xs">${port ? '🐷' : ic('banca')}</span>${port ? 'Portafoglio' : 'Bonifico'}</div><b>${_rE(b.importo)}</b><small>${port ? 'eccedenze già versate' : 'del ' + _rD(mv.data)}</small>${port ? '' : `<a class="ric-link" href="${ricMovLink(b.movimento_banca_id)}" target="_blank" rel="noopener">Apri in Fatture ›</a>`}</div>
       </div>
@@ -14934,7 +15049,10 @@ function ricBenefOk(mv, dip) {
 const _ricCent = (a, b) => Math.abs(Math.abs(+a || 0) - Math.abs(+b || 0)) < 0.005;
 // Etichetta di un collegamento (stipendio del mese oppure la voce)
 function ricVoceLbl(b) {
-  if (!b || !b.causale || b.causale === 'stipendio') return 'Stipendio di ' + _rP(b.mese_riferimento, b.anno_riferimento);
+  if (!b || !b.causale || b.causale === 'stipendio') {
+    const bu = b && b.documento_id && RIC.D && RIC.D.ced.find(c => c.id === b.documento_id);
+    return (bu && !cedEStip(bu) ? cedTipoLbl(bu) + ' di ' : 'Stipendio di ') + _rP(b.mese_riferimento, b.anno_riferimento);
+  }
   const v = (RIC_VOCI[b.causale] || b.causale).replace(/^\S+\s/, '');
   return v + (b.causale === 'acconto_13' || b.causale === 'acconto_14' ? ' ' + b.anno_riferimento : ' · ' + _rP(b.mese_riferimento, b.anno_riferimento));
 }
@@ -14946,7 +15064,7 @@ function ricVoceCompetenza(v) {
 // Voci registrate con bonifico non ancora collegate a un movimento della banca
 function ricVociAperte(D) {
   const collegate = new Set(D.bon.filter(b => b.acconto_id).map(b => b.acconto_id));
-  return (D.voci || []).filter(v => !collegate.has(v.id));
+  return (D.voci || []).filter(v => !collegate.has(v.id) && !v.documento_id); // v96: «Salda cedolino» di un fine rapporto si riconcilia con la sua busta
 }
 // Proposte per le voci: per ognuna il bonifico migliore tra quelli liberi, con il perché
 function ricVociProposte(D, esclusi) {
@@ -15024,7 +15142,7 @@ async function ricPbsInserisci(row) {
   return data;
 }
 async function ricPbsTogli(id) { const { error } = await sb.from('presenze_bonifici_stipendio').delete().eq('id', id); if (error) throw error; }
-const _ricPbsCampi = b => ({ dipendente_id: b.dipendente_id, movimento_banca_id: b.movimento_banca_id, mese_riferimento: b.mese_riferimento, anno_riferimento: b.anno_riferimento, importo: b.importo, confermato: b.confermato, descrizione_movimento: b.descrizione_movimento, data_movimento: b.data_movimento, fonte_copertura: b.fonte_copertura, portafoglio_movimento_id: b.portafoglio_movimento_id, causale: b.causale || 'stipendio', acconto_id: b.acconto_id || null });
+const _ricPbsCampi = b => ({ dipendente_id: b.dipendente_id, movimento_banca_id: b.movimento_banca_id, mese_riferimento: b.mese_riferimento, anno_riferimento: b.anno_riferimento, importo: b.importo, confermato: b.confermato, descrizione_movimento: b.descrizione_movimento, data_movimento: b.data_movimento, fonte_copertura: b.fonte_copertura, portafoglio_movimento_id: b.portafoglio_movimento_id, causale: b.causale || 'stipendio', acconto_id: b.acconto_id || null, documento_id: b.documento_id || null });
 
 /* ── Scegli cosa paga un bonifico (stipendio di un mese o una voce registrata) ── */
 async function ricCollegaScegli(dipId, mv, sost) {
@@ -15086,7 +15204,7 @@ async function ricCollegaVoceSalva(voceId) {
   const imp = Math.abs(+mv.importo), diff = _rr2(imp - +v.importo), pari = _ricCent(imp, v.importo);
   const scelta = pari ? null : ((document.querySelector('input[name="ric-vc-diff"]:checked') || {}).value || 'ok');
   const comp = ricVoceCompetenza(v);
-  const riga = { dipendente_id: v.dipendente_id, movimento_banca_id: mv.id, mese_riferimento: comp.m, anno_riferimento: comp.a, importo: scelta === 'parte' ? +v.importo : imp, descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: v.causale, acconto_id: v.id };
+  const riga = { dipendente_id: v.dipendente_id, movimento_banca_id: mv.id, mese_riferimento: comp.m, anno_riferimento: comp.a, importo: scelta === 'parte' ? +v.importo : imp, descrizione_movimento: mv.descrizione, data_movimento: mv.data, causale: v.causale, acconto_id: v.id, documento_id: null };
   const inverse = []; // passi indietro, in ordine inverso
   try {
     // 1) il collegamento (nuovo, oppure la riga esistente cambiata in un solo passo)
@@ -15309,10 +15427,11 @@ async function ricQuadro(dipId) {
       <div class="ric-mcard-h"><b>${_rPc(r.mese, r.anno)}</b>${ricChip(t, breve)}</div>
       ${r.statoTxt && r.statoTxt !== breve ? `<div class="ric-mcard-t">${esc(r.statoTxt)}</div>` : ''}
       <div class="ric-cmp">
-        <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ced xs">${ic('doc')}</span>Cedolino</div><b>${r.cedolino ? (r.netto != null ? _rE(r.netto) : 'senza netto') : '—'}</b>${r.cedolino && r.cedolino.url ? `<button class="ric-link" onclick="apriDocumento('${esc(r.cedolino.url)}','${esc((r.cedolino.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : ''}</div>
+        <div class="ric-cmp-c"><div class="ric-cmp-l"><span class="ric-ico ced xs">${ic('doc')}</span>Cedolino</div><b>${r.cedolino ? (r.netto != null ? _rE(r.netto) : 'senza netto') : '—'}</b>${r.buste ? `<small>${r.buste.length} cedolini</small>` : r.cedolino && r.cedolino.url ? `<button class="ric-link" onclick="apriDocumento('${esc(r.cedolino.url)}','${esc((r.cedolino.nome_file || 'cedolino.pdf').replace(/'/g, ''))}')">Apri ›</button>` : ''}</div>
         <div class="ric-cmp-ar">→</div>
         <div class="ric-cmp-c" onclick="rcApriMovimenti(${esc(JSON.stringify(r.mov.map(x => x.movId).filter(Boolean)))})" style="cursor:pointer"><div class="ric-cmp-l"><span class="ric-ico mov xs">${ic('banca')}</span>Bonifici</div><b>${_rE(r.ricevuto)}</b>${r.mov.some(x => x.movId) ? '<button class="ric-link">Vedi ›</button>' : ''}${r.coperturaPort ? `<small>+ ${_rE(r.coperturaPort)} dal portafoglio</small>` : ''}</div>
       </div>
+      ${r.buste ? cedBusteHtml(r.buste) : ''}
       ${r.mov.map(x => `<div class="ric-mvl"><span${x.movId ? ` style="color:var(--accent);cursor:pointer" onclick="rcApriMovimentoId('${esc(x.movId)}')"` : ''}>${_rD(x.data)}${x.movId ? ' ›' : ''}</span><b>${_rE(x.importo)}</b>${x.movId ? `<a href="${ricMovLink(x.movId)}" target="_blank" rel="noopener">Fatture ›</a>` : ''}<button onclick="ricAnnullaCollegamento(${x.id})">Annulla</button></div>`).join('')}
       <div class="ric-mcard-f">${r.diff != null && Math.abs(r.diff) > 0.5 ? `<span class="ric-diff ${r.diff < 0 ? 'warn' : 'info'}">${r.diff > 0 ? '+' : '−'}${_rE(Math.abs(r.diff))}</span>` : r.diff != null ? '<span class="ric-diff ok">differenza 0</span>' : '<span></span>'}<span>Saldo progressivo <b>${_rS(r.saldoProg)}</b></span></div>
       <div class="ric-az-mov">
@@ -15463,7 +15582,7 @@ async function ricExcel(ids) {
   P.forEach(p => {
     p.righe.forEach(x => {
       const r = R.length;
-      R.push([ricNome(p.dip), _rPc(x.mese, x.anno), x.cedolino ? 'Presente · caricato il ' + _rD((x.cedolino.creato_il || '').slice(0, 10)) + (x.cedDoppi.length ? ' (+' + x.cedDoppi.length + ' doppio!)' : '') : (x.stato === 'escluso' ? 'Non previsto' : 'MANCANTE'),
+      R.push([ricNome(p.dip), _rPc(x.mese, x.anno), x.cedolino ? 'Presente · caricato il ' + _rD((x.cedolino.creato_il || '').slice(0, 10)) + (x.buste ? ' · ' + x.buste.map(b => CED_TIPI[b.tipo] + ' ' + _rE(b.netto)).join(' + ') : '') + (x.cedDoppi.length ? ' (+' + x.cedDoppi.length + ' doppio!)' : '') : (x.stato === 'escluso' ? 'Non previsto' : 'MANCANTE'),
         x.netto != null ? x.netto : '', x.mov.length, x.mov.map(m => _rD(m.data)).join(', ') || '—', x.ricevuto].concat(conPort ? [x.coperturaPort || ''] : []).concat([x.diff != null ? x.diff : '', x.saldoProg, x.statoTxt]));
       [0, 1, 5].forEach(c => st.push([r, c, S.t])); st.push([r, 2, x.cedolino && !x.cedDoppi.length ? S.t : S.stato(x.stato === 'escluso' ? '6B7280' : 'C0392B')]); st.push([r, 4, S.i]);
       [3, 6].concat(conPort ? [7] : []).concat([cD, cD + 1]).forEach(c => st.push([r, c, S.n])); st.push([r, nP - 1, S.stato(colStato[x.stato] || '3C3C43')]);
@@ -15627,10 +15746,14 @@ if (typeof caricaDocumentiDip === 'function') {
     try {
       if (!ME || ME.ruolo === 'admin') return r;
       const [{ data: ced }, { data: bon }] = await Promise.all([
-        sb.from('presenze_documenti').select('id,mese,anno,netto_busta').eq('dipendente_id', ME.id).eq('categoria', 'busta_paga'),
-        sb.from('presenze_bonifici_stipendio').select('mese_riferimento,anno_riferimento,importo,data_movimento,fonte_copertura').eq('dipendente_id', ME.id).eq('causale', 'stipendio')]);
+        sb.from('presenze_documenti').select('id,mese,anno,netto_busta,tipo_cedolino').eq('dipendente_id', ME.id).eq('categoria', 'busta_paga'),
+        sb.from('presenze_bonifici_stipendio').select('id,mese_riferimento,anno_riferimento,importo,data_movimento,fonte_copertura,documento_id').eq('dipendente_id', ME.id).eq('causale', 'stipendio')]);
       (ced || []).forEach(c => {
-        const b = (bon || []).filter(x => x.mese_riferimento === c.mese && x.anno_riferimento === c.anno);
+        let b = (bon || []).filter(x => x.mese_riferimento === c.mese && x.anno_riferimento === c.anno);
+        // v96: più buste nel mese → a ciascuna solo i suoi bonifici
+        const cM = cedDelMese((ced || []).filter(x => x.mese === c.mese && x.anno === c.anno));
+        if (cM && cM._buste) { const x = cedRipartisci(cM._buste, b).find(z => z.id === c.id); b = x ? x.quote.map(q => Object.assign({}, b.find(z => z.id === q.id), { importo: q.imp })) : []; }
+        else b = b.filter(x => !x.documento_id || x.documento_id === c.id);
         if (!b.length) return;
         const btn = document.querySelector(`#docs-dip-list button[onclick*="clickDocumento('${c.id}'"]`);
         const info = btn && btn.closest('.card') && btn.closest('.card').querySelector('div[style*="flex:1"]');
@@ -24093,7 +24216,10 @@ function accSplitVaBene() {
 // documento_id (vedi salvaAcconto()): è quel collegamento che permette a
 // "Liquida" di sapere quanto del cedolino è già coperto e precompilare di
 // conseguenza bonifico/contanti.
-async function apriSaldaCedolino(docId, dipId, nome, mese, anno, nettoBusta) {
+// v96: per una busta di fine rapporto (o altro) la causale NON è stipendio: altrimenti
+// quel pagamento scalerebbe la paga del mese.
+async function apriSaldaCedolino(docId, dipId, nome, mese, anno, nettoBusta, tipo) {
+  const stip = !tipo || tipo === 'stipendio', cosa = stip ? 'cedolino' : 'cedolino «' + (CED_TIPI[tipo] || 'Altro') + '»';
   let giaVersato = 0;
   try {
     const { data } = await sb.from('presenze_acconti').select('importo').eq('documento_id', docId);
@@ -24103,9 +24229,9 @@ async function apriSaldaCedolino(docId, dipId, nome, mese, anno, nettoBusta) {
   if (differenza <= 0.01) { toast('Il cedolino di '+nome+' risulta già saldato per intero con bonifico'); return; }
   const meseLbl = new Date(anno, mese-1, 1).toLocaleDateString('it-IT',{month:'long',year:'numeric'});
   openAcconto(dipId, nome, differenza, giaVersato > 0.01
-    ? ('Completamento pagamento cedolino di '+meseLbl+' (già versati € '+giaVersato.toFixed(2)+' con bonifico)')
-    : ('Pagamento cedolino di '+meseLbl+' tramite bonifico'));
-  if ($('acc-causale')) $('acc-causale').value = 'stipendio';
+    ? ('Completamento pagamento '+cosa+' di '+meseLbl+' (già versati € '+giaVersato.toFixed(2)+' con bonifico)')
+    : ('Pagamento '+cosa+' di '+meseLbl+' tramite bonifico'));
+  if ($('acc-causale')) $('acc-causale').value = stip ? 'stipendio' : tipo === 'fine_rapporto' ? 'acconto_tfr' : 'altro';
   toggleAccontoFerie();
   toggleAccontoRateiMesi();
   if ($('acc-modalita')) { $('acc-modalita').value = 'bonifico'; $('acc-modalita').disabled = true; toggleAccFonteWrap(); }
@@ -24114,7 +24240,7 @@ async function apriSaldaCedolino(docId, dipId, nome, mese, anno, nettoBusta) {
     $('acc-mese-rif').value = anno+'-'+String(mese).padStart(2,'0');
   }
   _accDocumentoId = docId;
-  if ($('acc-sheet-title')) $('acc-sheet-title').textContent = 'Salda cedolino';
+  if ($('acc-sheet-title')) $('acc-sheet-title').textContent = stip ? 'Salda cedolino' : 'Paga ' + (CED_TIPI[tipo] || 'cedolino');
 }
 
 // Pannello "da dove prendi i contanti" (cassetto/fondo) — visibile solo se
@@ -24355,6 +24481,10 @@ async function salvaAcconto() {
   const modalita = $('acc-modalita') ? $('acc-modalita').value : 'contanti';
   if (!modalita) { showMsg('acc-msg','Indica se è stato contanti o bonifico','err'); return; }
   const accCausale = $('acc-causale') ? $('acc-causale').value : 'stipendio';
+  if (_accDocumentoId && accCausale === 'stipendio') { // v96: una busta che non è lo stipendio non può scalare lo stipendio
+    const { data: bu } = await sb.from('presenze_documenti').select('tipo_cedolino').eq('id', _accDocumentoId).maybeSingle();
+    if (bu && !cedEStip(bu)) { showMsg('acc-msg', 'Questo è un cedolino «' + cedTipoLbl(bu) + '»: la causale non può essere Stipendio, altrimenti verrebbe scalato dalla paga del mese', 'err'); return; }
+  }
   // Ferie non godute: i giorni liquidati scalano dal progressivo, così il
   // residuo resta corretto anche senza aver preso un giorno di ferie vero
   // e proprio — si somma a ferie_godute_extra, lo stesso campo che il
@@ -24590,7 +24720,7 @@ async function apriControlloMensile() {
 
   const [{ data: dipendenti }, { data: buste }, { data: liquidaz }] = await Promise.all([
     sb.from('presenze_profili').select('id,nome,cognome').eq('attivo',true).or('ruolo.eq.dipendente,percepisce_stipendio.eq.true').order('nome'),
-    sb.from('presenze_documenti').select('dipendente_id').eq('categoria','busta_paga').eq('mese',m).eq('anno',y),
+    sb.from('presenze_documenti').select('dipendente_id').eq('categoria','busta_paga').eq('tipo_cedolino','stipendio').eq('mese',m).eq('anno',y),
     sb.from('presenze_liquidazioni').select('dipendente_id,confermata_dip').eq('mese',m).eq('anno',y),
   ]);
 
@@ -25492,7 +25622,7 @@ async function presenzeCedoliniNonRiconciliati(){
   const risultati = [];
   try {
     const [{ data: cedolini }, { data: coperture }, { data: dips }, { data: portaf }, { data: rnote }] = await Promise.all([
-      sb.from('presenze_documenti').select('dipendente_id,mese,anno,netto_busta').eq('categoria','busta_paga').not('netto_busta','is',null),
+      sb.from('presenze_documenti').select('dipendente_id,mese,anno,netto_busta,tipo_cedolino').eq('categoria','busta_paga').not('netto_busta','is',null),
       _tuttePagineQ(sb.from('presenze_bonifici_stipendio').select('dipendente_id,mese_riferimento,anno_riferimento,importo').eq('causale','stipendio')), // v88
       sb.from('presenze_profili').select('id,nome,cognome').eq('attivo',true),
       sb.from('presenze_portafoglio_movimenti').select('dipendente_id,importo,causale'),
@@ -25511,7 +25641,7 @@ async function presenzeCedoliniNonRiconciliati(){
     const saldoMap = {};
     (portaf||[]).forEach(p => { saldoMap[p.dipendente_id] = (saldoMap[p.dipendente_id]||0) + (parseFloat(p.importo)||0); });
 
-    (cedolini||[]).forEach(c => {
+    cedMensili(cedolini).forEach(c => {
       const dip = dipMap[c.dipendente_id];
       if (!dip) return;
       const k = c.dipendente_id + '|' + c.mese + '|' + c.anno;
@@ -25720,7 +25850,7 @@ async function caricaStipendi() {
     // l'importo reale della busta paga). Presi TUTTI, anche quelli senza
     // netto valorizzato: se manca l'importo va segnalato, non fatto
     // sparire in silenzio (altrimenti sembra che il cedolino non esista).
-    sb.from('presenze_documenti').select('id,dipendente_id,netto_busta')
+    sb.from('presenze_documenti').select('id,dipendente_id,netto_busta,tipo_cedolino,url,nome_file')
       .eq('categoria','busta_paga').eq('mese',parseInt(m)).eq('anno',parseInt(y)),    // FIX BUG GRAVE: gli acconti/correzioni 13a/14a usavano finora
     // accontiTutti, che è filtrato con .lte('data',al) — cioè escluso di
     // netto qualunque riga datata DOPO il mese che si sta guardando in
@@ -25738,12 +25868,14 @@ async function caricaStipendi() {
     // riferimento — da mostrare nella scheda insieme al totale del cedolino,
     // senza dover aprire "Riconciliazione bonifici" a parte per saperlo.
     DB.safe(() => sb.from('presenze_bonifici_stipendio')
-      .select('dipendente_id,importo,data_movimento,descrizione_movimento')
+      .select('id,dipendente_id,importo,data_movimento,descrizione_movimento,documento_id')
       .eq('mese_riferimento',parseInt(m)).eq('anno_riferimento',parseInt(y)).eq('causale','stipendio'), null),
   ]);
   const cedoliniMeseMap = {};
   const cedoliniDocIdMap = {}; // dipendente_id -> id del documento (cedolino) di questo mese, per "Salda cedolino"
+  const cedAltreMap = {}; // v96: fine rapporto e altri cedolini del mese: si vedono a parte, non entrano in giorni × paga
   (cedoliniMese||[]).forEach(c => {
+    if (!cedEStip(c)) { (cedAltreMap[c.dipendente_id] = cedAltreMap[c.dipendente_id] || []).push(c); return; }
     cedoliniMeseMap[c.dipendente_id] = c.netto_busta != null ? parseFloat(c.netto_busta) : null;
     cedoliniDocIdMap[c.dipendente_id] = c.id;
   });
@@ -25758,8 +25890,19 @@ async function caricaStipendi() {
       versatoCedolinoMap[a.dipendente_id] = (versatoCedolinoMap[a.dipendente_id]||0) + parseFloat(a.importo||0);
     }
   });
+  const versatoDocMap = {}; // quanto già registrato su ogni busta (via "Salda cedolino")
+  (accontiTutti||[]).forEach(a => { if (a.documento_id) versatoDocMap[a.documento_id] = (versatoDocMap[a.documento_id]||0) + parseFloat(a.importo||0); });
+  // Con più buste nel mese, alla riga dello stipendio va solo la parte dei bonifici che paga lo stipendio
+  let bonStipMese = bonificiRiconciliatiMese || [];
+  Object.keys(cedAltreMap).forEach(id => {
+    const suoi = bonStipMese.filter(b => b.dipendente_id === id); if (!suoi.length) return;
+    const stip = (cedoliniMese||[]).find(c => c.dipendente_id === id && cedEStip(c));
+    const rip = cedRipartisci((stip ? [stip] : []).concat(cedAltreMap[id]), suoi), x = stip && rip[0];
+    cedAltreMap[id].forEach(c => { const y = rip.find(z => z.id === c.id); c._pagatoBanca = y ? y.pagato : 0; });
+    bonStipMese = bonStipMese.filter(b => b.dipendente_id !== id).concat(x ? x.quote.map(q => Object.assign({}, suoi.find(b => b.id === q.id), { importo: q.imp })) : []);
+  });
   const bonificiRiconciliatiMap = {};
-  (bonificiRiconciliatiMese||[]).forEach(b => {
+  bonStipMese.forEach(b => {
     if (!bonificiRiconciliatiMap[b.dipendente_id]) bonificiRiconciliatiMap[b.dipendente_id] = { somma:0, movimenti:[] };
     bonificiRiconciliatiMap[b.dipendente_id].somma += parseFloat(b.importo)||0;
     bonificiRiconciliatiMap[b.dipendente_id].movimenti.push({ data:b.data_movimento, importo:parseFloat(b.importo)||0, descrizione:b.descrizione_movimento });
@@ -26278,7 +26421,8 @@ async function caricaStipendi() {
       festSet: festSetDueAnni, festMese: festMeseDip, feriePeriodi: feriePeriodi[d.id], riposoFisso: riposoFissoMap[d.id], workedSet: workedSetPerDip[d.id], malSet: malSetPerDip[d.id],
       dal, al, y, m, nomeOnclick,
       haCedolino: Object.prototype.hasOwnProperty.call(cedoliniMeseMap, d.id), nettoCed: cedoliniMeseMap[d.id] != null ? cedoliniMeseMap[d.id] : null,
-      versatoCed: versatoCedolinoMap[d.id] || 0, cedDocId: cedoliniDocIdMap[d.id], bonifici: bonificiRiconciliatiMap[d.id] || null,
+      versatoCed: versatoCedolinoMap[d.id] || 0, cedDocId: cedoliniDocIdMap[d.id],
+      cedAltre: (cedAltreMap[d.id] || []).map(x => Object.assign({}, x, { versato: versatoDocMap[x.id] || 0 })), bonifici: bonificiRiconciliatiMap[d.id] || null,
       mostra13, mostra14, mat13, mat14, maturata13: maturata13Effettiva, maturata14: maturata14Effettiva, mensHtml, ferieHtml, cedHtml, ferieRiassunto, malLav: malLavPerDip[d.id] || null });
 
     return { id: d.id, nome: d.nome, cognome: d.cognome||'', stato, html };
@@ -28252,7 +28396,8 @@ function renderDocCard(d, isAdmin) {
   html += '<span style="font-size:28px;flex-shrink:0">' + iconaFile + '</span>';
   html += '<div style="flex:1;min-width:0">';
   html += '<div style="font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(desc) + '</div>';
-  if (periodo) html += '<div style="font-size:12px;color:var(--muted)">' + periodo + '</div>';
+  if (periodo) html += '<div style="font-size:12px;color:var(--muted)">' + periodo + (!isAdmin && d.categoria==='busta_paga' && !cedEStip(d) ? ' <span class="ced-chip">' + esc(cedTipoLbl(d)) + '</span>' : '') + '</div>';
+  if (isAdmin && d.categoria==='busta_paga') html += (cedEStip(d) ? '<a href="javascript:void(0)" style="font-size:11.5px;color:var(--accent)" ' : '<a href="javascript:void(0)" class="ced-chip" style="white-space:normal;text-decoration:none" ') + 'onclick="cedCambiaTipo(\'' + d.id + '\')">' + (cedEStip(d) ? 'cambia tipo' : esc(cedTipoLbl(d)) + ' ✎') + '</a>';
   html += '<div style="font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(d.nome_file) + '</div>';
   html += statoHtml;
   html += '</div>';
@@ -28263,6 +28408,7 @@ function renderDocCard(d, isAdmin) {
   if (isAdmin && nonInviata) {
     html += '<button class="btn-sm" style="background:var(--green);color:#fff" onclick="inviaCedolinoDoc(\'' + d.id + '\')">📤 Invia</button>';
     html += '<button class="btn-sm" onclick="modificaCedolino(\'' + d.id + '\')">✏️ Modifica</button>';
+    if (((d.versioni || [])[0] || {}).url) html += '<button class="btn-sm" onclick="cedTornaIndietro(\'' + d.id + '\')">↶ Precedente</button>';
   }
   if (isAdmin) html += '<button class="btn-sm" style="color:var(--red)" onclick="eliminaDocumento(\'' + d.id + '\')">Elimina</button>';
   if (!isAdmin && in7gg) html += '<button class="btn-sm" style="color:var(--red)" onclick="openContesta(\'documento\',\'' + d.id + '\',\'' + esc(desc).replace(/'/g, "\\'") + (periodo?' '+periodo:'') + '\')">Contesta</button>';
@@ -28290,7 +28436,7 @@ async function clickDocumento(docId, isAdmin) {
     const imp = await improntaFileDocumento(d.url);
     if (!imp) { toast('Non riesco a leggere il documento. Controlla la connessione e riprova.'); return; }
     _docApri = d; _docImpronta = { id: d.id, sha256: imp.sha256, byte: imp.byte };
-    const catLbl = etichettaCategoriaDoc(d.categoria);
+    const catLbl = etichettaCategoriaDoc(d.categoria) + (d.categoria === 'busta_paga' ? cedSuf(d) : '');
     const periodo = d.mese ? new Date(d.anno,(d.mese||1)-1,1).toLocaleDateString('it-IT',{month:'long',year:'numeric'}) : (d.anno||'');
     $('ad-titolo').textContent = catLbl + (periodo?' — '+periodo:'');
     $('ad-file').textContent = (d.nome_file || '') + ' (' + imp.byte.toLocaleString('it-IT') + ' byte)';
@@ -28715,6 +28861,7 @@ function aggiornaMeseReq() {
   $('cd-busta-fields').style.display = (cat === 'busta_paga') ? 'block' : 'none';
 }
 
+let _cdDocId = null; // v96: valorizzato da «✏️ Modifica»: si sostituisce proprio quel cedolino
 function openSheetCaricaDoc() {
   $('cd-desc').value  = '';
   $('cd-anno').value  = new Date().getFullYear();
@@ -28722,6 +28869,7 @@ function openSheetCaricaDoc() {
   $('cd-file').value  = '';
   $('cd-file-lbl').textContent = 'Scegli file';
   $('cd-cat').value   = 'busta_paga';
+  $('cd-tipo').value  = 'stipendio'; _cdDocId = null;
   $('cd-netto').value = '';
   $('cd-lordo').value = '';
   $('cd-contributi').value = '';
@@ -28734,6 +28882,100 @@ function openSheetCaricaDoc() {
 function aggiornaFileDoc() {
   const f = $('cd-file').files[0];
   $('cd-file-lbl').textContent = f ? f.name : 'Scegli file';
+}
+
+/* v96 — un solo punto che scrive una busta paga (caricamento singolo e PDF unico).
+   · sostDoc indicato → si aggiorna QUELLA riga: la versione di prima resta nello storico, PDF compreso
+   · altrimenti si aggiunge; se nel mese c'è già una busta dello stesso tipo si ferma (e lo impedisce anche il database). */
+async function cedScriviBusta({ dipId, mese, anno, tipo, sostDoc, campi }) {
+  const doppio = 'C\'è già un cedolino «' + (CED_TIPI[tipo] || tipo) + '» di ' + MESI[mese] + ' ' + anno + ': scegli se sostituirlo o se questo è di un altro tipo';
+  const unico = e => /duplicate|unique/i.test(e.message || '') ? new Error(doppio) : e;
+  if (sostDoc) {
+    const { data: prima, error: e0 } = await sb.from('presenze_documenti').select('*').eq('id', sostDoc).single();
+    if (e0 || !prima) throw e0 || new Error('Il cedolino da sostituire non c\'è più: ricarica la pagina');
+    const { error } = await sb.from('presenze_documenti').update(Object.assign({}, campi, {
+      dipendente_id: dipId, mese, anno, tipo_cedolino: tipo, versioni: cedVersioniDopo(prima),
+      letto_dip: false, letto_il: null,
+      // il contenuto è cambiato: torna in bozza, va inviata di nuovo consapevolmente
+      inviato_dip: false, inviato_il: null,
+    })).eq('id', sostDoc);
+    if (error) throw unico(error);
+    return { id: sostDoc, prima };
+  }
+  const { data: gia } = await sb.from('presenze_documenti').select('id').eq('dipendente_id', dipId).eq('categoria', 'busta_paga').eq('tipo_cedolino', tipo).eq('mese', mese).eq('anno', anno).limit(1);
+  if (gia && gia.length) throw new Error(doppio);
+  // Bozza: entra subito in riepiloghi e riconciliazione, il dipendente la vede solo dopo «Invia»
+  const { data: ins, error } = await sb.from('presenze_documenti').insert(Object.assign({}, campi, { dipendente_id: dipId, categoria: 'busta_paga', tipo_cedolino: tipo, mese, anno, caricato_da: ME.id, inviato_dip: false })).select('id').single();
+  if (error) throw unico(error);
+  return { id: ins && ins.id, prima: null };
+}
+// Nel mese c'è già una busta di quel tipo: sostituire o aggiungere? Risponde l'admin.
+function cedChiedi({ nome, mese, anno, esistenti, tipo, st, nuovo }) {
+  return new Promise(fine => {
+    const usati = new Set(esistenti.map(cedTipo)), liberi = Object.keys(CED_TIPI).filter(t => !usati.has(t));
+    const body = _sheetDinamico('sh-ced-chiedi', 'C\'è già un cedolino');
+    body.innerHTML = `<div style="font-size:14px;line-height:1.5;margin-bottom:12px"><b>${esc(nome)}</b> · ${MESI[mese]} ${anno}<br>${esistenti.map(x => 'Già caricato: <b>' + esc(cedTipoLbl(x)) + '</b>, netto ' + (x.netto_busta != null ? _cedE(x.netto_busta) : 'non indicato')).join('<br>')}<br>Nuovo: netto <b>${nuovo.netto != null ? _cedE(nuovo.netto) : 'non indicato'}</b></div>
+      <button type="button" class="ced-scelta" id="ced-q-sost"><b>Sostituisci quello che c'è</b><small>È lo stesso cedolino, corretto o definitivo. Quello di prima resta nello storico e puoi tornare indietro.</small></button>
+      ${st && st.doc ? cedConfrontoHtml(st, nuovo) : ''}
+      ${liberi.length ? `<button type="button" class="ced-scelta" id="ced-q-agg"><b>Aggiungi un secondo cedolino</b><small>Sono due cedolini diversi dello stesso mese, per esempio stipendio e TFR. Restano tutti e due.</small></button>
+      <div id="ced-q-det" style="display:none"><div class="field-lbl">Che cedolino è quello nuovo?</div><select class="field-inp" id="ced-q-tipo"><option value="">— scegli —</option>${liberi.map(t => `<option value="${t}">${esc(CED_TIPI[t])}</option>`).join('')}</select>
+        <div id="ced-q-descr-w" style="display:none"><div class="field-lbl">Cosa contiene</div><input class="field-inp" id="ced-q-descr" placeholder="es. Conguaglio"></div>
+        <div class="msg" id="ced-q-msg"></div><button type="button" class="btn-primary" id="ced-q-ok">✓ Aggiungi</button></div>` : ''}
+      <button type="button" class="btn-secondary" style="width:100%;margin-top:8px" id="ced-q-no">Annulla</button>`;
+    const chiudi = x => { closeSheet('sh-ced-chiedi'); fine(x); };
+    $('ced-q-sost').onclick = () => chiudi({ azione: 'sostituisci' });
+    $('ced-q-no').onclick = () => chiudi(null);
+    $('sh-ced-chiedi').querySelector('.sheet-cls').onclick = () => chiudi(null);
+    $('sh-ced-chiedi').onclick = ev => { if (ev.target === $('sh-ced-chiedi')) chiudi(null); };
+    if (liberi.length) {
+      $('ced-q-agg').onclick = () => { $('ced-q-det').style.display = 'block'; $('ced-q-agg').classList.add('on'); $('ced-q-det').scrollIntoView({ block: 'nearest' }); };
+      $('ced-q-tipo').onchange = () => { $('ced-q-descr-w').style.display = $('ced-q-tipo').value === 'altro' ? 'block' : 'none'; };
+      $('ced-q-ok').onclick = () => {
+        const t = $('ced-q-tipo').value, d = $('ced-q-descr').value.trim();
+        if (!t) return showMsg('ced-q-msg', 'Scegli che cedolino è', 'err');
+        if (t === 'altro' && !d) return showMsg('ced-q-msg', 'Scrivi cosa contiene', 'err');
+        chiudi({ azione: 'aggiungi', tipo: t, descr: d });
+      };
+    }
+    openSheet('sh-ced-chiedi'); // si apre sopra la finestra da cui parte
+  });
+}
+// ↶ Torna al cedolino di prima (solo finché quello nuovo non è stato inviato)
+async function cedTornaIndietro(docId) {
+  const { data: d, error } = await sb.from('presenze_documenti').select('*').eq('id', docId).single();
+  if (error || !d) { toast('Documento non trovato'); return; }
+  const v = (d.versioni || [])[0];
+  if (!v || !v.url || d.inviato_dip !== false) { toast('Non c\'è una versione precedente da ripristinare'); return; }
+  if (!confirm('Tornare al cedolino di prima?\n\nOra: netto ' + (d.netto_busta != null ? _cedE(d.netto_busta) : '—') + '\nPrima: netto ' + (v.netto != null ? _cedE(v.netto) : '—') + (v.bozza ? ' (era in bozza)' : ' (era già inviato al dipendente)') + '\n\nIl PDF caricato ora viene eliminato.')) return;
+  const { error: e2 } = await sb.from('presenze_documenti').update({
+    nome_file: v.nome_file || d.nome_file, url: v.url, descrizione: v.descrizione ?? null, tipo_cedolino: v.tipo_cedolino || cedTipo(d), file_sha256: v.file_sha256 || null,
+    netto_busta: v.netto ?? null, lordo: v.lordo ?? null, contributi_dip: v.contributi_dip ?? null, tfr_accantonato: v.tfr_accantonato ?? null,
+    inviato_dip: !v.bozza, inviato_il: v.inviato_il || null, letto_dip: !!v.letto_il, letto_il: v.letto_il || null, versioni: d.versioni.slice(1),
+  }).eq('id', docId);
+  if (e2) { toast('Non ripristinato: ' + e2.message); return; }
+  if (d.url && d.url !== v.url) await sb.storage.from('presenze-allegati').remove([d.url]).catch(() => {});
+  toast('✓ Ripristinato il cedolino di prima');
+  await caricaDocumentiAdmin();
+  cedAvvisaDopoSostituzione(d.dipendente_id, d.mese, d.anno, '', v.tipo_cedolino || cedTipo(d));
+}
+// Cambia solo il tipo di un cedolino già caricato (es. era un fine rapporto)
+async function cedCambiaTipo(docId) {
+  const { data: d, error } = await sb.from('presenze_documenti').select('*').eq('id', docId).single();
+  if (error || !d) { toast('Documento non trovato'); return; }
+  const body = _sheetDinamico('sh-ced-tipo', 'Che cedolino è?');
+  body.innerHTML = `<div style="font-size:14px;margin-bottom:12px"><b>${MESI[d.mese]} ${d.anno}</b> · netto ${d.netto_busta != null ? _cedE(d.netto_busta) : '—'}</div>`
+    + [['stipendio', 'La busta normale del mese: si confronta con i giorni lavorati.'], ['fine_rapporto', 'TFR e competenze di fine rapporto: non cambia lo stipendio del mese.'], ['altro', 'Conguagli e simili: non cambia lo stipendio del mese.']]
+      .map(([t, x]) => `<button type="button" class="ced-scelta${cedTipo(d) === t ? ' on' : ''}" onclick="cedCambiaTipoSalva('${d.id}','${t}','${cedTipo(d)}')"><b>${esc(CED_TIPI[t])}${cedTipo(d) === t ? ' ✓' : ''}</b><small>${esc(x)}</small></button>`).join('');
+  openSheet('sh-ced-tipo');
+}
+async function cedCambiaTipoSalva(docId, tipo, prima) {
+  closeSheet('sh-ced-tipo');
+  if (tipo === prima) return;
+  const { error } = await sb.from('presenze_documenti').update({ tipo_cedolino: tipo }).eq('id', docId);
+  if (error) { toast(/duplicate|unique/i.test(error.message) ? 'In quel mese c\'è già un cedolino «' + CED_TIPI[tipo] + '»' : 'Non cambiato: ' + error.message); return; }
+  if (typeof RIC !== 'undefined') RIC.D = null; _cedoliniUrlMap = null;
+  toast('✓ Ora è «' + CED_TIPI[tipo] + '»', { azione: '↶ Annulla', onAzione: () => cedCambiaTipoSalva(docId, prima, tipo) });
+  await caricaDocumentiAdmin();
 }
 
 async function caricaDocumento() {
@@ -28755,15 +28997,29 @@ async function caricaDocumento() {
   if (meseObbligatorio && !mese) { showMsg('cd-msg','Seleziona il mese (obbligatorio per buste paga e CU)','err'); return; }
   if (file.size > 10*1024*1024) { showMsg('cd-msg','File troppo grande (max 10MB)','err'); return; }
 
+  let tipoCed = isBusta ? $('cd-tipo').value : 'stipendio', descr = desc;
+  if (isBusta && tipoCed === 'altro' && !desc) { showMsg('cd-msg', 'Scrivi nella descrizione che cedolino è (es. Conguaglio)', 'err'); return; }
   // Cedolino di controllo → definitivo: prima di sostituire mostro cosa cambia e cosa succede ai pagamenti
+  let sostDoc = null; // id del cedolino da sostituire
   if (isBusta && mese && anno) {
-    try {
-      const st = await cedStatoPagamenti(dipId, mese, anno);
-      if (st.doc) {
-        const sel = $('cd-dip'), nomeDip = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '';
-        if (!confirm('⚠️ Per questo mese c\'è già un cedolino.\n\n' + cedConfrontoTesto(st, { netto, lordo }, nomeDip) + '\n\nSostituirlo con questo? Gli importi di quello vecchio restano registrati nello storico del cedolino.')) return;
-      }
-    } catch (e) { console.warn('confronto cedolino:', e.message || e); }
+    const sel = $('cd-dip'), nomeDip = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '';
+    const { data: nelMese, error: eM } = await sb.from('presenze_documenti').select('id,netto_busta,tipo_cedolino,inviato_dip').eq('dipendente_id', dipId).eq('categoria', 'busta_paga').eq('mese', mese).eq('anno', anno);
+    if (eM) { showMsg('cd-msg', 'Non riesco a controllare i cedolini del mese: ' + eM.message, 'err'); return; }
+    if (_cdDocId) sostDoc = _cdDocId;
+    else if ((nelMese || []).some(x => cedTipo(x) === tipoCed)) {
+      // v96: mai decidere da soli — sostituire o aggiungere un secondo cedolino
+      let st = null; try { st = await cedStatoPagamenti(dipId, mese, anno, tipoCed); } catch (e) { console.warn('confronto cedolino:', e.message || e); }
+      const sc = await cedChiedi({ nome: nomeDip, mese, anno, esistenti: nelMese, tipo: tipoCed, st, nuovo: { netto, lordo } });
+      if (!sc) return;
+      if (sc.azione === 'sostituisci') sostDoc = nelMese.find(x => cedTipo(x) === tipoCed).id;
+      else { tipoCed = sc.tipo; if (sc.descr) descr = sc.descr; }
+    }
+    if (_cdDocId) {
+      try {
+        const st = await cedStatoPagamenti(dipId, mese, anno, tipoCed);
+        if (st.doc && !confirm('⚠️ Stai sostituendo questo cedolino.\n\n' + cedConfrontoTesto(st, { netto, lordo }, nomeDip) + '\n\nSostituirlo con questo? Quello vecchio resta nello storico e puoi tornare indietro.')) return;
+      } catch (e) { console.warn('confronto cedolino:', e.message || e); }
+    }
   }
 
   const btn = $('cd-btn');
@@ -28773,33 +29029,10 @@ async function caricaDocumento() {
   const { error: upErr } = await sb.storage.from('presenze-allegati').upload(path, file);
   if (upErr) { showMsg('cd-msg', upErr.message, 'err'); btn.disabled=false; btn.textContent='Carica documento'; return; }
 
-  // Per le buste paga: se esiste già un documento per lo stesso dipendente/
-  // mese/anno, aggiorna quella riga invece di crearne una seconda (stessa
-  // logica anti-duplicati del caricamento massivo da PDF multiplo).
-  let esistente = null;
+  let error, esistente = null;
   if (isBusta) {
-    const { data } = await sb.from('presenze_documenti')
-      .select('id,url,netto_busta,lordo,contributi_dip,tfr_accantonato,nome_file,inviato_dip,inviato_il,letto_il,versioni').eq('dipendente_id', dipId).eq('categoria','busta_paga')
-      .eq('mese', mese).eq('anno', anno).limit(1).maybeSingle();
-    esistente = data;
-  }
-
-  let error;
-  if (esistente) {
-    ({ error } = await sb.from('presenze_documenti').update({
-      nome_file: file.name, url: path, descrizione: desc || null,
-      ...(isBusta ? { versioni: cedVersioniDopo(esistente) } : {}),
-      lordo, netto_busta: netto, contributi_dip: contributi, tfr_accantonato: tfr,
-      letto_dip: false, letto_il: null,
-      // Busta paga: ricaricare il file (anche uno già inviato/modifica) la
-      // riporta in bozza — va inviata di nuovo consapevolmente.
-      ...(isBusta ? { inviato_dip: false, inviato_il: null } : {}),
-    }).eq('id', esistente.id));
-    // Il file vecchio si cancella solo se era una bozza mai inviata né letta:
-    // una busta già consegnata resta in archivio (prova di cosa ha ricevuto).
-    if (!error && esistente.url && esistente.url !== path && !esistente.letto_il && esistente.inviato_dip === false) {
-      await sb.storage.from('presenze-allegati').remove([esistente.url]).catch(()=>{});
-    }
+    try { esistente = (await cedScriviBusta({ dipId, mese, anno, tipo: tipoCed, sostDoc, campi: { nome_file: file.name, url: path, descrizione: descr || null, lordo, netto_busta: netto, contributi_dip: contributi, tfr_accantonato: tfr } })).prima; }
+    catch (e) { error = e; }
   } else {
     ({ error } = await sb.from('presenze_documenti').insert({
       dipendente_id: dipId,
@@ -28810,9 +29043,6 @@ async function caricaDocumento() {
       anno, mese,
       lordo, netto_busta: netto, contributi_dip: contributi, tfr_accantonato: tfr,
       caricato_da:   ME.id,
-      // Busta paga: entra in bozza, il dipendente la vede solo dopo l'invio
-      // esplicito (tasto Invia). Le altre categorie restano come prima.
-      ...(isBusta ? { inviato_dip: false } : {}),
     }));
   }
 
@@ -28823,7 +29053,7 @@ async function caricaDocumento() {
   }
   try { const _impF = _hexBuf(await _sha256Buf(new Uint8Array(await file.arrayBuffer()))); await sb.from('presenze_documenti').update({ file_sha256: _impF }).eq('url', path); } catch (e) { /* colonna non ancora presente: ci pensa il sigillo notturno */ }
 
-  if (isBusta && esistente) { const sel = $('cd-dip'); cedAvvisaDopoSostituzione(dipId, mese, anno, sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : ''); }
+  if (isBusta && esistente) { const sel = $('cd-dip'); cedAvvisaDopoSostituzione(dipId, mese, anno, sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '', tipoCed); }
   if (isBusta) {
     // Busta paga: nessuna notifica qui, resta in bozza — si invia da
     // inviaCedolinoDoc()/inviaCedoliniInAttesa() quando l'admin decide.
@@ -28859,6 +29089,7 @@ async function modificaCedolino(docId) {
   openSheetCaricaDoc();
   $('cd-dip').value = d.dipendente_id;
   $('cd-cat').value = 'busta_paga';
+  $('cd-tipo').value = cedTipo(d); _cdDocId = d.id;
   aggiornaMeseReq();
   $('cd-anno').value = d.anno || new Date().getFullYear();
   $('cd-mese').value = d.mese || '';
@@ -28915,7 +29146,7 @@ async function cedControlloPrimaInvio(docs) {
   const nomi = {}; try { const { data } = await sb.from('presenze_profili').select('id,nome,cognome'); (data || []).forEach(p => { nomi[p.id] = p.nome + (p.cognome ? ' ' + p.cognome : ''); }); } catch (e) {}
   for (const d of docs) {
     if (d.netto_busta == null || !d.mese || !d.anno) continue;
-    try { const st = await cedStatoPagamenti(d.dipendente_id, d.mese, d.anno), c = cedConfronto(st, d.netto_busta); if (c.tono !== 'ok' && c.esito !== 'nessun_pagamento') problemi.push('• ' + (nomi[d.dipendente_id] || '') + ' ' + MESI[d.mese] + ': ' + c.righe.slice(1).join(' ') + (c.liqRiga ? ' ' + c.liqRiga : '')); } catch (e) {}
+    try { const st = await cedStatoPagamenti(d.dipendente_id, d.mese, d.anno, cedTipo(d)), c = cedConfronto(st, d.netto_busta); if (c.tono !== 'ok' && c.esito !== 'nessun_pagamento') problemi.push('• ' + (nomi[d.dipendente_id] || '') + ' ' + MESI[d.mese] + cedSuf(d) + ': ' + c.righe.slice(1).join(' ') + (c.liqRiga ? ' ' + c.liqRiga : '')); } catch (e) {}
   }
   return problemi;
 }
@@ -29125,6 +29356,38 @@ function estraiCF(testo) {
   return m ? m[0] : null;
 }
 
+// Importi e periodo di un gruppo di pagine (una busta)
+const CED_RE_NETTO = /NETTO\s+(IN\s+BUSTA|A\s+PAGARE|DEL\s+MESE)|TOTALE\s+NETTO/i;
+let _cedRighe = []; // righe di ogni pagina del PDF aperto
+function cedLeggiGruppo(gr) {
+  const g = { righe: [].concat(...gr.pagine.map(p => _cedRighe[p])) };
+  const netto = trovaValoreEtichetta(g.righe, CED_RE_NETTO);
+  const lordo = trovaValoreEtichetta(g.righe, /TOTALE\s+COMPETENZE|TOTALE\s+LORDO|RETRIBUZIONE\s+LORDA/i);
+  // Campi extra "impara le buste paga" — best effort, l'admin li rivede
+  const contributiDip = trovaValoreEtichetta(g.righe, /CONTRIBUTO\s+IVS/i);
+  // FIX: "Quota anno" nel Libro Unico è il TFR CUMULATO dall'inizio
+  // dell'anno (o dall'assunzione), non la quota del singolo mese —
+  // usarlo così com'è gonfiava di molto il dato mensile (es. 472€ per
+  // un mese che matura davvero circa 18€). La quota mensile vera si
+  // ricava dalla "Retribuzione utile T.F.R." di quel cedolino, con la
+  // formula standard: retribuzione utile / 13,5. "Quota anno" resta
+  // come ripiego solo se non si trova la retribuzione utile.
+  // La quota TFR del mese NON è stampata nel cedolino: c'è solo
+  // "Quota anno", che è il CUMULATO da inizio anno (usarlo come dato
+  // mensile gonfiava di molto il valore, es. 472€ invece di ~17€).
+  // Si ricava quindi dalla "Retribuzione utile T.F.R." del mese con la
+  // formula di legge: base/13,5 meno lo 0,50% di contributo al Fondo
+  // di garanzia. Se la voce non c'è (es. Co.Co.Co, a cui il TFR non
+  // spetta) si lascia vuoto invece di ripiegare su un dato sbagliato.
+  const retribUtileTfr = trovaValoreEtichetta(g.righe, /RETRIBUZIONE\s+UTILE\s+T\.?\s*F\.?\s*R\.?/i);
+  const tfrAccantonato = retribUtileTfr != null ? (retribUtileTfr / 13.5 - retribUtileTfr * 0.005) : null;
+  // Mese/anno scritto nel PDF (es. "Luglio 2023"), per avvisare se non
+  // combacia con quello selezionato a mano nel form qui sopra.
+  const testoGruppo = g.righe.map(r => r.testo).join('\n');
+  const periodoRilevato = estraiPeriodoCedolino(testoGruppo);
+  // v96: il tipo lo sceglie l'admin. Il secondo cedolino della stessa persona parte senza tipo, così non si può sbagliare in silenzio
+  return { pagine: gr.pagine, dipId: gr.dipId, netto, lordo, contributiDip, tfrAccantonato, periodoRilevato, secondo: !!gr.secondo, tipo: gr.secondo ? '' : 'stipendio', descr: '' };
+}
 async function analizzaCedolini() {
   const file = $('ced-file').files[0];
   if (!file) { showMsg('ced-msg','Scegli il file PDF','err'); return; }
@@ -29186,12 +29449,19 @@ async function analizzaCedolini() {
       // riconosciuta), questa pagina si aggiunge allo stesso gruppo invece
       // di aprirne uno a parte: così un cedolino a 2 pagine non si spezza
       // più in "una riconosciuta + una da assegnare a mano".
+      const nettoPag = trovaValoreEtichetta(righePerPagina[idx], CED_RE_NETTO);
       if (!corrente || (corrente.chiave && chiaveGruppo && chiaveGruppo !== corrente.chiave)) {
-        corrente = { pagine:[idx], righe: righePerPagina[idx].slice(), chiave: chiaveGruppo, dipId: dipTrovato ? dipTrovato.id : '' };
+        corrente = { pagine:[idx], chiave: chiaveGruppo, dipId: dipTrovato ? dipTrovato.id : '', netto: nettoPag, ultNetto: nettoPag != null ? 0 : -1 };
+        gruppi.push(corrente);
+      } else if (nettoPag != null && corrente.netto != null && Math.abs(nettoPag - corrente.netto) > 0.005) {
+        // v96: questa pagina ha un SUO netto, diverso da quello già trovato nel gruppo: è un altro cedolino
+        // (es. stipendio + TFR). Le pagine senza netto che stanno in mezzo sono l'inizio di questo.
+        const mezzo = corrente.pagine.splice(corrente.ultNetto + 1), stessa = !!corrente.chiave && (!chiaveGruppo || chiaveGruppo === corrente.chiave);
+        corrente = { pagine: mezzo.concat(idx), chiave: chiaveGruppo || (stessa ? corrente.chiave : null), dipId: dipTrovato ? dipTrovato.id : stessa ? corrente.dipId : '', netto: nettoPag, ultNetto: mezzo.length, secondo: true };
         gruppi.push(corrente);
       } else {
         corrente.pagine.push(idx);
-        corrente.righe = corrente.righe.concat(righePerPagina[idx]);
+        if (nettoPag != null) { corrente.netto = nettoPag; corrente.ultNetto = corrente.pagine.length - 1; }
         if (!corrente.chiave && chiaveGruppo) corrente.chiave = chiaveGruppo;
         if (!corrente.dipId && dipTrovato) corrente.dipId = dipTrovato.id;
       }
@@ -29200,68 +29470,15 @@ async function analizzaCedolini() {
     // Estrae importi/periodo per ciascun gruppo, cercando l'etichetta e il
     // suo valore associato (stessa riga, o riga sottostante per le tabelle
     // a intestazione + valori)
-    _cedGruppi = gruppi.map(g => {
-      const netto = trovaValoreEtichetta(g.righe, /NETTO\s+(IN\s+BUSTA|A\s+PAGARE|DEL\s+MESE)|TOTALE\s+NETTO/i);
-      const lordo = trovaValoreEtichetta(g.righe, /TOTALE\s+COMPETENZE|TOTALE\s+LORDO|RETRIBUZIONE\s+LORDA/i);
-      // Campi extra "impara le buste paga" — best effort, l'admin li rivede
-      const contributiDip = trovaValoreEtichetta(g.righe, /CONTRIBUTO\s+IVS/i);
-      // FIX: "Quota anno" nel Libro Unico è il TFR CUMULATO dall'inizio
-      // dell'anno (o dall'assunzione), non la quota del singolo mese —
-      // usarlo così com'è gonfiava di molto il dato mensile (es. 472€ per
-      // un mese che matura davvero circa 18€). La quota mensile vera si
-      // ricava dalla "Retribuzione utile T.F.R." di quel cedolino, con la
-      // formula standard: retribuzione utile / 13,5. "Quota anno" resta
-      // come ripiego solo se non si trova la retribuzione utile.
-      // La quota TFR del mese NON è stampata nel cedolino: c'è solo
-      // "Quota anno", che è il CUMULATO da inizio anno (usarlo come dato
-      // mensile gonfiava di molto il valore, es. 472€ invece di ~17€).
-      // Si ricava quindi dalla "Retribuzione utile T.F.R." del mese con la
-      // formula di legge: base/13,5 meno lo 0,50% di contributo al Fondo
-      // di garanzia. Se la voce non c'è (es. Co.Co.Co, a cui il TFR non
-      // spetta) si lascia vuoto invece di ripiegare su un dato sbagliato.
-      const retribUtileTfr = trovaValoreEtichetta(g.righe, /RETRIBUZIONE\s+UTILE\s+T\.?\s*F\.?\s*R\.?/i);
-      const tfrAccantonato = retribUtileTfr != null ? (retribUtileTfr / 13.5 - retribUtileTfr * 0.005) : null;
-      // Mese/anno scritto nel PDF (es. "Luglio 2023"), per avvisare se non
-      // combacia con quello selezionato a mano nel form qui sopra.
-      const testoGruppo = g.righe.map(r => r.testo).join('\n');
-      const periodoRilevato = estraiPeriodoCedolino(testoGruppo);
-      return { pagine: g.pagine, dipId: g.dipId, netto, lordo, contributiDip, tfrAccantonato, periodoRilevato };
-    });
+    _cedRighe = righePerPagina;
+    _cedGruppi = gruppi.map(cedLeggiGruppo);
 
     // Controllo doppioni: se per un dipendente esiste già una busta
     // caricata nello stesso mese/anno, va segnalato chiaramente ed
     // evitato il caricamento automatico — altrimenti un secondo import
     // dello stesso PDF (o di un mese già caricato per sbaglio) crea
     // doppioni o sovrascrive senza che l'admin se ne accorga.
-    const meseSelezionato = parseInt($('ced-mese').value) || null;
-    const annoSelezionato = parseInt($('ced-anno').value) || null;
-    const conDipId = _cedGruppi.filter(g => g.dipId);
-    if (conDipId.length) {
-      const chiavi = conDipId.map(g => ({
-        dipId: g.dipId,
-        mese: (g.periodoRilevato && g.periodoRilevato.mese) || meseSelezionato,
-        anno: (g.periodoRilevato && g.periodoRilevato.anno) || annoSelezionato,
-      })).filter(c => c.mese && c.anno);
-      if (chiavi.length) {
-        const dipIds = [...new Set(chiavi.map(c=>c.dipId))];
-        const { data: esistenti } = await sb.from('presenze_documenti')
-          .select('dipendente_id,mese,anno')
-          .eq('categoria','busta_paga').in('dipendente_id', dipIds);
-        const setEsistenti = new Set((esistenti||[]).map(e => e.dipendente_id+'_'+e.mese+'_'+e.anno));
-        _cedGruppi.forEach(g => {
-          if (!g.dipId) return;
-          const mese = (g.periodoRilevato && g.periodoRilevato.mese) || meseSelezionato;
-          const anno = (g.periodoRilevato && g.periodoRilevato.anno) || annoSelezionato;
-          g.periodoControllato = { mese, anno };
-          g.giaEsistente = !!(mese && anno && setEsistenti.has(g.dipId+'_'+mese+'_'+anno));
-        });
-        // Cedolino di controllo → definitivo: confronto importi e pagamenti già fatti
-        for (const g of _cedGruppi) {
-          if (!g.giaEsistente) { g.prec = null; continue; }
-          try { g.prec = await cedStatoPagamenti(g.dipId, g.periodoControllato.mese, g.periodoControllato.anno); } catch (e) { g.prec = null; }
-        }
-      }
-    }
+    await cedRicontrolla(_cedGruppi);
 
     renderReviewCedolini();
   } catch(e) {
@@ -29270,6 +29487,40 @@ async function analizzaCedolini() {
   }
   btn.disabled = false; btn.textContent = 'Analizza PDF';
 }
+
+// Cosa c'è già nel mese per queste buste (il mese scritto nel PDF, oppure quello indicato)
+async function cedRicontrolla(gruppi, meseFisso, annoFisso) {
+  const meseSel = parseInt($('ced-mese').value) || null, annoSel = parseInt($('ced-anno').value) || null;
+  const ids = [...new Set(gruppi.map(g => g.dipId).filter(Boolean))];
+  let doc = [];
+  if (ids.length) {
+    doc = await _ricTutte(() => sb.from('presenze_documenti').select('id,dipendente_id,mese,anno,netto_busta,tipo_cedolino,inviato_dip').eq('categoria', 'busta_paga').in('dipendente_id', ids).order('id'));
+  }
+  for (const g of gruppi) {
+    const mese = meseFisso || (g.periodoRilevato && g.periodoRilevato.mese) || meseSel, anno = annoFisso || (g.periodoRilevato && g.periodoRilevato.anno) || annoSel;
+    g.periodoControllato = { mese, anno };
+    g.nelMese = g.dipId && mese && anno ? doc.filter(d => d.dipendente_id === g.dipId && d.mese === mese && d.anno === anno) : [];
+    // senza tipo scelto basta che ci sia già qualcosa; con il tipo, conta quella dello stesso tipo
+    g.giaEsistente = g.nelMese.some(d => cedTipo(d) === (g.tipo || 'stipendio'));
+    g.prec = null; g.sostDoc = null;
+    // Cedolino di controllo → definitivo: confronto importi e pagamenti già fatti
+    if (g.giaEsistente && g.tipo) { try { g.prec = await cedStatoPagamenti(g.dipId, mese, anno, g.tipo); } catch (e) { g.prec = null; } }
+  }
+}
+async function cedCambiaRiga(i, campi) {
+  const g = _cedGruppi[i]; if (!g) return;
+  Object.assign(g, campi);
+  try { await cedRicontrolla([g]); } catch (e) { showMsg('ced-review-msg', 'Non riesco a controllare i cedolini già caricati: ' + e.message, 'err'); }
+  renderReviewCedolini();
+}
+// Divisione sbagliata: le pagine tornano nella busta di prima e gli importi si rileggono
+async function cedUnisci(i) {
+  const g = _cedGruppi[i], p = _cedGruppi[i - 1]; if (!g || !p || !g.secondo) return;
+  _cedGruppi.splice(i - 1, 2, Object.assign(cedLeggiGruppo({ pagine: p.pagine.concat(g.pagine), dipId: p.dipId, secondo: p.secondo }), { tipo: p.tipo, descr: p.descr }));
+  await cedCambiaRiga(i - 1, {});
+}
+// Due righe della lista che finirebbero sulla stessa busta (stessa persona, stesso tipo)
+const cedDoppiInLista = gruppi => { const visti = new Set(); return gruppi.filter(g => { const k = g.dipId + '|' + g.tipo; if (visti.has(k)) return true; visti.add(k); return false; }); };
 
 const _cedPreviewIdx = {}; // pagina correntemente mostrata (indice dentro g.pagine) per ogni gruppo i
 
@@ -29375,7 +29626,16 @@ function renderReviewCedolini() {
     const avvisoDoppione = g.giaEsistente && g.prec && g.prec.doc
       ? '<div id="ced-cmp-'+i+'">'+cedConfrontoHtml(g.prec, { netto: g.netto, lordo: g.lordo })+'</div>'
       : g.giaEsistente
-      ? '<div style="font-size:11px;color:var(--yellow);font-weight:700;background:rgba(230,162,0,.1);border-radius:6px;padding:6px 8px;margin-bottom:8px">⚠️ Busta già presente per questo dipendente in <b>'+(g.periodoControllato?MESI[g.periodoControllato.mese]+' '+g.periodoControllato.anno:'questo periodo')+'</b> — caricandola ora la sostituirai</div>'
+      ? '<div style="font-size:11px;color:var(--yellow);font-weight:700;background:rgba(230,162,0,.1);border-radius:6px;padding:6px 8px;margin-bottom:8px">⚠️ Busta già presente per questo dipendente in <b>'+(g.periodoControllato?MESI[g.periodoControllato.mese]+' '+g.periodoControllato.anno:'questo periodo')+'</b> — puoi sostituirla o aggiungere questa come secondo cedolino</div>'
+      : '';
+    // v96: il tipo si vede solo quando serve (due cedolini della stessa persona, o già uno nel mese)
+    const altraSua = !!g.dipId && _cedGruppi.some(x => x !== g && x.dipId === g.dipId);
+    const scegli = g.secondo || altraSua || g.mostraTipo || g.tipo !== 'stipendio';
+    const tipoHtml = scegli
+      ? (g.secondo ? '<div class="st-avviso giallo" style="margin-bottom:8px">Queste pagine hanno un netto diverso dalle precedenti: sembra un secondo cedolino. Dimmi che cedolino è.' + (i > 0 ? ' <a href="javascript:void(0)" style="color:var(--accent);font-weight:700" onclick="cedUnisci('+i+')">No, è lo stesso di sopra: unisci</a>' : '') + '</div>' : '')
+        + '<div class="field-lbl" style="margin-top:0">Che cedolino è?</div><select class="field-inp" id="ced-tipo-'+i+'" onchange="cedCambiaRiga('+i+',{tipo:this.value})"><option value="">— scegli —</option>'
+        + Object.keys(CED_TIPI).map(t => '<option value="'+t+'"'+(g.tipo === t ? ' selected' : '')+'>'+esc(CED_TIPI[t])+'</option>').join('') + '</select>'
+        + (g.tipo === 'altro' ? '<div class="field-lbl" style="margin-top:0">Cosa contiene</div><input class="field-inp" id="ced-descr-'+i+'" placeholder="es. Conguaglio" value="'+esc(g.descr || '')+'" onchange="_cedGruppi['+i+'].descr=this.value.trim()">' : '')
       : '';
     return '<div class="card" style="margin-bottom:8px;padding:12px">'
       + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'
@@ -29385,7 +29645,8 @@ function renderReviewCedolini() {
       + avvisoPeriodo
       + avvisoDoppione
       + '<div class="field-lbl" style="margin-top:0">Dipendente</div>'
-      + '<select class="field-inp" id="ced-dip-'+i+'" onchange="_cedGruppi['+i+'].dipId=this.value">'+opzDip.replace('value="'+g.dipId+'"','value="'+g.dipId+'" selected')+'</select>'
+      + '<select class="field-inp" id="ced-dip-'+i+'" onchange="cedCambiaRiga('+i+',{dipId:this.value})">'+opzDip.replace('value="'+g.dipId+'"','value="'+g.dipId+'" selected')+'</select>'
+      + tipoHtml
       + '<button class="btn-sm" style="width:100%;margin-bottom:10px;white-space:normal;line-height:1.4;padding:10px" onclick="mostraAnteprimaCedolino('+i+')">👁 Vedi la'+(g.pagine.length>1?' '+g.pagine.length+' pagine vere':' pagina vera')+' — controlla che sia il dipendente giusto</button>'
       + '<div id="ced-preview-'+i+'" style="display:none;margin-bottom:10px;border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:400px"></div>'
       + '<div style="display:flex;gap:8px">'
@@ -29398,8 +29659,9 @@ function renderReviewCedolini() {
       + '</div>'
       + (g.netto==null ? '<div style="font-size:11px;color:var(--yellow)">Netto non riconosciuto automaticamente — inseriscilo a mano</div>' : '')
       + (g.giaEsistente
-          ? '<button class="btn-sm" id="ced-btn-singolo-'+i+'" style="width:100%;margin-top:10px;background:var(--yellow);color:#fff" onclick="confermaCedolinoSingolo('+i+')">⚠️ Già presente — sostituiscila con questa (definitiva)</button>'
+          ? '<button class="btn-sm" id="ced-btn-singolo-'+i+'" style="width:100%;margin-top:10px;background:var(--yellow);color:#fff" onclick="confermaCedolinoSingolo('+i+')">⚠️ Già presente — sostituisci o aggiungi…</button>'
           : '<button class="btn-sm primary" id="ced-btn-singolo-'+i+'" style="width:100%;margin-top:10px" onclick="confermaCedolinoSingolo('+i+')">✓ Carica questa busta</button>')
+      + (scegli ? '' : '<a href="javascript:void(0)" style="display:block;text-align:center;font-size:12px;color:var(--accent);margin-top:10px" onclick="cedCambiaRiga('+i+',{mostraTipo:true})">Non è lo stipendio del mese? Scegli che cedolino è</a>')
       + '</div>';
   }).join('');
 }
@@ -29422,14 +29684,18 @@ function renderReviewCedolini() {
 const _cedR2 = v => Math.round((parseFloat(v) || 0) * 100) / 100;
 const _cedE = v => '€ ' + _cedR2(v).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const _cedMM = m => String(m).padStart(2, '0');
-async function cedStatoPagamenti(dipId, mese, anno) {
-  const [{ data: bon }, { data: port }, { data: note }, { data: liq }, { data: doc }] = await Promise.all([
+// v96: `tipo` = quale busta del mese (senza: lo stipendio, o l'unica che c'è). I bonifici si confrontano
+// sempre con il TOTALE del mese: netto della busta + netti delle altre (altriNetto).
+async function cedStatoPagamenti(dipId, mese, anno, tipo) {
+  const [{ data: bon }, { data: port }, { data: note }, { data: liq }, { data: docs }] = await Promise.all([
     sb.from('presenze_bonifici_stipendio').select('importo,fonte_copertura').eq('dipendente_id', dipId).eq('mese_riferimento', mese).eq('anno_riferimento', anno).eq('causale', 'stipendio'),
     sb.from('presenze_portafoglio_movimenti').select('importo').eq('dipendente_id', dipId).eq('causale', 'eccedenza_bonifico_' + _cedMM(mese) + '_' + anno),
     sb.from('presenze_riconciliazione_note').select('importo,note').eq('dipendente_id', dipId),
     sb.from('presenze_liquidazioni').select('bonifico,contanti,importo_netto').eq('dipendente_id', dipId).eq('mese', mese).eq('anno', anno).maybeSingle(),
-    sb.from('presenze_documenti').select('id,netto_busta,lordo,inviato_dip,inviato_il,creato_il,versioni,nome_file').eq('dipendente_id', dipId).eq('categoria', 'busta_paga').eq('mese', mese).eq('anno', anno).limit(1).maybeSingle(),
+    sb.from('presenze_documenti').select('id,netto_busta,lordo,inviato_dip,inviato_il,creato_il,versioni,nome_file,tipo_cedolino').eq('dipendente_id', dipId).eq('categoria', 'busta_paga').eq('mese', mese).eq('anno', anno),
   ]);
+  const buste = cedBuste(cedDelMese(docs)), doc = tipo ? buste.find(b => cedTipo(b) === tipo) : buste[0]; // cedDelMese mette lo stipendio per primo
+  const altre = buste.filter(b => b !== doc), altriNetto = _cedR2(altre.reduce((s, b) => s + (parseFloat(b.netto_busta) || 0), 0));
   let saldaCed = 0;
   if (doc) { const { data: acc } = await sb.from('presenze_acconti').select('importo').eq('documento_id', doc.id); saldaCed = _cedR2((acc || []).reduce((s, a) => s + (parseFloat(a.importo) || 0), 0)); }
   const reali = (bon || []).filter(b => b.fonte_copertura !== 'portafoglio');
@@ -29438,20 +29704,23 @@ async function cedStatoPagamenti(dipId, mese, anno) {
   const eccPort = _cedR2((port || []).reduce((s, p) => s + (parseFloat(p.importo) || 0), 0));
   const pref = 'Eccedenza bonifico ' + _cedMM(mese) + '/' + anno;
   const eccNote = _cedR2((note || []).filter(n => String(n.note || '').indexOf(pref) === 0).reduce((s, n) => s + (parseFloat(n.importo) || 0), 0));
-  return { dipId, mese, anno, doc: doc || null, nBonifici: reali.length, pagatoBanca, coperturaPort, pagato: _cedR2(pagatoBanca + coperturaPort), eccPort, eccNote, eccedenza: _cedR2(eccPort + eccNote), liq: liq || null, saldaCed };
+  return { dipId, mese, anno, doc: doc || null, tipo: tipo || cedTipo(doc), altre, altriNetto, nBonifici: reali.length, pagatoBanca, coperturaPort, pagato: _cedR2(pagatoBanca + coperturaPort), eccPort, eccNote, eccedenza: _cedR2(eccPort + eccNote), liq: liq || null, saldaCed };
 }
 // Confronto puro (nessuna lettura): cosa succede ai pagamenti se il netto del cedolino è `netto`
 function cedConfronto(st, netto) {
   netto = _cedR2(netto);
   const out = { scarto: 0, esito: 'nessun_pagamento', tono: 'nd', righe: [], liqRiga: '' };
-  if (st.liq && st.liq.bonifico != null) {
+  const altri = st.altre && st.altre.length ? st.altriNetto : 0; // v96: le altre buste dello stesso mese
+  if (st.liq && st.liq.bonifico != null && (!st.tipo || st.tipo === 'stipendio')) {
     const bonAtteso = _cedR2(netto - st.saldaCed), bonLiq = _cedR2(st.liq.bonifico), d = _cedR2(bonAtteso - bonLiq);
     if (Math.abs(d) > 0.01) out.liqRiga = 'Nella liquidazione di questo mese hai segnato bonifico ' + _cedE(bonLiq) + ' e contanti ' + _cedE(st.liq.contanti || 0) + ': con questo cedolino la parte in bonifico è ' + _cedE(bonAtteso) + ', quindi i contanti dovrebbero essere ' + _cedE(_cedR2((parseFloat(st.liq.contanti) || 0) - d)) + ' (' + (d > 0 ? '−' : '+') + _cedE(Math.abs(d)) + ').';
   }
   if (!st.pagato && !st.eccedenza) { out.righe.push('Per questo mese non c\'è ancora nessun bonifico collegato: nessuna conseguenza sui pagamenti.'); if (out.liqRiga) { out.tono = 'warn'; out.esito = 'liquidazione'; } return out; }
+  const nettoBusta = netto; netto = _cedR2(netto + altri);
+  if (altri) out.righe.push('Nel mese ci sono ' + (st.altre.length + 1) + ' cedolini: ' + _cedE(nettoBusta) + ' + ' + st.altre.map(b => _cedE(b.netto_busta) + ' (' + cedTipoLbl(b) + ')').join(' + ') + ' = ' + _cedE(netto) + '.');
   const scarto = out.scarto = _cedR2(st.pagato - st.eccedenza - netto);
   const pagTxt = 'Bonifici collegati ' + _cedE(st.pagatoBanca) + (st.coperturaPort ? ' + portafoglio ' + _cedE(st.coperturaPort) : '') + (st.eccedenza ? ' − eccedenza già registrata ' + _cedE(st.eccedenza) : '');
-  out.righe.push(pagTxt + ' → ' + _cedE(_cedR2(st.pagato - st.eccedenza)) + ' per lo stipendio.');
+  out.righe.push(pagTxt + ' → ' + _cedE(_cedR2(st.pagato - st.eccedenza)) + (altri ? ' per i cedolini del mese.' : ' per lo stipendio.'));
   if (Math.abs(scarto) <= 0.01) { out.esito = 'ok'; out.tono = 'ok'; out.righe.push('✓ Torna al centesimo con il netto di ' + _cedE(netto) + '.'); }
   else if (scarto < 0) {
     const daTogliere = Math.min(st.eccedenza, -scarto);
@@ -29480,18 +29749,20 @@ function cedConfrontoHtml(st, nuovo) {
 // Testo semplice per le conferme
 function cedConfrontoTesto(st, nuovo, nome) {
   const d = st.doc, c = cedConfronto(st, nuovo.netto);
-  return nome + ' — ' + MESI[st.mese] + ' ' + st.anno + '\nGià caricata (' + (d && d.inviato_dip ? 'già inviata' : 'di controllo, non inviata') + '): netto ' + (d && d.netto_busta != null ? _cedE(d.netto_busta) : '—') + '\nNuova: netto ' + (nuovo.netto != null ? _cedE(nuovo.netto) : '—') + '\n' + c.righe.join('\n') + (c.liqRiga ? '\n' + c.liqRiga : '');
+  return nome + ' — ' + MESI[st.mese] + ' ' + st.anno + cedSuf(d) + '\nGià caricata (' + (d && d.inviato_dip ? 'già inviata' : 'di controllo, non inviata') + '): netto ' + (d && d.netto_busta != null ? _cedE(d.netto_busta) : '—') + '\nNuova: netto ' + (nuovo.netto != null ? _cedE(nuovo.netto) : '—') + '\n' + c.righe.join('\n') + (c.liqRiga ? '\n' + c.liqRiga : '');
 }
-// La versione che viene sostituita resta registrata (importi e date, non il PDF)
+// La versione che viene sostituita resta registrata (importi, date e PDF)
 function cedVersioniDopo(vecchio) {
   if (!vecchio) return [];
-  const v = { netto: vecchio.netto_busta != null ? _cedR2(vecchio.netto_busta) : null, lordo: vecchio.lordo != null ? _cedR2(vecchio.lordo) : null, contributi_dip: vecchio.contributi_dip ?? null, tfr_accantonato: vecchio.tfr_accantonato ?? null, nome_file: vecchio.nome_file || null, inviato_il: vecchio.inviato_dip ? (vecchio.inviato_il || null) : null, sostituito_il: new Date().toISOString(), da: ME ? ME.id : null };
+  const v = { netto: vecchio.netto_busta != null ? _cedR2(vecchio.netto_busta) : null, lordo: vecchio.lordo != null ? _cedR2(vecchio.lordo) : null, contributi_dip: vecchio.contributi_dip ?? null, tfr_accantonato: vecchio.tfr_accantonato ?? null, nome_file: vecchio.nome_file || null, inviato_il: vecchio.inviato_dip ? (vecchio.inviato_il || null) : null, sostituito_il: new Date().toISOString(), da: ME ? ME.id : null,
+    // v96: quanto serve per tornare indietro (il PDF di una bozza non è leggibile dal dipendente: presenze_file_mio)
+    url: vecchio.url || null, descrizione: vecchio.descrizione || null, tipo_cedolino: cedTipo(vecchio), file_sha256: vecchio.file_sha256 || null, letto_il: vecchio.letto_il || null, bozza: vecchio.inviato_dip === false };
   return [v].concat(Array.isArray(vecchio.versioni) ? vecchio.versioni : []).slice(0, 10);
 }
 // Dopo una sostituzione: se i pagamenti non tornano lo dico subito, con l'azione per sistemare
-async function cedAvvisaDopoSostituzione(dipId, mese, anno, nome) {
+async function cedAvvisaDopoSostituzione(dipId, mese, anno, nome, tipo) {
   try {
-    const st = await cedStatoPagamenti(dipId, mese, anno); if (!st.doc || st.doc.netto_busta == null) return;
+    const st = await cedStatoPagamenti(dipId, mese, anno, tipo); if (!st.doc || st.doc.netto_busta == null) return;
     const c = cedConfronto(st, st.doc.netto_busta);
     if (c.tono === 'ok' || c.esito === 'nessun_pagamento') return;
     toast('⚠️ ' + (nome || 'Cedolino') + ' ' + MESI[mese] + ': i pagamenti non tornano più con la busta definitiva', { azione: 'Sistema', onAzione: () => cedSistema(dipId, mese, anno) });
@@ -29511,7 +29782,7 @@ async function cedSistema(dipId, mese, anno) {
   if (c.esito === 'manca' || c.esito === 'eccedenza_alta_manca') az += '<div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin-bottom:8px">Per la parte che manca: fai il bonifico e collegalo da Contabilità → Riconciliazione, oppure coprila dal portafoglio del dipendente.</div>';
   const corpo = '<div style="font-size:13px;line-height:1.55">'
     + '<div style="font-weight:700;font-size:15px;margin-bottom:6px">' + esc(nome) + ' · ' + MESI[mese] + ' ' + anno + '</div>'
-    + '<div>Netto del cedolino: <b>' + _cedE(netto) + '</b>' + (ult && ult.netto != null && Math.abs(ult.netto - netto) > 0.01 ? ' <span style="color:var(--muted)">(prima era ' + _cedE(ult.netto) + ', sostituito il ' + new Date(ult.sostituito_il).toLocaleDateString('it-IT') + ')</span>' : '') + '</div>'
+    + '<div>Netto del cedolino' + (st.altre.length ? ' «' + esc(cedTipoLbl(st.doc)) + '»' : '') + ': <b>' + _cedE(netto) + '</b>' + (ult && ult.netto != null && Math.abs(ult.netto - netto) > 0.01 ? ' <span style="color:var(--muted)">(prima era ' + _cedE(ult.netto) + ', sostituito il ' + new Date(ult.sostituito_il).toLocaleDateString('it-IT') + ')</span>' : '') + '</div>'
     + c.righe.map(r => '<div>' + esc(r) + '</div>').join('') + (c.liqRiga ? '<div style="margin-top:6px;color:var(--yellow)">' + esc(c.liqRiga) + ' La liquidazione non la cambio da solo: correggila tu da Stipendi se serve.</div>' : '')
     + '</div><div style="margin-top:14px">' + (az || (c.tono === 'ok' ? '<div style="color:var(--green);font-weight:700">✓ Non c\'è niente da sistemare.</div>' : '')) + '</div>';
   let sh = $('sh-cedSistema');
@@ -29551,54 +29822,22 @@ async function caricaUnGruppoCedolino(g, mese, anno, srcDoc) {
   copiate.forEach(p => nuovoDoc.addPage(p));
   const bytes = await nuovoDoc.save();
   const blob = new Blob([bytes], { type:'application/pdf' });
-  const nomeFile = 'busta_paga_'+mese+'_'+anno+'.pdf';
+  const tipo = g.tipo || 'stipendio';
+  const nomeFile = (tipo === 'stipendio' ? 'busta_paga' : tipo === 'fine_rapporto' ? 'fine_rapporto' : 'cedolino')+'_'+mese+'_'+anno+'.pdf';
   const path = 'documenti/'+g.dipId+'/'+Date.now()+'_'+nomeFile;
 
   const { error: upErr } = await sb.storage.from('presenze-allegati').upload(path, blob);
   if (upErr) throw upErr;
 
-  // Anti-duplicati: se esiste già una busta per questo dipendente/
-  // mese/anno (es. ricaricamento del PDF corretto), AGGIORNA quella
-  // riga invece di crearne una seconda — un doppione romperebbe la
-  // riconciliazione in Liquida e confonderebbe il dipendente. La
-  // rilettura riparte da zero (letto_il azzerato) perché il
-  // contenuto è cambiato.
-  const { data: esistente } = await sb.from('presenze_documenti')
-    .select('id,url,netto_busta,lordo,contributi_dip,tfr_accantonato,nome_file,inviato_dip,inviato_il,letto_il,versioni').eq('dipendente_id', g.dipId).eq('categoria','busta_paga')
-    .eq('mese', mese).eq('anno', anno).limit(1).maybeSingle();
-
-  let insErr = null;
-  if (esistente) {
-    const { error } = await sb.from('presenze_documenti').update({
-      nome_file: nomeFile, url: path, versioni: cedVersioniDopo(esistente),
-      lordo: g.lordo, netto_busta: g.netto,
-      contributi_dip: g.contributiDip, tfr_accantonato: g.tfrAccantonato,
-      letto_dip: false, letto_il: null,
-      // Ricaricare il file (anche se già inviato) riporta la busta in bozza:
-      // il contenuto è cambiato, va inviata di nuovo consapevolmente.
-      inviato_dip: false, inviato_il: null,
-    }).eq('id', esistente.id);
-    insErr = error;
-    // Il file vecchio si cancella solo se era una bozza mai inviata né letta:
-    // una busta già consegnata resta in archivio (prova di cosa ha ricevuto).
-    if (!error && esistente.url && esistente.url !== path && !esistente.letto_il && esistente.inviato_dip === false) {
-      await sb.storage.from('presenze-allegati').remove([esistente.url]).catch(()=>{});
-    }
-  } else {
-    const { error } = await sb.from('presenze_documenti').insert({
-      dipendente_id: g.dipId, categoria: 'busta_paga', nome_file: nomeFile,
-      descrizione: 'Busta paga '+MESI[mese]+' '+anno, url: path, anno, mese,
-      lordo: g.lordo, netto_busta: g.netto,
-      contributi_dip: g.contributiDip, tfr_accantonato: g.tfrAccantonato,
-      caricato_da: ME.id,
-      // Bozza: entra subito in reportistica/Liquida, ma il dipendente non la
-      // vede finché l'admin non preme "Invia" (vedi inviaCedolinoDoc).
-      inviato_dip: false,
-    });
-    insErr = error;
-  }
-  if (insErr) throw insErr;
-  if (esistente) { const d = (_cedDipendenti || []).find(x => x.id === g.dipId); cedAvvisaDopoSostituzione(g.dipId, mese, anno, d ? d.nome + (d.cognome ? ' ' + d.cognome : '') : ''); }
+  // g.sostDoc = il cedolino che l'admin ha scelto di sostituire. Senza, si aggiunge soltanto:
+  // se nel frattempo ne è comparso uno dello stesso tipo, si ferma e il file appena caricato si toglie.
+  const campi = { nome_file: nomeFile, url: path, lordo: g.lordo, netto_busta: g.netto, contributi_dip: g.contributiDip, tfr_accantonato: g.tfrAccantonato };
+  if (!g.sostDoc) campi.descrizione = tipo === 'stipendio' ? 'Busta paga '+MESI[mese]+' '+anno : tipo === 'altro' ? g.descr : CED_TIPI[tipo]+' '+MESI[mese]+' '+anno;
+  else if (tipo === 'altro' && g.descr) campi.descrizione = g.descr;
+  let ris;
+  try { ris = await cedScriviBusta({ dipId: g.dipId, mese, anno, tipo, sostDoc: g.sostDoc, campi }); }
+  catch (e) { await sb.storage.from('presenze-allegati').remove([path]).catch(()=>{}); throw e; }
+  if (ris.prima) { const d = (_cedDipendenti || []).find(x => x.id === g.dipId); cedAvvisaDopoSostituzione(g.dipId, mese, anno, d ? d.nome + (d.cognome ? ' ' + d.cognome : '') : '', tipo); }
   // NIENTE notifica qui: il caricamento crea solo la bozza. L'invio vero e
   // proprio (e la relativa notifica Telegram) avviene da inviaCedolinoDoc()
   // o inviaCedoliniInAttesa(), quando l'admin decide di inviare.
@@ -29606,6 +29845,7 @@ async function caricaUnGruppoCedolino(g, mese, anno, srcDoc) {
 
 // Carica UNA SOLA busta paga dalla schermata di revisione (bottone per riga),
 // senza dover assegnare tutte le altre righe prima di confermare.
+let _cedInCorso = false;
 async function confermaCedolinoSingolo(i) {
   const g = _cedGruppi[i];
   if (!g) return;
@@ -29613,6 +29853,9 @@ async function confermaCedolinoSingolo(i) {
   const anno = parseInt($('ced-anno').value);
   if (!mese || !anno) { showMsg('ced-review-msg','Seleziona mese e anno','err'); return; }
   if (!g.dipId) { showMsg('ced-review-msg','Assegna prima il dipendente a questa busta','err'); return; }
+  if (!g.tipo) { showMsg('ced-review-msg','Scegli prima che cedolino è (stipendio, fine rapporto…)','err'); return; }
+  if (g.tipo === 'altro' && !g.descr) { showMsg('ced-review-msg','Scrivi cosa contiene questo cedolino (es. Conguaglio)','err'); return; }
+  if (_cedInCorso) return; // doppio tocco
   if (!window.PDFLib) { showMsg('ced-review-msg','Libreria PDF non caricata — ricarica la pagina e riprova','err'); return; }
 
   if (g.periodoRilevato && (g.periodoRilevato.mese !== mese || g.periodoRilevato.anno !== anno)) {
@@ -29624,17 +29867,19 @@ async function confermaCedolinoSingolo(i) {
     if (!continua) return;
   }
 
-  if (g.giaEsistente) {
-    const d = _cedDipendenti.find(x => x.id === g.dipId);
-    const nome = d ? d.nome+(d.cognome?' '+d.cognome:'') : '(dipendente)';
-    const periodo = g.periodoControllato ? MESI[g.periodoControllato.mese]+' '+g.periodoControllato.anno : 'questo periodo';
-    const continua = confirm(
-      '⚠️ '+nome+' ha già una busta paga caricata per '+periodo+'.\n\n'
-      + (g.prec && g.prec.doc ? cedConfrontoTesto(g.prec, { netto: g.netto, lordo: g.lordo }, nome)+'\n\n' : '')
-      + 'Caricando questa la sostituirai: gli importi di quella vecchia restano registrati nello storico del cedolino, il PDF vecchio viene eliminato. Vuoi procedere?'
-    );
-    if (!continua) return;
-  }
+  // v96: si guarda il mese in cui la busta finirà davvero, un attimo prima di scrivere
+  g.sostDoc = null;
+  _cedInCorso = true;
+  try {
+    await cedRicontrolla([g], mese, anno);
+    if (g.giaEsistente) {
+      const d = _cedDipendenti.find(x => x.id === g.dipId);
+      const sc = await cedChiedi({ nome: d ? d.nome+(d.cognome?' '+d.cognome:'') : 'Dipendente', mese, anno, esistenti: g.nelMese, tipo: g.tipo, st: g.prec, nuovo: { netto: g.netto, lordo: g.lordo } });
+      if (!sc) { _cedInCorso = false; return; }
+      if (sc.azione === 'sostituisci') g.sostDoc = g.nelMese.find(x => cedTipo(x) === g.tipo).id;
+      else { g.tipo = sc.tipo; if (sc.descr) g.descr = sc.descr; }
+    }
+  } catch (e) { _cedInCorso = false; showMsg('ced-review-msg', 'Non riesco a controllare i cedolini già caricati: ' + e.message, 'err'); return; }
 
   const btn = $('ced-btn-singolo-'+i);
   if (btn) { btn.disabled = true; btn.textContent = 'Caricamento…'; }
@@ -29645,8 +29890,9 @@ async function confermaCedolinoSingolo(i) {
     await caricaUnGruppoCedolino(g, mese, anno, srcDoc);
     toast('✓ Busta caricata');
     await caricaDocumentiAdmin();
-    _cedGruppi.splice(i, 1);
+    _cedGruppi = _cedGruppi.filter(x => x !== g);
     if (_cedGruppi.length) {
+      await cedRicontrolla(_cedGruppi.filter(x => x.dipId === g.dipId));
       renderReviewCedolini();
     } else {
       closeSheet('sh-caricaCedolini');
@@ -29656,6 +29902,7 @@ async function confermaCedolinoSingolo(i) {
     showMsg('ced-review-msg', 'Errore: '+e.message, 'err');
     if (btn) { btn.disabled = false; btn.textContent = '✓ Carica questa busta'; }
   }
+  _cedInCorso = false;
 }
 
 async function confermaCedolini() {
@@ -29666,6 +29913,16 @@ async function confermaCedolini() {
   if (!tutteAssegnate.length) { showMsg('ced-review-msg','Assegna almeno un dipendente (le altre buste restano qui, puoi caricarle dopo)','err'); return; }
   if (!window.PDFLib) { showMsg('ced-review-msg','Libreria PDF non caricata — ricarica la pagina e riprova','err'); return; }
 
+  const senzaTipo = tutteAssegnate.filter(g => !g.tipo || (g.tipo === 'altro' && !g.descr));
+  if (senzaTipo.length) { showMsg('ced-review-msg', 'Per '+(senzaTipo.length === 1 ? 'una busta' : senzaTipo.length+' buste')+' manca la risposta a «Che cedolino è?»', 'err'); return; }
+  const stessi = cedDoppiInLista(tutteAssegnate);
+  if (stessi.length) { const d = _cedDipendenti.find(x => x.id === stessi[0].dipId); showMsg('ced-review-msg', 'Ci sono due cedolini «'+CED_TIPI[stessi[0].tipo]+'» per '+(d ? d.nome+(d.cognome?' '+d.cognome:'') : 'la stessa persona')+': cambia il tipo di uno dei due', 'err'); return; }
+  if (_cedInCorso) return; // doppio tocco
+  _cedInCorso = true;
+  try { await cedRicontrolla(tutteAssegnate, mese, anno); }
+  catch (e) { _cedInCorso = false; showMsg('ced-review-msg', 'Non riesco a controllare i cedolini già caricati: ' + e.message, 'err'); return; }
+  _cedInCorso = false;
+
   // I doppioni (busta già presente per quel dipendente/periodo) restano
   // fuori dal caricamento massivo: vanno confermati uno per uno con il
   // tasto "sostituisci comunque" sulla singola riga, per essere sicuri
@@ -29673,7 +29930,7 @@ async function confermaCedolini() {
   const daCaricare = tutteAssegnate.filter(g => !g.giaEsistente);
   const doppioni = tutteAssegnate.filter(g => g.giaEsistente);
   if (!daCaricare.length) {
-    showMsg('ced-review-msg','Tutte le buste assegnate risultano già presenti — usa "sostituisci comunque" sulla singola riga se vuoi sovrascriverle','err');
+    showMsg('ced-review-msg','Tutte le buste assegnate risultano già presenti — usa «sostituisci o aggiungi» sulla singola riga','err');
     return;
   }
 
@@ -29697,6 +29954,7 @@ async function confermaCedolini() {
   }
 
   const btn = $('ced-btn-conferma');
+  _cedInCorso = true;
   btn.disabled = true; btn.textContent = 'Caricamento in corso…';
   hideMsg('ced-review-msg');
 
@@ -29732,6 +29990,7 @@ async function confermaCedolini() {
     console.error('confermaCedolini:', e);
     showMsg('ced-review-msg', 'Errore: '+e.message, 'err');
   }
+  _cedInCorso = false;
   btn.disabled = false; btn.textContent = '\u2713 Carica assegnate';
 }
 
@@ -30175,7 +30434,7 @@ async function openLiquidazione(dipId, nome, mese, anno, giorni, paga, acconti, 
   let giaVersatoCedolino = 0; // quanto già versato in bonifico specificamente per QUESTO cedolino (via "Salda cedolino")
   try {
     const { data: bd } = await sb.from('presenze_documenti')
-      .select('id,netto_busta,lordo').eq('dipendente_id',dipId).eq('categoria','busta_paga')
+      .select('id,netto_busta,lordo').eq('dipendente_id',dipId).eq('categoria','busta_paga').eq('tipo_cedolino','stipendio')
       .eq('mese',mese).eq('anno',anno).limit(1).maybeSingle();
     bustaDoc = bd || null;
     if (bustaDoc) {
@@ -31202,7 +31461,7 @@ async function caricaLiquidazioniDipendenti() {
   btnBusta.style.display='none'; delete btnBusta.dataset.docId; infoBusta.style.display='none';
   try {
     let q = sb.from('presenze_documenti').select('id,inviato_dip').eq('dipendente_id', ME.id).eq('categoria','busta_paga');
-    q = liq.documento_id ? q.eq('id', liq.documento_id) : q.eq('mese', liq.mese).eq('anno', liq.anno);
+    q = liq.documento_id ? q.eq('id', liq.documento_id) : q.eq('mese', liq.mese).eq('anno', liq.anno).eq('tipo_cedolino', 'stipendio');
     const { data: bd } = await q.limit(1).maybeSingle();
     if (bd && bd.inviato_dip !== false) { btnBusta.style.display='block'; btnBusta.dataset.docId = bd.id; }
     else { infoBusta.textContent = '📄 La busta paga di '+meseLbl+' ti arriverà a parte, in Documenti: lì potrai leggerla e confermarla o contestarla, con le stesse regole.'; infoBusta.style.display='block'; }
@@ -32136,7 +32395,8 @@ async function _previsioneCostoCalcola() {
   // Storico REALE per dipendente: mesi già analizzati da calcolaReportF24Mensile.
   const { data: storiche } = await sb.from('presenze_documenti')
     .select('dipendente_id,lordo,netto_busta,mese,anno,inps_dip_reale,irpef_reale,addizionali_reale,tipo_contratto_busta,ebbe_dec_sud')
-    .eq('categoria','busta_paga').not('lordo','is',null).not('netto_busta','is',null)
+    .eq('categoria','busta_paga').neq('tipo_cedolino','fine_rapporto') // v96: un fine rapporto non è uno stipendio, falserebbe le medie
+    .not('lordo','is',null).not('netto_busta','is',null)
     .order('anno',{ascending:false}).order('mese',{ascending:false});
   const storicoDi = {};
   (storiche||[]).forEach(s => (storicoDi[s.dipendente_id] = storicoDi[s.dipendente_id] || []).push(s));
@@ -32310,7 +32570,7 @@ async function calcolaReportF24Mensile() {
     }
   }
 
-  const { data: buste } = await sb.from('presenze_documenti').select('id,dipendente_id,netto_busta,lordo,contributi_dip,tfr_accantonato,url')
+  const { data: buste } = await sb.from('presenze_documenti').select('id,dipendente_id,netto_busta,lordo,contributi_dip,tfr_accantonato,url,tipo_cedolino')
     .eq('categoria','busta_paga').eq('mese', mese).eq('anno', anno);
   // NB: niente filtro su 'ruolo' — gli amministratori (es. Ceraldi Valerio
   // e Vincenzo) possono avere una propria busta paga caricata e vanno
@@ -32325,12 +32585,13 @@ async function calcolaReportF24Mensile() {
 
   const righeDip = [];
   let tLordo=0, tNetto=0, tInpsDip=0, tIrpef=0, tAddizionali=0, tAltreTratt=0,
-      tInpsAziendaPieno=0, tScontoAzienda=0, tInpsAzienda=0, tTfr=0;
+      tInpsAziendaPieno=0, tScontoAzienda=0, tInpsAzienda=0, tTfr=0, tFineRap=0;
   let quadraturaKO = [];  // buste in cui la somma delle voci non torna col totale scritto
 
   for (const doc of buste) {
     const dip = mappaDip[doc.dipendente_id];
-    const nome = dip ? dip.nome+(dip.cognome?' '+dip.cognome:'') : '?';
+    const fineRap = cedTipo(doc) === 'fine_rapporto'; // v96: si usa solo ciò che è scritto in busta, nessuna stima di contributi
+    const nome = (dip ? dip.nome+(dip.cognome?' '+dip.cognome:'') : '?') + cedSuf(doc);
     let tipoContratto = dip?.tipo_contratto || 'indeterminato';
     if (doc.netto_busta == null) continue; // niente su cui ragionare
 
@@ -32339,7 +32600,7 @@ async function calcolaReportF24Mensile() {
     else {
       // Storico di ALTRI mesi della stessa persona, se c'è
       const { data: storico } = await sb.from('presenze_documenti').select('netto_busta,lordo')
-        .eq('dipendente_id', doc.dipendente_id).eq('categoria','busta_paga').not('netto_busta','is',null).not('lordo','is',null).limit(6);
+        .eq('dipendente_id', doc.dipendente_id).eq('categoria','busta_paga').neq('tipo_cedolino','fine_rapporto').not('netto_busta','is',null).not('lordo','is',null).limit(6);
       if (storico && storico.length >= 2) {
         const rapporto = storico.reduce((s,r)=>s+(r.lordo/r.netto_busta),0) / storico.length;
         lordo = doc.netto_busta * rapporto; fonteLordo = 'stimato da storico';
@@ -32364,7 +32625,7 @@ async function calcolaReportF24Mensile() {
       fonteVoci = 'da busta';
     } else {
       inpsDip = doc.contributi_dip != null ? doc.contributi_dip
-              : lordo * (tipoContratto==='apprendistato'?INPS_DIPENDENTE_APPRENDISTA:INPS_DIPENDENTE_STD);
+              : fineRap ? 0 : lordo * (tipoContratto==='apprendistato'?INPS_DIPENDENTE_APPRENDISTA:INPS_DIPENDENTE_STD);
       fonteVoci = 'stimato';
     }
 
@@ -32415,7 +32676,8 @@ async function calcolaReportF24Mensile() {
     } else {
       // Nessuna lettura possibile: si ripiega sul vecchio metodo stimato.
       const residuo = Math.max(0, totTrattenute - inpsDip);
-      ({ irpef, addizionali } = spaccaIrpefAddizionali(lordo, residuo, tipoContratto));
+      if (fineRap) { irpef = residuo; addizionali = 0; } // tassazione separata: niente addizionali da stimare
+      else ({ irpef, addizionali } = spaccaIrpefAddizionali(lordo, residuo, tipoContratto));
       altreTratt = 0;
       fonteAddizionali = 'stimate';
     }
@@ -32433,7 +32695,7 @@ async function calcolaReportF24Mensile() {
     //  • apprendisti: molto più bassa e variabile con anno di apprendistato
     //    e dimensione aziendale, non ricavabile dal cedolino → segnalata.
     let inpsAziendaPieno, notaAzienda = '';
-    const imponibileC = (B && B.imponibileContributivo != null) ? B.imponibileContributivo : lordo;
+    const imponibileC = (B && B.imponibileContributivo != null) ? B.imponibileContributivo : fineRap ? 0 : lordo;
     if (tipoContratto === 'co.co.co') {
       const quotaCollab = (B && B.contributoIVS != null) ? B.contributoIVS : lordo * 0.1167667;
       inpsAziendaPieno = quotaCollab * 2;
@@ -32491,8 +32753,8 @@ async function calcolaReportF24Mensile() {
     // T.F.R." del mese con la formula di legge: base/13,5 meno lo 0,50%
     // di contributo al Fondo di garanzia. Ai Co.Co.Co il TFR non spetta.
     let tfr = null, fonteTfr = '';
-    if (tipoContratto === 'co.co.co') {
-      tfr = null;
+    if (tipoContratto === 'co.co.co' || fineRap) {
+      tfr = null; // v96: il fine rapporto PAGA il TFR, non ne matura altro
     } else if (B && B.retribUtileTfr != null) {
       tfr = B.retribUtileTfr / 13.5 - B.retribUtileTfr * 0.005;
       fonteTfr = 'calcolato dalla retribuzione utile del mese';
@@ -32524,6 +32786,7 @@ async function calcolaReportF24Mensile() {
 
     }
 
+    if (fineRap) tFineRap += lordo;
     tLordo += lordo; tNetto += doc.netto_busta; tInpsDip += inpsDip;
     tIrpef += irpef; tAddizionali += addizionali; tAltreTratt += altreTratt;
     tInpsAziendaPieno += inpsAziendaPieno; tScontoAzienda += scontoAzienda; tInpsAzienda += inpsAziendaNetto;
@@ -32578,8 +32841,9 @@ async function calcolaReportF24Mensile() {
   }
 
   html += '<div class="card" style="padding:14px;margin-top:4px;background:rgba(43,74,203,.06);border-color:rgba(43,74,203,.3)">'
-    + '<div style="font-size:11px;font-weight:800;color:var(--accent);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">🧮 Riepilogo azienda — '+MESI[mese]+' '+anno+' ('+righeDip.length+' dipendenti)</div>'
+    + '<div style="font-size:11px;font-weight:800;color:var(--accent);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">🧮 Riepilogo azienda — '+MESI[mese]+' '+anno+' ('+new Set(buste.map(b => b.dipendente_id)).size+' dipendenti)</div>'
     + riga('Lordo totale', tLordo, true)
+    + (tFineRap > 0 ? '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:0 0 4px">di cui fine rapporto € '+tFineRap.toFixed(2)+': è compreso anche nel costo qui sotto, ma la parte di TFR era già maturata nei mesi passati. Contributi e IRPEF di quella busta: solo quelli letti dal cedolino, nessuna stima.</div>' : '')
     + riga('Netto totale', tNetto)
     + '<div style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin:10px 0 2px">👤 Trattenute a carico dei dipendenti</div>'
     + riga('INPS dipendenti (IVS + FIS)', tInpsDip)
@@ -35143,7 +35407,7 @@ if (typeof apriControlloMensile === 'function') {
       const [y, m] = meseSel.split('-').map(Number);
       const [{ data: dip }, { data: buste }, { data: liq }] = await Promise.all([
         sb.from('presenze_profili').select('id,nome,cognome').eq('attivo', true).or('ruolo.eq.dipendente,percepisce_stipendio.eq.true').order('nome'),
-        sb.from('presenze_documenti').select('dipendente_id,netto_busta,inviato_dip').eq('categoria', 'busta_paga').eq('mese', m).eq('anno', y),
+        sb.from('presenze_documenti').select('dipendente_id,netto_busta,inviato_dip,tipo_cedolino').eq('categoria', 'busta_paga').eq('mese', m).eq('anno', y),
         sb.from('presenze_liquidazioni').select('dipendente_id,importo_netto,bonifico,contanti,confermata_dip,creato_il').eq('mese', m).eq('anno', y),
       ]);
       const nome = {}; (dip || []).forEach(d => { nome[d.id] = d.nome + (d.cognome ? ' ' + d.cognome : ''); });
@@ -35152,7 +35416,7 @@ if (typeof apriControlloMensile === 'function') {
       const trova = t => [...cards].find(c => (c.textContent || '').indexOf(t) >= 0);
       const cB = trova('Buste paga caricate'), cL = trova('Liquidazioni registrate');
       const bOk = (buste || []).filter(b => nome[b.dipendente_id]);
-      if (cB && bOk.length) cB.insertAdjacentHTML('beforeend', `<div class="cr-fatti"><div class="cr-fatti-h">Caricate:</div>${bOk.map(b => chip(b.dipendente_id, nome[b.dipendente_id], (b.netto_busta != null ? _e26(b.netto_busta) : '') + (b.inviato_dip === false ? ' · bozza' : ''))).join('')}</div>`);
+      if (cB && bOk.length) cB.insertAdjacentHTML('beforeend', `<div class="cr-fatti"><div class="cr-fatti-h">Caricate:</div>${bOk.map(b => chip(b.dipendente_id, nome[b.dipendente_id], (b.netto_busta != null ? _e26(b.netto_busta) : '') + (cedEStip(b) ? '' : ' · ' + cedTipoLbl(b)) + (b.inviato_dip === false ? ' · bozza' : ''))).join('')}</div>`);
       const lOk = (liq || []).filter(l => nome[l.dipendente_id]);
       if (cL && lOk.length) cL.insertAdjacentHTML('beforeend', `<div class="cr-fatti"><div class="cr-fatti-h">Registrate:</div>${lOk.map(l => chip(l.dipendente_id, nome[l.dipendente_id],
         [_e26(l.importo_netto), (parseFloat(l.bonifico) > 0 ? '🏦 ' + _e26c(l.bonifico) : ''), (parseFloat(l.contanti) > 0 ? '💵 ' + _e26c(l.contanti) : ''), l.confermata_dip ? '✓✓' : '⏳'].filter(Boolean).join(' · '))).join('')}</div>`);
@@ -36072,7 +36336,7 @@ async function rcApri(vista) {
 async function rcContaVoci() {
   try {
     const dal = new Date(Date.now() - 45 * 864e5).toISOString().slice(0, 10);
-    const { data: v, error } = await sb.from('presenze_acconti').select('id').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').gte('data', dal).limit(1000);
+    const { data: v, error } = await sb.from('presenze_acconti').select('id').eq('modalita', 'bonifico').not('causale', 'in', '(stipendio,acconto_stipendio)').is('documento_id', null).gte('data', dal).limit(1000);
     if (error || !v || !v.length) { RC.nVoci = 0; return; }
     const { data: c } = await sb.from('presenze_bonifici_stipendio').select('acconto_id').in('acconto_id', v.map(x => x.id));
     const coll = new Set((c || []).map(x => x.acconto_id));
@@ -36192,7 +36456,7 @@ async function rcPersona(id) {
   const body = _sheetDinamico('sh-rc-p', rcNome(id));
   openSheet('sh-rc-p');
   RC.personaAperta = id;
-  const ced = {}; (D.cedolini || []).forEach(x => { if (x.persona === id) ced[x.anno + '-' + x.mese] = x; });
+  const ced = {}; (D.cedolini || []).forEach(x => { if (x.persona === id) { const k = x.anno + '-' + x.mese; if (!ced[k] || (x.busta || 'stipendio') === 'stipendio') ced[k] = x; } });
   const tono = Math.abs(c.saldo) < 1 ? 'ok' : c.saldo > 0 ? 'warn' : 'info';
   const hero = ricHero({
     eyebrow: (p.tipo === 'admin' ? 'Amministratore' : 'Dipendente') + ' · dal ' + _rD(D.dal), lbl: 'Saldo (Dare − Avere)',
@@ -36206,11 +36470,11 @@ async function rcPersona(id) {
     const quote = rcBonificiDelMese(id, m);
     const esito = Math.abs(m.saldo) < 1 ? '<span class="rc-ok-t">in pari col cedolino</span>' : m.saldo > 0 ? `<span class="rc-neg">mancano ${_rE(m.saldo)}</span>` : `<span class="rc-pos">${_rE(-m.saldo)} in più del cedolino</span>`;
     return `<details class="rc-mese ${RC_STATO[m.stato] ? RC_STATO[m.stato].tono : ''}"${m.stato !== 'riconciliato' ? ' open' : ''}>
-      <summary><div class="rc-mese-t"><b>${_rPc(m.mese, m.anno)}</b>${rcStatoChip(m.stato)}${cd ? `<button class="rc-apri" style="margin-left:auto" onclick="event.preventDefault();event.stopPropagation();clickDocumento('${esc(String(cd.id))}', true)">Apri cedolino ›</button>` : ''}</div>
-        <div class="rc-mese-n"><span>Cedolino ${_rE(m.dare)}</span><span>Ricevuto in banca ${_rE(m.avere)}</span>${esito}</div>
+      <summary><div class="rc-mese-t"><b>${_rPc(m.mese, m.anno)}</b>${rcStatoChip(m.stato)}${cd && !m.buste ? `<button class="rc-apri" style="margin-left:auto" onclick="event.preventDefault();event.stopPropagation();clickDocumento('${esc(String(cd.id))}', true)">Apri cedolino ›</button>` : ''}</div>
+        <div class="rc-mese-n"><span>${m.buste ? m.buste.length + ' cedolini' : 'Cedolino'} ${_rE(m.dare)}</span><span>Ricevuto in banca ${_rE(m.avere)}</span>${esito}</div>
         ${cd && cd.inviato === false ? '<div class="rc-mese-n"><span class="rc-info">cedolino in attesa di invio</span></div>' : ''}
         <div class="rc-mese-n rc-prog">Da inizio anno: ${Math.abs(prog) < 1 ? 'in pari' : prog > 0 ? 'ricevuto ' + _rE(prog) + ' in più dei cedolini' : 'mancano ' + _rE(-prog)}</div></summary>
-      ${quote}${m.saldo > 1 ? `<button class="btn-secondary" style="width:100%;margin:2px 0 8px" onclick="rcCerca('${id}',${m.anno},${m.mese})">🔍 Cerca il bonifico (mancano ${_rE(m.saldo)})</button>` : ''}</details>`;
+      ${rcBusteHtml(m)}${quote}${m.saldo > 1 ? `<button class="btn-secondary" style="width:100%;margin:2px 0 8px" onclick="rcCerca('${id}',${m.anno},${m.mese})">🔍 Cerca il bonifico (mancano ${_rE(m.saldo)})</button>` : ''}</details>`;
   }).join('');
   // v94: tutto il resto riconciliato con questa persona: 13ª, 14ª, TFR, finanziamenti, rimborsi, stipendi senza cedolino…
   const nelMese = d => rcStip(d.tipo) && c.mesi.some(m => m.anno === d.anno && m.mese === d.mese);
@@ -36498,6 +36762,14 @@ function rcProssimo() {
 function rcSalta() { (RC.saltati = RC.saltati || new Set()).add(RC.decMov); rcProssimo(); }
 
 // mese di una persona come sarebbe SENZA questo bonifico: così ogni scelta mostra il suo effetto pulito
+// v96: più cedolini nello stesso mese → una riga per ognuno, con il suo stato. Con uno solo: niente.
+function rcBusteHtml(m, movId) {
+  const l = m && m.buste; if (!l || l.length < 2) return '';
+  return '<div class="ced-buste">' + l.map(b => {
+    const pag = _rr2(b.pagato - (movId ? (b.quote || []).filter(q => q.id === movId).reduce((t, q) => t + q.imp, 0) : 0)), resta = _rr2(b.netto - pag);
+    return `<div class="ced-busta"><div><b>${esc(CED_TIPI[b.tipo] || 'Cedolino')}</b><small class="${Math.abs(resta) <= 1 ? 'ok' : resta > 0 ? 'warn' : ''}">${Math.abs(resta) <= 1 ? '✓ pagato' : resta > 0 ? (pag > 0.005 ? 'manca ' + _rE(resta) : 'da pagare') : _rE(-resta) + ' in più'}</small></div><b>${_rE(b.netto)}</b><button type="button" class="ric-link" onclick="clickDocumento('${esc(String(b.id))}', true)">Apri ›</button></div>`;
+  }).join('') + '</div>';
+}
 function rcMeseSenza(P, anno, mese, movId) {
   const D = RC.dati, c = D.conti[P], m = c && c.mesi.find(x => x.anno === anno && x.mese === mese);
   const qui = (D.registro || []).filter(r => r.mov === movId && r.persona === P && r.anno === anno && r.mese === mese).reduce((t, r) => t + r.imp, 0);
@@ -36505,7 +36777,7 @@ function rcMeseSenza(P, anno, mese, movId) {
   if (!m) return { anno, mese, dare: null, avere: 0, resta: 0, pagamenti: [], doc: ced && ced.id };
   const pagamenti = m.quote.filter(q => q.mov !== movId && (q.azione === 'conferma' || q.livello === 'auto')).map(q => ({ mov: q.mov, imp: q.importo }));
   const avere = _rr2(m.avere - qui);
-  return { anno, mese, dare: m.dare, avere, resta: _rr2(m.dare - avere), pagamenti, doc: m.ref || (ced && ced.id) };
+  return { anno, mese, dare: m.dare, avere, resta: _rr2(m.dare - avere), pagamenti, doc: m.ref || (ced && ced.id), buste: m.buste };
 }
 function rcEffetto(st, x) {
   const et = rcMeseLow(st.mese, st.anno);
@@ -36662,7 +36934,8 @@ function rcSitMese(P, st, movId) {
   const quiProp = (D.proposte || []).some(r => r.mov === movId && r.persona === P && r.anno === st.anno && r.mese === st.mese);
   return `<div class="rc-sit-m${quiProp ? ' qui' : ''}">
     <div class="rc-sit-t"><b>${et}</b>${st.doc ? `<button class="rc-apri" onclick="clickDocumento('${esc(String(st.doc))}', true)">Apri cedolino ›</button>` : ''}</div>
-    <div class="rc-sit-r"><span>Netto del cedolino</span><b>${_rE(st.dare)}</b></div>
+    <div class="rc-sit-r"><span>${st.buste ? 'Netto dei ' + st.buste.length + ' cedolini' : 'Netto del cedolino'}</span><b>${_rE(st.dare)}</b></div>
+    ${rcBusteHtml(st, movId)}
     ${st.pagamenti.map(q => { const m = rcMov(q.mov); return `<div class="rc-sit-r"><span>Già pagato · bonifico ${m ? 'del ' + _rD(m.data) : ''}</span><b>− ${_rE(q.imp)}</b></div>`; }).join('')}
     ${contanti > 0 ? `<div class="rc-sit-r"><span>In contanti (registrato in Presenze, fuori dalla banca)</span><b>${_rE(contanti)}</b></div>` : ''}
     <div class="rc-sit-r tot ${tono}"><span>${tono === 'ok' ? 'In pari' : tono === 'neg' ? 'Manca' : 'Pagato in più'}</span><b>${tono === 'ok' ? '✓' : _rE(Math.abs(st.resta))}</b></div></div>`;
@@ -37007,13 +37280,13 @@ async function rcExcel() {
     return [rcNome(c.persona), p.tipo === 'admin' ? 'Amministratore' : 'Dipendente', c.dare, c.avere, c.saldo, c.proposto, st];
   }), [26, 15, 13, 13, 13, 14, 20], [2, 3, 4, 5]);
   // 3. Dettaglio per cedolino
-  const cedK = {}; (D.cedolini || []).forEach(c => { cedK[c.persona + '|' + c.anno + '|' + c.mese] = c; });
+  const cedK = {}; (D.cedolini || []).forEach(c => { const k = c.persona + '|' + c.anno + '|' + c.mese; if (!cedK[k] || c.inviato === false) cedK[k] = c; }); // più cedolini: «in attesa di invio» se ne manca uno
   const det = [];
   conti.forEach(c => c.mesi.forEach(m => {
     const cd = cedK[c.persona + '|' + m.anno + '|' + m.mese] || {};
     const movs = m.quote.map(q => { const mv = rcMov(q.mov); return mv ? _rD(mv.data) + ' ' + _rE(q.importo) : _rE(q.importo); }).join('; ');
     const aff = m.quote.length ? (m.quote.every(q => q.azione === 'conferma' || q.livello === 'auto') ? 'alta' : 'da verificare') : '—';
-    det.push([rcNome(c.persona), _rPc(m.mese, m.anno), m.dare, cd.inviato === false ? 'in attesa di invio' : 'inviato', m.quote.length, movs, m.avere, m.saldo, (RC_STATO[m.stato] || {}).t || m.stato, aff, m.dare - m.avere]);
+    det.push([rcNome(c.persona), _rPc(m.mese, m.anno) + (m.buste ? ' (' + m.buste.map(b => (CED_TIPI[b.tipo] || 'Cedolino') + ' ' + _rE(b.netto)).join(' + ') + ')' : ''), m.dare, cd.inviato === false ? 'in attesa di invio' : 'inviato', m.quote.length, movs, m.avere, m.saldo, (RC_STATO[m.stato] || {}).t || m.stato, aff, m.dare - m.avere]);
   }));
   foglio('Dettaglio', ['Persona', 'Periodo', 'Cedolino (netto)', 'Invio cedolino', 'N. pagamenti', 'Pagamenti', 'Avere', 'Saldo', 'Stato', 'Affidabilità', 'Differenza'], det,
     [24, 15, 14, 16, 11, 40, 13, 13, 20, 13, 13], [2, 6, 7, 10]);

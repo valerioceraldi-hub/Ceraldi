@@ -56,7 +56,7 @@ async function carica() {
   const [prof, contr, ced, reg, mov, ecc, liq, acc] = await Promise.all([
     tutte('presenze_profili', 'id,nome,cognome,ruolo,iban,codice_fiscale,attivo,eliminato,data_fine_rapporto'),
     tutte('ric_controparti', 'id,tipo,nome,cognome,alias,iban,codice_fiscale,note'),
-    tutte('presenze_documenti', 'id,dipendente_id,anno,mese,netto_busta,inviato_dip,nome_file,creato_il', (q) => q.eq('categoria', 'busta_paga')),
+    tutte('presenze_documenti', 'id,dipendente_id,anno,mese,netto_busta,inviato_dip,nome_file,creato_il,tipo_cedolino', (q) => q.eq('categoria', 'busta_paga')),
     tutte('ric_collegamenti', 'id,ambito,movimento_id,evento_tipo,evento_ref,persona_id,controparte_id,anno,mese,importo,affidabilita,livello,motivi,origine,stato,sostituisce_id,legacy_ref,creato_il,deciso_il',
       (q) => q.in('stato', ['attivo', 'proposto', 'rifiutato'])),
     tutte('movimenti_banca', 'id,data,importo,banca,descrizione,ignorata', (q) => q.gte('data', STORICO_DAL)),
@@ -64,10 +64,10 @@ async function carica() {
     tutte('presenze_liquidazioni', 'dipendente_id,anno,mese,importo_netto,bonifico,contanti,acconti,causale'),
     tutte('presenze_acconti', 'dipendente_id,importo,data,modalita,causale,mese_riferimento,anno_riferimento,documento_id'),
   ]);
-  // cedolino doppio nello stesso mese: vale il più recente
+  // cedolino doppio nello stesso mese e dello STESSO tipo: vale il più recente (tipi diversi si sommano)
   const ultimo: Record<string, any> = {};
   ced.filter((c) => c.netto_busta != null).forEach((c) => {
-    const k = c.dipendente_id + '|' + c.anno + '|' + c.mese;
+    const k = c.dipendente_id + '|' + c.anno + '|' + c.mese + '|' + (c.tipo_cedolino || 'stipendio');
     if (!ultimo[k] || String(c.creato_il) > String(ultimo[k].creato_il)) ultimo[k] = c;
   });
   const ruolo: Record<string, string> = {};
@@ -81,8 +81,8 @@ async function carica() {
   })) as any);
   const dovuti = Object.values(ultimo).map((c: any) => ({
     id: c.id, persona: c.dipendente_id, anno: c.anno, mese: c.mese, importo: +c.netto_busta,
-    tipo: ruolo[c.dipendente_id] === 'admin' ? 'compenso_admin' : 'cedolino', inviato: c.inviato_dip,
-  }));
+    tipo: ruolo[c.dipendente_id] === 'admin' ? 'compenso_admin' : 'cedolino', inviato: c.inviato_dip, busta: c.tipo_cedolino || 'stipendio',
+  })).sort((a, b) => +(b.busta === 'stipendio') - +(a.busta === 'stipendio')); // nel mese lo stipendio viene per primo
   const nonStip = new Set(ecc.filter((e) => e.tipo === 'non_stipendio' && e.movimento_banca_id).map((e) => e.movimento_banca_id));
   const movimenti = mov.filter((m) => !m.ignorata && !nonStip.has(m.id)).map((m) => ({ id: m.id, data: m.data, imp: +m.importo, banca: m.banca, desc: m.descrizione }));
   const registro = reg.map((r) => ({
@@ -149,7 +149,7 @@ async function applica(uid: string | null, nota: string) {
     if (d.rifiutata) return;
     daScrivere.push({
       ambito: 'stipendi', mov: d.mov, tipo: d.tipo, persona: d.persona || null, controparte: d.controparte || null,
-      anno: d.anno ?? null, mese: d.mese ?? null, importo: d.importo, affidabilita: d.affidabilita, livello: d.livello,
+      anno: d.anno ?? null, mese: d.mese ?? null, importo: d.importo, affidabilita: d.affidabilita, livello: d.livello, ref: d.ref || null,
       motivi: d.motivi, origine: 'auto', stato: d.livello === 'auto' && d.azione !== 'correzione' ? 'attivo' : 'proposto',
       sostituisce: d.sostituisce || null,
     });
