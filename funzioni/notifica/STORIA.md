@@ -112,3 +112,15 @@ Dati dal 22/12 al 29/12: 185 consegne, 117 solo push, 51 solo Telegram, 17 doppi
 Scelta di Valerio: restano i due canali, ma il messaggio Telegram si cancella (togliTelegramDoppio) quando il
      telefono dice di aver MOSTRATO la push. Il telefono può comunque suonare due volte.
      In notifiche_attesa.esito: cancellato_il oppure cancellazione_errore.
+
+PROVA DAL 29/12/2026 — AVVISO MOSTRATO DIRETTAMENTE DALL'IPHONE (solo Valerio, solo Presenze):
+Dati: sul suo iPhone la push non confermata entro 3 minuti è il 7% se segue un'altra di meno di 5 minuti,
+     il 45% dopo una pausa di 30-120 minuti. In almeno 8 casi su 14 (22-29/12) il telefono si era svegliato
+     3-10 secondi dopo l'invio, ma il nostro servizio non ha confermato.
+Formato «declarative web push» (iOS 18.4+): l'avviso lo mostra iOS anche se sw.js non parte. sw.js, se parte,
+     conferma e basta (non mostra nulla). Il formato nuovo parte SOLO verso l'iscrizione che ha dichiarato di
+     avere sw.js nuovo (notifiche_prove.pronta_iscrizione): quello vecchio mostrerebbe un avviso vuoto.
+Registro: notifiche_diario (si aggiunge soltanto); lettura con la vista notifiche_prova_esiti.
+     «VISTA» = toccata o trovata nel centro notifiche. Il Telegram di riserva resta e non si cancella durante la prova.
+Per fermare la prova: update notifiche_prove set attiva = false.
+Prima di estenderla: push_valuta_sospette giudica dalle conferme di sw.js, che col formato nuovo possono mancare.

@@ -1,5 +1,5 @@
 /* ══════════════════════════════════════════════════════════════════
-   Service worker delle app Ceraldi — 20/09/2026 (aggiornato 05/10, 07/10, 05/11 e 01/12/2026)
+   Service worker delle app Ceraldi — 20/09/2026 (aggiornato 05/10, 07/10, 05/11, 01/12 e 29/12/2026)
    Serve SOLO alle notifiche push: non mette niente in cache, così
    l'app aggiornata su GitHub arriva sempre fresca senza sorprese.
    Vive nella cartella del sito, quindi vale per tutte e quattro le app.
@@ -7,7 +7,37 @@
 self.addEventListener('install', function (e) { self.skipWaiting(); });
 self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
 
+// 29/12/2026 — formato nuovo di Apple (per ora solo iPhone in prova): l'avviso lo
+// mostra direttamente il telefono, anche se questo servizio non parte. Qui NON si
+// deve mostrare niente (sarebbe un doppione): si dice solo al server che è arrivato.
+function avvisoDelTelefono(e) {
+  var n = e.notification || e.proposedNotification;
+  return n && n.data && n.data.mis ? n.data : null;
+}
+// Gli avvisi di Presenze presenti adesso nel centro notifiche (solo i codici, nessun testo)
+function avvisiPresenti(reg) {
+  if (!reg.getNotifications) return Promise.resolve([]);
+  return reg.getNotifications().then(function (l) {
+    return l.map(function (n) { return n.data && n.data.mis; }).filter(Boolean);
+  }).catch(function () { return []; });
+}
+self.addEventListener('message', function (e) {
+  if (!e.data || !e.ports || !e.ports[0]) return;
+  if (e.data.tipo === 'ceraldi-versione') e.ports[0].postMessage({ sw: SW_VERSIONE });
+});
+
 self.addEventListener('push', function (e) {
+  var nuovo = avvisoDelTelefono(e);
+  if (nuovo) {
+    var perm = 'granted';
+    try { if (self.Notification && self.Notification.permission) perm = self.Notification.permission; } catch (err) {}
+    e.waitUntil(Promise.all([
+      perm === 'granted' ? confermaMostrata(nuovo.ack) : Promise.resolve(),
+      misuraConsegna(nuovo.mis, 'arrivo', perm).then(function () { return avvisiPresenti(self.registration); })
+        .then(function (viste) { return viste.length ? misuraConsegna(nuovo.mis, 'elenco', perm, null, viste) : null; })
+    ]));
+    return;
+  }
   var d = {};
   try { d = e.data ? e.data.json() : {}; } catch (err) { d = { titolo: 'Ceraldi', testo: e.data ? e.data.text() : '' }; }
   var titolo = d.titolo || 'Ceraldi';
@@ -26,7 +56,7 @@ self.addEventListener('push', function (e) {
     badge: 'icon-' + app + '-192.png',
     tag: d.tag || ('ceraldi-' + app + '-' + (d.id || Date.now())),
     renotify: false,
-    data: { link: d.link || '', app: app, id: d.id || null, ack: d.ack || null }
+    data: { link: d.link || '', app: app, id: d.id || null, ack: d.ack || null, mis: d.mis || null }
   });
   // 01/12/2026 — sola misura: il telefono dice che la push è ARRIVATA e poi
   // se è stata MOSTRATA. Non cambia niente di quello che succede sopra.
@@ -58,14 +88,14 @@ function confermaMostrata(ack) {
   return prova(1);
 }
 
-var SW_VERSIONE = '01/12/2026';
-function misuraConsegna(mis, fase, permesso, errore) {
+var SW_VERSIONE = '29/12/2026';
+function misuraConsegna(mis, fase, permesso, errore, viste) {
   if (!mis) return Promise.resolve();
   var prova = function (n) {
     return fetch(SB_URL_SW + '/functions/v1/notifica', {
       method: 'POST', keepalive: true,
       headers: { 'Content-Type': 'application/json', apikey: SB_ANON_SW, Authorization: 'Bearer ' + SB_ANON_SW },
-      body: JSON.stringify({ azione: 'ricevuta', mis: mis, fase: fase, permesso: permesso, errore: errore || null, sw: SW_VERSIONE })
+      body: JSON.stringify({ azione: 'ricevuta', mis: mis, fase: fase, permesso: permesso, errore: errore || null, sw: SW_VERSIONE, viste: viste || undefined })
     }).then(function (r) { if (!r.ok) throw new Error('misura ' + r.status); }).catch(function () {
       if (n >= 3) return;
       return new Promise(function (ok) { setTimeout(ok, n * 2500); }).then(function () { return prova(n + 1); });

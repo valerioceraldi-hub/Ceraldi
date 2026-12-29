@@ -17,6 +17,42 @@ try {
     document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') location.reload(); });
   }
 } catch (e) { window.CERALDI_IN_PAUSA = false; }
+/* 29/12/2026 — REGISTRO DELLA PROVA NOTIFICHE. Attivo solo sul telefono in prova
+   (ha un codice in ceraldi_diario): scrive quando la pagina si avvia, si apre o va in
+   sottofondo, e se è stato toccato un avviso. Nessun testo e nessun dato di lavoro.
+   Se qualcosa va storto non succede niente: l'app continua come sempre. */
+window.ceraldiDiario = function (evento, dati) {
+  try {
+    var c = localStorage.getItem('ceraldi_diario'); if (!c) return Promise.resolve(null);
+    var k = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcXFwdHBwcm1mamxvbG9yZGFxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU4NDQ3MDgsImV4cCI6MjA5MTQyMDcwOH0.kTnxsNY3tua_ya4LCB8-vkVdQ1QBPGtLL7Gfg121d1o';
+    return fetch('https://qaqqptpprmfjlolordaq.supabase.co/functions/v1/notifica', { method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json', apikey: k, Authorization: 'Bearer ' + k },
+      body: JSON.stringify({ azione: 'diario', codice: c, evento: evento, dati: dati || {} }) }).then(function (r) { return r.json(); }).catch(function () { return null; });
+  } catch (e) { return Promise.resolve(null); }
+};
+(function () {
+  try {
+    var ios = (navigator.userAgent.match(/Version\/([\d.]+)/) || [])[1] || '';
+    var q = new URLSearchParams(location.search), toccata = q.get('ntf');
+    if (toccata) {
+      q.delete('ntf'); var r = q.toString();
+      history.replaceState(null, '', location.pathname + (r ? '?' + r : '') + location.hash);
+      ceraldiDiario('toccata', { mis: toccata });
+    }
+    ceraldiDiario('pagina_avviata', { nascosta: document.visibilityState === 'hidden', ios: ios });
+    var elenco = function () { // quali avvisi ci sono davvero nel centro notifiche
+      if (document.visibilityState !== 'visible' || !localStorage.getItem('ceraldi_diario') || !navigator.serviceWorker) return;
+      navigator.serviceWorker.getRegistration().then(function (g) { return g && g.getNotifications ? g.getNotifications() : null; })
+        .then(function (l) { if (l) ceraldiDiario('elenco', { viste: l.map(function (n) { return n.data && n.data.mis; }).filter(Boolean) }); }).catch(function () {});
+    };
+    elenco();
+    document.addEventListener('visibilitychange', function () {
+      var aperta = document.visibilityState === 'visible';
+      ceraldiDiario(aperta ? 'app_aperta' : 'app_in_sottofondo', { nascosta: !aperta, ios: ios });
+      if (aperta) elenco();
+    });
+  } catch (e) {}
+})();
 </script>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -3477,7 +3513,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v97</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v98</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -33403,9 +33439,32 @@ async function pushAllAvvio() {
     if (pushPermesso() === 'granted') sub = await pushIscrizioneAttuale();
     _pushAttivaQui = !!(sub && await pushSalva(sub));
     pushAggiornaUI();
+    if (_pushAttivaQui) pushProvaAvvio(sub);
     if (!_pushAttivaQui) pushProponi();
     await pushControllaStato(true); // v82: striscia "notifiche spente"
   } catch (e) { console.warn('[push] avvio:', e); }
+}
+// 29/12/2026: prova «avviso mostrato direttamente dall'iPhone». Se chi è entrato è
+// in prova, il telefono riceve il codice del registro e dice al server quale versione
+// di sw.js ha: il formato nuovo parte solo quando è quella giusta.
+async function pushProvaAvvio(sub) {
+  try {
+    if (!pushIOS() || ME.ruolo !== 'admin') return;
+    const { data: codice, error } = await sb.rpc('notifiche_prova_mia');
+    if (error) return;
+    if (!codice) { localStorage.removeItem('ceraldi_diario'); return; }
+    localStorage.setItem('ceraldi_diario', codice);
+    const r = await pushRegistra(); if (!r) return;
+    try { await r.update(); } catch (e) {}
+    await ceraldiSwPronto(r);
+    if (r.installing || r.waiting) await new Promise(ok => setTimeout(ok, 3000));
+    if (!r.active) return;
+    const sw = await new Promise(ok => {
+      const c = new MessageChannel(); c.port1.onmessage = ev => ok((ev.data || {}).sw || '');
+      r.active.postMessage({ tipo: 'ceraldi-versione' }, [c.port2]); setTimeout(() => ok('vecchia'), 3000);
+    });
+    await ceraldiDiario('servizio_versione', { sw, endpoint: sub.endpoint });
+  } catch (e) { console.warn('[push] prova:', e); }
 }
 async function pushAttiva() {
   if (KIOSK) { toast('Sul tablet condiviso le notifiche non si attivano'); return false; }
