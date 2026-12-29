@@ -3477,7 +3477,7 @@ Dopo ogni ispezione, riferisci al responsabile tutto ciò che è stato detto o c
     <button class="hdr-btn" id="tb-back" style="display:none" aria-label="Indietro"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="tb-titles">
       <h1 id="tb-title">Presenze</h1>
-      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v96</span></p>
+      <p><span id="tb-sub">Presenze</span><span class="app-ver" id="app-version">v97</span></p>
     </div>
     <span class="topbar-badge" id="role-badge"></span>
     <div class="hdr-actions">
@@ -12451,13 +12451,16 @@ async function recTogliChiave() {
   await sb.rpc('presenze_imposta_segreto', { p_chiave: 'google_places_key', p_valore: '' });
   closeSheet('sh-rec-imp'); recApri();
 }
-async function recDaLeggere() {
+async function recDaLeggere(adminId) { // senza adminId: quelle di chi sta usando l'app
   if (!ME || ME.ruolo !== 'admin') return 0;
   try {
-    const [r, l] = await Promise.all([sb.from('recensioni_google').select('id'), sb.from('recensioni_letture').select('recensione_id').eq('admin_id', ME.id)]);
+    const [r, l] = await Promise.all([sb.from('recensioni_google').select('id'), sb.from('recensioni_letture').select('recensione_id').eq('admin_id', adminId || ME.id)]);
     const lette = new Set((l.data || []).map(x => x.recensione_id));
     return (r.data || []).filter(x => !lette.has(x.id)).length;
   } catch (e) { return 0; }
+}
+function recVocePromemoria(nr) {
+  return { tipo: 'recensione', urgenza: 'media', icona: '⭐', titolo: nr === 1 ? 'Recensione Google da leggere' : nr + ' recensioni Google da leggere', testo: 'Leggile nell\'app: resta traccia di chi le ha lette', azione: 'Apri Recensioni' };
 }
 
 /* ═════════════ COLLEGAMENTI CON IL RESTO DELL'APP ═════════════ */
@@ -12503,7 +12506,7 @@ if (typeof calcolaPromemoria === 'function') {
           testo: nomi[a.dipendente_id] + ' — ' + attNome(a) + (a.scade_il ? ' · ' + s.txt.toLowerCase() : ''), azione: 'Apri Scadenze e attestati' });
       });
       const nr = await recDaLeggere();
-      if (nr) pr.push({ tipo: 'recensione', urgenza: 'media', icona: '⭐', titolo: nr === 1 ? 'Recensione Google da leggere' : nr + ' recensioni Google da leggere', testo: 'Leggile nell\'app: resta traccia di chi le ha lette', azione: 'Apri Recensioni' });
+      if (nr) pr.push(recVocePromemoria(nr));
       const ord = { alta: 0, media: 1, bassa: 2 };
       pr.sort((a, b) => ord[a.urgenza] - ord[b.urgenza]);
     } catch (e) { console.warn('promemoria 2.4', e); }
@@ -21274,13 +21277,25 @@ async function inviaRiepilogoPromemoriaTelegram() {
     const oggi = todayISO();
     const { error: lockErr } = await sb.from('presenze_promemoria_log').insert({ data: oggi, tipo: 'riepilogo' });
     if (lockErr) return; // vincolo violato = già inviato oggi (da qui o da un altro dispositivo)
-    const pr = _promemoria.length ? _promemoria : await calcolaPromemoria();
-    const urgenti = pr.filter(p => p.urgenza === 'alta' || p.urgenza === 'media');
-    if (!urgenti.length) return;
-    let msg = '🔔 <b>Promemoria del giorno</b>\n\n';
-    urgenti.forEach(p => { msg += p.icona + ' <b>' + p.titolo + '</b>\n' + p.testo + '\n\n'; });
-    msg += '<i>Apri Ceraldi Presenze per i dettagli.</i>';
-    await inviaNotificaTelegramAdmin(msg);
+    // v97: si aspetta sempre il calcolo COMPLETO. Prima si usava _promemoria,
+    // che a quel punto poteva contenere solo la prima parte delle voci.
+    const urgenti = (await calcolaPromemoria()).filter(p => p.urgenza === 'alta' || p.urgenza === 'media');
+    // v97: le recensioni da leggere sono PERSONALI. Prima tutti ricevevano il
+    // numero di chi apriva l'app per primo: ora ognuno riceve il suo.
+    const comuni = urgenti.filter(p => p.tipo !== 'recensione');
+    const { data: admins } = await sb.from('presenze_profili')
+      .select('id,telegram_chat_id').eq('ruolo','admin').eq('attivo',true).not('telegram_chat_id','is',null);
+    for (const a of (admins || [])) {
+      const voci = comuni.slice();
+      const nr = await recDaLeggere(a.id);
+      if (nr) { const v = recVocePromemoria(nr); if (!avvOk(avvKeyPromemoria(v))) voci.push(v); }
+      if (!voci.length) continue; // per questa persona non c'è niente: nessun avviso
+      let msg = '🔔 <b>Promemoria del giorno</b>\n\n';
+      voci.forEach(p => { msg += p.icona + ' <b>' + p.titolo + '</b>\n' + p.testo + '\n\n'; });
+      msg += '<i>Apri Ceraldi Presenze per i dettagli.</i>\n\n<a href="' + APP_URL + '#promemoria">➡️ Apri nell\'app</a>';
+      try { await tgApi(TG_TOKEN, { chat_id: a.telegram_chat_id, text: msg, parse_mode: 'HTML', disable_web_page_preview: true }); }
+      catch (e) { console.error('[TG riepilogo] errore rete', e); }
+    }
   } catch(e){ console.warn('riepilogo promemoria tg:', e); }
 }
 
