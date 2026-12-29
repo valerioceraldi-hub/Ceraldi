@@ -1,6 +1,6 @@
 // @ts-nocheck
 // CENTRALINA NOTIFICHE — Ceraldi. Un solo punto da cui esce OGNI avviso delle app.
-// Storia e motivi delle scelte: funzioni/notifica/STORIA.md (ultima modifica 19/12/2026).
+// Storia e motivi delle scelte: funzioni/notifica/STORIA.md (ultima modifica 29/12/2026).
 import { createClient } from 'jsr:@supabase/supabase-js@2';
 import webPush from 'npm:web-push@3.6.7';
 
@@ -188,6 +188,13 @@ async function misuraRicevuta(db: any, body: any) {
       .update({ mostrata: fase === 'mostrata', esito_il: ora, errore: corto(body.errore, 200) })
       .eq('id', id).is('esito_il', null);
   }
+  // 29/12: la push è comparsa davvero. Se nel frattempo era partito il Telegram di riserva, si toglie.
+  if (fase === 'mostrata' && !b?.error) {
+    try {
+      const { data: m } = await db.from('notifiche_misure').select('attesa_id').eq('id', id).maybeSingle();
+      if (m && m.attesa_id) await togliTelegramDoppio(db, String(m.attesa_id));
+    } catch (_e) { /* il doppione resta, l'avviso no: nessun danno */ }
+  }
   return { ok: !a?.error && !b?.error };
 }
 function tuttiRaggiunti(esito: any, persone: string[]) {
@@ -294,6 +301,41 @@ async function ancoraDaAvvisare(db: any, r: any) {
   return { si: true };
 }
 
+// 29/12/2026 (Valerio: «tutti e due, ripuliti»): la push è comparsa DOPO il Telegram di riserva
+// → il messaggio Telegram si cancella e resta un avviso solo. Solo Presenze.
+// Si cancella soltanto se il telefono ha detto di aver MOSTRATO la push (non «arrivata»): mai zero avvisi.
+// Chiamata da due punti: quando il telefono conferma e subito dopo l'invio del Telegram. Ognuno prima
+// scrive il suo dato e poi legge quello dell'altro, quindi anche se capitano insieme uno dei due la vede.
+async function togliTelegramDoppio(db: any, attesaId: string) {
+  const { data: r } = await db.from('notifiche_attesa').select('*').eq('id', attesaId).maybeSingle();
+  const messaggio = r?.esito?.message_id;
+  if (!r || !messaggio || r.esito.cancellato_il || !String(r.token_chiave).startsWith('tg_token_presenze')) return false;
+  const { data: viste } = await db.from('notifiche_misure').select('id').eq('attesa_id', attesaId).eq('mostrata', true).limit(1);
+  if (!viste || !viste.length) return false;
+  const S = await segreti(db);
+  const token = S[r.token_chiave] || '';
+  const chat = r.payload?.chat_id;
+  if (!token || !chat) return false;
+  let risposta: any = { ok: false, description: 'Telegram non raggiungibile' };
+  try {
+    const x = await fetch('https://api.telegram.org/bot' + token + '/deleteMessage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chat, message_id: messaggio }),
+    });
+    risposta = await x.json();
+  } catch (_e) { /* resta il messaggio */ }
+  await db.from('notifiche_attesa').update({
+    esito: risposta.ok ? { ...r.esito, cancellato_il: new Date().toISOString() }
+      : { ...r.esito, cancellazione_errore: String(risposta.description || '').slice(0, 200) },
+  }).eq('id', attesaId);
+  if (risposta.ok) {
+    await registraConsegna(db, (r.persone || []).map(String),
+      { payload: r.payload, tabella: r.tabella, rif: r.rif, tipo: r.tipo, bot: r.token_chiave === 'tg_token_presenze_dip' ? 'dip' : 'admin' },
+      { ok: true, via: 'push', motivo: 'push comparsa dopo il Telegram di riserva: messaggio Telegram tolto', telegram_cancellato: messaggio });
+  }
+  return !!risposta.ok;
+}
+
 // 07/10: invia i Telegram di riserva delle push non mostrate entro il tempo di attesa
 async function pianoB(db: any) {
   const S = await segreti(db);
@@ -333,6 +375,8 @@ async function pianoB(db: any) {
           message_id: risposta?.result?.message_id ?? null,
           telegram_date: risposta?.result?.date ? new Date(risposta.result.date * 1000).toISOString() : null,
           errore: risposta.ok ? null : String(risposta.description || '').slice(0, 200) });
+      // 29/12: la push può essere comparsa proprio mentre partiva il Telegram
+      try { await togliTelegramDoppio(db, String(r.id)); } catch (_e) { /* resta il messaggio */ }
     }
   }
   return { ok: true, controllate: (righe || []).length, inviati, saltati };
