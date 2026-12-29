@@ -95,6 +95,92 @@ async function segreti(db: any): Promise<Record<string, string>> {
 const NOMI_APP: Record<string, string> = { ordini: 'Ordini', richieste: 'Richieste', fatture: 'Fatture', presenze: 'Presenze' };
 const GEMELLA: Record<string, string> = { ordini: 'richieste', richieste: 'ordini' };
 
+// 29/12: PROVA «avviso mostrato direttamente dall'iPhone» e suo registro (tabelle notifiche_prove e
+// notifiche_diario). Vale solo per chi è in notifiche_prove. Un errore qui non ferma e non cambia mai l'invio.
+const SW_NUOVO = '29/12/2026';
+const PAGINA_PRESENZE = 'https://valerioceraldi-hub.github.io/Ceraldi/ceraldi_presenze.html';
+async function proveDi(db: any, app: string, persone: string[]): Promise<Record<string, any>> {
+  const m: Record<string, any> = {};
+  if (app !== 'presenze' || !persone.length) return m;
+  try {
+    const { data } = await db.from('notifiche_prove').select('utente,pronta_iscrizione').eq('app', app).eq('attiva', true).in('utente', persone);
+    (data || []).forEach((r: any) => { m[String(r.utente)] = r; });
+  } catch (_e) { /* nessuna prova: tutto come sempre */ }
+  return m;
+}
+async function scriviDiario(db: any, righe: any[]) {
+  if (!righe.length) return;
+  try { await db.from('notifiche_diario').insert(righe); } catch (_e) { /* solo registro */ }
+}
+// Un fatto che riguarda un avviso (es. Telegram partito), per le sole persone in prova
+async function diarioPersone(db: any, persone: string[], attesaId: string | null, evento: string, dati: any) {
+  try {
+    const prove = await proveDi(db, 'presenze', persone);
+    await scriviDiario(db, Object.keys(prove).map((u) => ({ utente: u, attesa_id: attesaId, evento, dati })));
+  } catch (_e) { /* solo registro */ }
+}
+// Formato di Apple (iOS 18.4+): l'avviso lo mostra il telefono anche se il nostro servizio non parte.
+// `mutable`: il servizio, se parte, viene comunque avvisato e può confermare.
+function caricoDichiarativo(titolo: string, testo: string, link: string | null, app: string, ack: string | null, mis: string) {
+  const u = new URL(link || PAGINA_PRESENZE, PAGINA_PRESENZE);
+  u.searchParams.set('ntf', mis);
+  return JSON.stringify({ web_push: 8030, mutable: true,
+    notification: { title: titolo, body: testo, navigate: u.href, tag: 'mis-' + mis, data: { app, link: link || '', ack, mis } } });
+}
+// Quello che racconta il telefono in prova: riconosciuto dal suo codice segreto, solo eventi previsti.
+const EVENTI_TELEFONO = ['pagina_avviata', 'app_aperta', 'app_in_sottofondo', 'elenco', 'toccata', 'servizio_versione'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function diarioTelefono(db: any, body: any) {
+  const evento = String(body.evento || '');
+  if (!UUID.test(String(body.codice || '')) || !EVENTI_TELEFONO.includes(evento)) return { ok: false };
+  const { data: p } = await db.from('notifiche_prove').select('*').eq('codice', String(body.codice)).eq('attiva', true).maybeSingle();
+  if (!p) return { ok: false };
+  const { count } = await db.from('notifiche_diario').select('id', { count: 'exact', head: true })
+    .eq('utente', p.utente).gt('ora', new Date(Date.now() - 86400000).toISOString());
+  if ((count || 0) > 3000) return { ok: false }; // freno: un telefono impazzito non riempie il registro
+  const d = body.dati && typeof body.dati === 'object' ? body.dati : {};
+  const corto = (v: unknown) => (v == null ? null : String(v).slice(0, 40));
+  const base = { utente: p.utente, iscrizione_id: p.pronta_iscrizione };
+  if (evento === 'servizio_versione') {
+    const { data: s } = await db.from('push_iscrizioni').select('id').eq('utente', p.utente).eq('app', p.app)
+      .eq('attiva', true).eq('endpoint', String(d.endpoint || '')).maybeSingle();
+    const pronta = !!s && d.sw === SW_NUOVO;
+    if (pronta && p.pronta_iscrizione !== s.id) {
+      await db.from('notifiche_prove').update({ pronta_iscrizione: s.id, pronta_il: new Date().toISOString() }).eq('utente', p.utente).eq('app', p.app);
+    }
+    await scriviDiario(db, [{ ...base, iscrizione_id: s ? s.id : null, evento, dati: { sw: corto(d.sw), pronta } }]);
+    return { ok: true, pronta };
+  }
+  if (evento === 'toccata') {
+    if (!UUID.test(String(d.mis || ''))) return { ok: false };
+    await scriviDiario(db, [{ ...base, mis: d.mis, evento, dati: null }]);
+    return { ok: true };
+  }
+  if (evento === 'elenco') { await diarioElenco(db, String(p.utente), p.pronta_iscrizione, d.viste, 'app'); return { ok: true }; }
+  await scriviDiario(db, [{ ...base, evento, dati: { nascosta: d.nascosta === true, versione: corto(d.versione), ios: corto(d.ios) } }]);
+  return { ok: true };
+}
+// Cosa c'è davvero nel centro notifiche. Prima volta che una push si vede = «in_elenco» (prova certa).
+// All'apertura dell'app, le push delle ultime 24 ore mai viste né toccate = «assente».
+async function diarioElenco(db: any, utente: string, iscrizione: number | null, elenco: any, da: string) {
+  const viste = (Array.isArray(elenco) ? elenco : []).map(String).filter((x) => UUID.test(x)).slice(0, 60);
+  const { data: spedite } = await db.from('notifiche_diario').select('mis,ora').eq('utente', utente).eq('evento', 'spedita')
+    .gt('ora', new Date(Date.now() - 86400000).toISOString()).limit(200);
+  const mie = (spedite || []).map((r: any) => String(r.mis));
+  // una push può ancora arrivare entro la sua scadenza: prima di 5 minuti non si dice «assente»
+  const troppoPresto = new Set((spedite || []).filter((r: any) => Date.now() - Date.parse(r.ora) < 300000).map((r: any) => String(r.mis)));
+  if (!mie.length) return;
+  const { data: note } = await db.from('notifiche_diario').select('mis,evento').in('mis', mie).in('evento', ['in_elenco', 'toccata', 'assente']);
+  const certe = new Set((note || []).filter((r: any) => r.evento !== 'assente').map((r: any) => String(r.mis)));
+  const assenti = new Set((note || []).filter((r: any) => r.evento === 'assente').map((r: any) => String(r.mis)));
+  const righe: any[] = [];
+  mie.forEach((m: string) => {
+    if (viste.includes(m)) { if (!certe.has(m)) righe.push({ utente, iscrizione_id: iscrizione, mis: m, evento: 'in_elenco', dati: { da } }); }
+    else if (da === 'app' && !certe.has(m) && !assenti.has(m) && !troppoPresto.has(m)) righe.push({ utente, iscrizione_id: iscrizione, mis: m, evento: 'assente', dati: { da } });
+  });
+  await scriviDiario(db, righe);
+}
+
 // 30/11: TTL della push: breve solo se c'è davvero un Telegram di riserva in attesa
 async function inviaPush(db: any, S: Record<string, string>, utenti: string[], app: string,
                          titolo: string, testo: string, link: string | null, id: number | null,
@@ -131,10 +217,15 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
              attesa_id: codice, validita_s: codice && riserva ? PUSH_TTL_RISERVA : PUSH_TTL_NORMALE };
   }));
   const risposte: Record<number, string[]> = {};
+  const prove = await proveDi(db, app, scelte.map((s) => String(s.utente))); // 29/12
   for (const [i, s] of scelte.entries()) {
     const altraApp = (s.app || 'fatture') !== app && NOMI_APP[app];
     const codiceAck = ack ? (ack[String(s.utente)] || null) : null;
-    const carico = JSON.stringify({ titolo: altraApp ? (NOMI_APP[app] + ' · ' + titolo).slice(0, 120) : titolo, testo, link, app, id, ack: codiceAck, mis: misure[i] });
+    const prova = prove[String(s.utente)];
+    const nuovoFormato = !!prova && Number(prova.pronta_iscrizione) === Number(s.id);
+    const diario = (dati: any) => (prova ? scriviDiario(db, [{ utente: s.utente, iscrizione_id: s.id, mis: misure[i], attesa_id: codiceAck, evento: 'spedita',
+      dati: { formato: nuovoFormato ? 'nuovo' : 'vecchio', titolo: String(titolo).slice(0, 60), ...dati } }]) : null);
+    const carico = nuovoFormato ? caricoDichiarativo(titolo, testo, link, app, codiceAck, misure[i]) : JSON.stringify({ titolo: altraApp ? (NOMI_APP[app] + ' · ' + titolo).slice(0, 120) : titolo, testo, link, app, id, ack: codiceAck, mis: misure[i] });
     try {
       const spedita: any = await webPush.sendNotification(
         { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
@@ -143,11 +234,13 @@ async function inviaPush(db: any, S: Record<string, string>, utenti: string[], a
         { TTL: codiceAck && riserva ? PUSH_TTL_RISERVA : PUSH_TTL_NORMALE, urgency: 'high' },
       );
       (risposte[spedita?.statusCode || 201] ||= []).push(misure[i]);
+      await diario({ risposta: spedita?.statusCode || 201, apns_id: String(spedita?.headers?.['apns-id'] || '').slice(0, 60) || null });
       esito.inviate++;
       raggiunti.add(String(s.utente));
       await db.from('push_iscrizioni').update({ ultimo_ok: new Date().toISOString(), errori: 0 }).eq('id', s.id);
     } catch (e: any) {
       const code = e?.statusCode || 0;
+      await diario({ risposta: code });
       (risposte[code] ||= []).push(misure[i]);
       if (code === 404 || code === 410) {
         await db.from('push_iscrizioni').update({ attiva: false }).eq('id', s.id);
@@ -188,6 +281,18 @@ async function misuraRicevuta(db: any, body: any) {
       .update({ mostrata: fase === 'mostrata', esito_il: ora, errore: corto(body.errore, 200) })
       .eq('id', id).is('esito_il', null);
   }
+  // 29/12: registro della prova. In più il servizio dice quali avvisi vede nel centro notifiche.
+  try {
+    const { data: mm } = await db.from('notifiche_misure').select('utente,iscrizione_id,attesa_id,app').eq('id', id).maybeSingle();
+    if (mm && (await proveDi(db, String(mm.app), [String(mm.utente)]))[String(mm.utente)]) {
+      if (fase === 'elenco') await diarioElenco(db, String(mm.utente), mm.iscrizione_id, body.viste, 'servizio');
+      else {
+        await scriviDiario(db, [{ utente: mm.utente, iscrizione_id: mm.iscrizione_id, mis: id, attesa_id: mm.attesa_id,
+          evento: fase === 'arrivo' ? 'svegliata' : fase === 'mostrata' ? 'mostrata' : 'errore',
+          dati: { permesso: corto(body.permesso, 20), sw: corto(body.sw, 20), errore: corto(body.errore, 200) } }]);
+      }
+    }
+  } catch (_e) { /* solo registro */ }
   // 29/12: la push è comparsa davvero. Se nel frattempo era partito il Telegram di riserva, si toglie.
   if (fase === 'mostrata' && !b?.error) {
     try {
@@ -367,6 +472,7 @@ async function pianoB(db: any) {
       } catch (_e) { risposta = { ok: false, description: 'Telegram non raggiungibile' }; }
     }
     if (risposta.ok) inviati++;
+    await diarioPersone(db, (r.persone || []).map(String), String(r.id), 'telegram', { ok: !!risposta.ok });
     await db.from('notifiche_attesa').update({ esito: { ok: !!risposta.ok, message_id: risposta?.result?.message_id ?? null, errore: risposta.ok ? null : String(risposta.description || '').slice(0, 200) } }).eq('id', r.id);
     if (String(r.token_chiave).startsWith('tg_token_presenze')) {
       await registraConsegna(db, (r.persone || []).map(String),
@@ -407,6 +513,13 @@ Deno.serve(async (req) => {
     let r = { ok: false };
     try { r = await misuraRicevuta(db, body); } catch (_e) { /* solo misura */ }
     return json(r, r.ok ? 200 : 503);
+  }
+
+  // 29/12: registro della prova (chiamata dall'app sul telefono in prova: vale il suo codice)
+  if (body && body.azione === 'diario') {
+    let r: any = { ok: false };
+    try { r = await diarioTelefono(db, body); } catch (_e) { /* solo registro */ }
+    return json(r);
   }
 
   const S0 = await segreti(db);
