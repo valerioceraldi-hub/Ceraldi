@@ -12,7 +12,6 @@ create table if not exists public.notifiche_prove (
 );
 create unique index if not exists notifiche_prove_codice on public.notifiche_prove (codice);
 alter table public.notifiche_prove enable row level security;
-drop policy if exists notifiche_prove_nessuno on public.notifiche_prove;
 create policy notifiche_prove_nessuno on public.notifiche_prove for all using (false) with check (false);
 revoke all on public.notifiche_prove from anon, authenticated;
 
@@ -30,16 +29,13 @@ create table if not exists public.notifiche_diario (
 create index if not exists notifiche_diario_mis on public.notifiche_diario (mis);
 create index if not exists notifiche_diario_utente on public.notifiche_diario (utente, ora);
 alter table public.notifiche_diario enable row level security;
-drop policy if exists notifiche_diario_nessuno on public.notifiche_diario;
 create policy notifiche_diario_nessuno on public.notifiche_diario for all using (false) with check (false);
 revoke all on public.notifiche_diario from anon, authenticated;
 
 create or replace function public.notifiche_diario_immutabile() returns trigger language plpgsql set search_path to 'public' as $$
 begin raise exception 'notifiche_diario: si aggiunge soltanto'; end $$;
-drop trigger if exists notifiche_diario_immutabile on public.notifiche_diario;
 create trigger notifiche_diario_immutabile before update or delete on public.notifiche_diario
   for each row execute function public.notifiche_diario_immutabile();
-drop trigger if exists notifiche_diario_no_truncate on public.notifiche_diario;
 create trigger notifiche_diario_no_truncate before truncate on public.notifiche_diario
   for each statement execute function public.notifiche_diario_immutabile();
 
