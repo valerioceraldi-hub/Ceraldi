@@ -105,3 +105,10 @@ NOVITÀ 19/12/2026 — UN TELEFONO, UNA APP e DATI RISERVATI FUORI DALLE NOTIFIC
 3) malattie, note, importi e IBAN interi non escono più nelle notifiche di Presenze (soloIndispensabile);
 4) chi non è admin scrive solo agli admin, a se stesso o al collega di un suo cambio turno (puoScrivereA);
      il bot admin scrive solo a chi è admin; il permesso «nessuno» vale come nessun permesso.
+
+NOVITÀ 29/12/2026 — SE LA PUSH ARRIVA TARDI, IL TELEGRAM DOPPIO SPARISCE (solo Presenze):
+Dati dal 22/12 al 29/12: 185 consegne, 117 solo push, 51 solo Telegram, 17 doppie. Nelle doppie il telefono
+     ha mostrato la push dopo che il Telegram di riserva era già partito (da 4 minuti a molte ore dopo).
+Scelta di Valerio: restano i due canali, ma il messaggio Telegram si cancella (togliTelegramDoppio) quando il
+     telefono dice di aver MOSTRATO la push. Il telefono può comunque suonare due volte.
+     In notifiche_attesa.esito: cancellato_il oppure cancellazione_errore.
