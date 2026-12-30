@@ -606,7 +606,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.3</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.74.4</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -37711,8 +37711,18 @@ function ricAllineamento(f){
   if(nuovo.parzPagato != null) motivo.push('pagato ' + ricEur(Math.max(0, parzOra - C.ncComp)) + ' → ' + ricEur(Math.max(0, nuovo.parzPagato - C.ncComp)));
   return { f: f, nuovo: nuovo, motivo: motivo.join(' · '), spiegazione: C.spiegazione };
 }
+// v10.74.4: mentre si collega un pagamento la sincronizzazione può sostituire l'elenco delle fatture con uno
+// scaricato prima: la fattura su cui si lavora ne resta fuori e i conti (che leggono l'elenco) non vedono il
+// pagamento. Caso vero: SumUp 1000466343, collegata ma rimasta «da pagare». Qui torna nell'elenco.
+function _ricNelRegistro(f){
+  if(!f || f.id == null || f.deletedAt) return;
+  var i = (fatture || []).findIndex(function(x){ return String(x.id) === String(f.id); });
+  if(i < 0) fatture.unshift(f); else if(fatture[i] !== f) fatture[i] = f;
+  ricInvalida();
+}
 async function ricAllineaDoc(f, opz){
   opz = opz || {};
+  _ricNelRegistro(f);
   var a = ricAllineamento(f); if(!a) return false;
   Object.keys(a.nuovo).forEach(function(k){ f[k] = a.nuovo[k]; });
   if(a.nuovo.stato === 'pagata' && f.riconciliazione && f.riconciliazione.movId) f.riconciliata = true;
@@ -39146,9 +39156,18 @@ async function ricvCollega(key, docs, opz){
     m.abbinata = true;
     if(m.fatturaId == null || !docs.some(function(x){ return String(x.f.id) === String(m.fatturaId); })) m.fatturaId = docs[0].f.id;
     m.fatturaLabel = docs.length === 1 ? (docs[0].f.tipo === 'nota_credito' ? 'Rimborso nota di credito ' : '') + (docs[0].f.fornitore || '') + ' N°' + (docs[0].f.numero || '') : (docs[0].f.fornitore || '') + ' (gruppo di ' + docs.length + ')';
+    // v10.74.4: collegamento e stato si salvano insieme, non in due volte
+    docs.forEach(function(x){ _ricNelRegistro(x.f); });
+    ricInvalida();
+    var _st = docs.map(function(x){ return x.f.tipo !== 'nota_credito' ? ricAllineamento(x.f) : null; });
+    _st.forEach(function(a){ if(a) Object.keys(a.nuovo).forEach(function(k){ a.f[k] = a.nuovo[k]; }); });
     ricInvalida();
     if(R.fonte === 'banca'){ await salvaMovimentoBanca(m); try{ _salvaBancaLocale(); }catch(e){} } else await salvaMovimentoCarta(m);
-    for(var j = 0; j < docs.length; j++){ await dbUpdate(docs[j].f); }
+    for(var j = 0; j < docs.length; j++){
+      // dbUpdate non lancia errori: se non ha salvato si riprova una volta, poi si annulla tutto (catch qui sotto)
+      var _ok = await dbUpdate(docs[j].f); if(!_ok || !_ok.length) _ok = await dbUpdate(docs[j].f);
+      if(!_ok || !_ok.length) throw new Error('la fattura non è stata aggiornata. Riprova');
+    }
     for(var k = 0; k < docs.length; k++){ if(docs[k].f.tipo !== 'nota_credito') await ricAllineaDoc(docs[k].f, { muto: true }); }
   }catch(e){
     await ricvRipristina(fd, fm).catch(function(){});
@@ -45348,6 +45367,28 @@ html[data-theme="dark"] .rv-g-cassa{color:#b59cff}
     else if(y < y0 - 6 || y <= 80) b.classList.remove('fab-via');
     y0 = y;
   }, { passive: true });
+})();
+</script>
+<style>
+html.vv-fuori .tab-bar,html.vv-fuori #aiAssistBtn,html.vv-fuori #scriptableBtn{translate:0 var(--vv-giu,0px)}
+</style>
+<script>
+/* v10.74.4: su iPhone, chiusa la tastiera, gli elementi fissi possono restare spostati in alto (difetto di iOS:
+   visualViewport.offsetTop non torna a zero). Senza tastiera quel valore deve essere 0: se non lo è, la barra in
+   basso e i pulsanti si abbassano della stessa misura. Quando è 0 non cambia niente. */
+(function(){
+  var vv = window.visualViewport, H = document.documentElement, giu = 0; if(!vv) return;
+  function scrive(){ var a = document.activeElement; return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable); }
+  function controlla(){
+    var n = (!scrive() && Math.abs((vv.scale || 1) - 1) < 0.01) ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+    if(n < 2) n = 0;
+    if(n === giu) return; giu = n;
+    H.style.setProperty('--vv-giu', n + 'px'); H.classList.toggle('vv-fuori', n > 0);
+  }
+  vv.addEventListener('resize', controlla); vv.addEventListener('scroll', controlla);
+  window.addEventListener('scroll', controlla, { passive: true });
+  document.addEventListener('focusin', controlla);
+  document.addEventListener('focusout', function(){ [50, 350, 800].forEach(function(ms){ setTimeout(controlla, ms); }); });
 })();
 </script>
 
