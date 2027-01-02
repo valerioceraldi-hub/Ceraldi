@@ -76,6 +76,9 @@ export const riprovaVoce = async v => op('coda', 'readwrite', s => s.put({ ...v,
 export const bozza = () => op('bozza', 'readonly', s => s.get(sessione().utente));
 export const salvaBozza = m => op('bozza', 'readwrite', s => m ? s.put({ utente: sessione().utente, m }) : s.delete(sessione().utente));
 
+// Un invio in sottofondo può aver già spedito la registrazione: l'esito si legge qui, non si deduce.
+const fatti = {};
+export async function esito(id) { if (fatti[id]) return fatti[id]; const v = (await coda()).find(x => x.id === id); return v ? (v.stato === 'errore' ? { errore: v.errore } : null) : { id }; }
 // Ritorna gli esiti per codice. L'invio ripetuto è sicuro: il server riconosce il codice della registrazione.
 export const invia = () => navigator.locks.request('food.invio', async () => {
   const esiti = {}, io = sessione()?.utente;
@@ -87,7 +90,7 @@ export const invia = () => navigator.locks.request('food.invio', async () => {
         try { await chiama(`/storage/v1/object/food-foto/${v.utente}/${lotto}.jpg`, { method: 'POST', headers: { 'content-type': f.tipo }, body: f.byte, tempo: 60000 }); }
         catch (e) { if (!e.doppio) throw e; }
       }
-      esiti[v.id] = await rpc('registra_ricevimento', { p: v.dati });
+      esiti[v.id] = fatti[v.id] = await rpc('registra_ricevimento', { p: v.dati });
       await togli(v.id);
     } catch (e) {
       if (e.rete || e.accesso) { esiti.fermo = e.message; break; }

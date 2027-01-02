@@ -29,8 +29,9 @@ const sceltaIng = (valore, a, primi) => { primi ||= []; const t = (D.memoria()?.
   const s = h('select', a, h('option', { value: '' }, 'Scegli…'), p.length ? h('optgroup', { label: 'Possibili' }, p.map(i => h('option', { value: i.id }, nomeIng(i)))) : null, h('optgroup', { label: 'Tutti' }, t.filter(i => !p.includes(i)).map(i => h('option', { value: i.id }, nomeIng(i))))); s.value = valore || ''; return s; };
 function cercaFornitore(scelto) {
   const esito = h('div', { className: 'elenco' });
-  const filtra = t => { const q = t.trim().toLowerCase(); esito.replaceChildren(...(q.length < 2 ? [] : (D.memoria()?.fornitori || []).filter(f => f.nome.toLowerCase().includes(q)).slice(0, 12).map(f => h('button', { type: 'button', className: 'riga', onclick: () => scelto(f) }, f.nome)))); if (q.length >= 2 && !esito.childElementCount) esito.append(h('p', { className: 'vuoto' }, 'Nessun fornitore trovato.')); };
-  return h('div', {}, campo('Fornitore', h('input', { type: 'search', id: 'cerca-fornitore', placeholder: 'Scrivi almeno 2 lettere', autocomplete: 'off', oninput: e => filtra(e.target.value) })), esito);
+  const filtra = t => { const q = t.trim().toLowerCase(), r = (D.memoria()?.fornitori || []).filter(f => f.nome.toLowerCase().includes(q)); esito.replaceChildren(h('p', { className: 'nota' }, r.length === 1 ? '1 fornitore' : `${r.length} fornitori`), ...r.map(f => h('button', { type: 'button', className: 'riga', onclick: () => scelto(f) }, f.nome))); if (!r.length) esito.replaceChildren(h('p', { className: 'vuoto' }, 'Nessun fornitore trovato.')); };
+  filtra('');
+  return h('div', {}, campo('Fornitore', h('input', { type: 'search', id: 'cerca-fornitore', placeholder: 'Cerca, o scegli dall’elenco', autocomplete: 'off', oninput: e => filtra(e.target.value) })), esito);
 }
 
 // ───────── Ricevi merce ─────────
@@ -102,7 +103,7 @@ async function salva() {
   const dati = { id: m.id, fornitore_id: m.fornitore.id, documento_tipo: m.documento_tipo, documento_numero: m.documento_tipo === 'nessuno' ? '' : m.documento_numero, documento_data: m.documento_tipo === 'nessuno' ? null : m.documento_data || null, fattura_id: m.fattura_id, note: m.note, ricevuto_il: m.ricevuto_il || new Date().toISOString(), lotti };
   const foto = Object.fromEntries(Object.entries(m.foto).filter(([k]) => m.lotti.some(l => l.id === k)));
   await D.accoda(dati, foto); clearTimeout(tBozza); M = null; await D.salvaBozza(null);
-  const e = await D.invia(), r = e[m.id]; riepilogo = r ? r : { attesa: e.fermo || 'In attesa di invio' }; testa(); vista = 'ricevi'; disegna();
+  const e = await D.invia(), r = await D.esito(m.id); riepilogo = r ? r : { attesa: e.fermo || 'In attesa di invio' }; testa(); vista = 'ricevi'; disegna();
 }
 
 // ───────── Coda ─────────
@@ -161,10 +162,22 @@ async function scheda(l) {
 }
 
 // ───────── Ingredienti e abbinamenti ─────────
-let filtro = '';
+let filtro = '', parte = 'ingredienti';
+const schedeArchivio = () => h('div', { className: 'schede' }, [['ingredienti', 'Ingredienti'], ['fornitori', 'Fornitori']].map(([v, t]) => h('button', { 'aria-pressed': String(parte === v), onclick: () => { parte = v; archivio(); } }, t)));
+const archivio = () => parte === 'fornitori' ? fornitori() : ingredienti();
+function fornitori() { $('#pagina').replaceChildren(titolo('Archivio'), schedeArchivio(), h('section', { className: 'scheda' }, cercaFornitore(f => fornitore(f).catch(errore)))); }
+async function fornitore(f) {
+  const [p, l] = await Promise.all([D.rpc('prodotti_fornitore', { p_fornitore: f.id }), D.rpc('cerca_lotti', { p_testo: f.nome })]); if (vista !== 'archivio') return;
+  const suoi = l.filter(x => x.fornitore === f.nome), elenco = h('div'), vedi = t => { const q = t.trim().toLowerCase(), r = p.filter(x => `${x.descrizione} ${x.codice || ''} ${nomeIng(ingrediente(x.ingrediente_id))}`.toLowerCase().includes(q));
+    elenco.replaceChildren(...(r.length ? r.map(x => h('div', { className: 'voce' }, h('strong', {}, x.descrizione), h('small', {}, [x.codice && 'cod. ' + x.codice.toUpperCase(), `in ${x.volte} ${x.volte === 1 ? 'fattura' : 'fatture'}`, x.ultima && 'ultima ' + giorno(x.ultima)].filter(Boolean).join(' · ')), h('small', { className: x.ingrediente_id ? '' : 'segnala' }, x.ingrediente_id ? '✓ ' + nomeIng(ingrediente(x.ingrediente_id)) : 'Da abbinare'))) : [h('p', { className: 'vuoto' }, 'Nessun prodotto.')])); };
+  $('#pagina').replaceChildren(indietro('Fornitori', fornitori), titolo(f.nome), h('div', { className: 'azioni' }, ruolo() !== 'consulente' && h('button', { className: 'forte', onclick: () => { if (M && (M.fornitore || M.lotti.some(x => x.codice || x.quantita))) { avviso('C’è già un ricevimento aperto: completalo o annullalo', true); return vai('ricevi'); } M = nuovo(); M.fornitore = f; riepilogo = null; ricorda(); vai('ricevi'); } }, 'Ricevi merce'), resp() && p.length > 0 && h('button', { onclick: () => abbina(f).catch(errore) }, 'Abbina righe fattura')),
+    h('section', { className: 'scheda' }, h('h2', {}, `Prodotti nelle fatture (${p.length})`), p.length > 8 && campo('Cerca prodotto', h('input', { type: 'search', oninput: e => vedi(e.target.value) })), elenco),
+    h('section', { className: 'scheda' }, h('h2', {}, `Lotti ricevuti (${suoi.length})`), suoi.length ? suoi.slice(0, 50).map(x => h('button', { className: 'riga', onclick: () => { vista = 'lotti'; disegna(); scheda(x).catch(errore); } }, h('span', { className: 'capo' }, h('strong', {}, x.ingrediente), pillola(x.stato)), h('small', {}, `Lotto ${x.codice || '—'} · ${ora(x.ricevuto_il)}`))) : h('p', { className: 'vuoto' }, 'Nessun lotto ancora.')));
+  vedi(''); scrollTo(0, 0);
+}
 function ingredienti() {
   const elenco = h('div'), vedi = () => { const q = filtro.trim().toLowerCase(), r = D.memoria().ingredienti.filter(i => nomeIng(i).toLowerCase().includes(q)); elenco.replaceChildren(...(r.length ? r.map(i => h('button', { className: 'riga', onclick: () => resp() && moduloIng(i), disabled: !resp() }, h('span', { className: 'capo' }, h('strong', {}, nomeIng(i)), pillola(i.stato)), h('small', {}, [`misurato in ${i.unita_base}`, i.conservazione].filter(Boolean).join(' · ')))) : [h('p', { className: 'vuoto' }, 'Nessun ingrediente.')])); };
-  $('#pagina').replaceChildren(titolo('Ingredienti'), resp() ? h('div', { className: 'azioni' }, h('button', { className: 'forte', onclick: () => moduloIng(null) }, '+ Nuovo'), h('button', { onclick: () => abbina() }, 'Abbina righe fattura')) : '', campo('Cerca', h('input', { type: 'search', value: filtro, oninput: e => { filtro = e.target.value; vedi(); } })), elenco); vedi();
+  $('#pagina').replaceChildren(titolo('Archivio'), schedeArchivio(), resp() ? h('div', { className: 'azioni' }, h('button', { className: 'forte', onclick: () => moduloIng(null) }, '+ Nuovo'), h('button', { onclick: () => abbina() }, 'Abbina righe fattura')) : '', campo('Cerca', h('input', { type: 'search', value: filtro, oninput: e => { filtro = e.target.value; vedi(); } })), elenco); vedi();
 }
 function moduloIng(i) {
   const f = k => h('input', { name: k, value: i?.[k] || '', autocomplete: 'off' }), c = { nome: f('nome'), marchio: f('marchio'), produttore: f('produttore'), ean: f('ean'), unita_base: scelta([['', 'Scegli…'], ['g', 'Peso (g)'], ['ml', 'Volume (ml)'], ['pz', 'Pezzi']], i?.unita_base, { name: 'unita_base' }), conservazione: f('conservazione'), note: h('textarea', { name: 'note', rows: 2, value: i?.note || '' }) }, mot = h('textarea', { name: 'motivo', rows: 2 });
@@ -179,7 +192,7 @@ async function abbina(forn, doc) {
   const P = $('#pagina'), capo = [indietro(forn ? 'Altro fornitore' : 'Ingredienti', () => forn ? abbina() : ingredienti()), titolo('Abbina righe fattura', 'L’app propone, tu confermi. Nessun abbinamento è automatico.')];
   if (!forn) return P.replaceChildren(...capo, h('section', { className: 'scheda' }, cercaFornitore(f => abbina(f).catch(errore))));
   const d = await D.rpc('documenti_fornitore', { p_fornitore: forn.id }); doc ||= d[0]?.fattura_id;
-  const righe = doc ? await D.rpc('righe_documento', { p_fattura: doc, p_fornitore: forn.id }) : []; if (vista !== 'ingredienti') return;
+  const righe = doc ? await D.rpc('righe_documento', { p_fattura: doc, p_fornitore: forn.id }) : []; if (vista !== 'archivio') return;
   P.replaceChildren(...capo, h('section', { className: 'scheda' }, h('h2', {}, forn.nome), d.length ? campo('Fattura', scelta(d.map(x => [x.fattura_id, `${x.numero || 'senza numero'} del ${giorno(x.data)}`]), doc, { onchange: e => abbina(forn, Number(e.target.value)).catch(errore) })) : h('p', {}, 'Nessuna fattura per questo fornitore.')),
     ...righe.map(r => { const s = sceltaIng(r.ingrediente_id, {}, r.suggerimenti || []), mot = h('input', { placeholder: 'Obbligatorio se cambi un abbinamento' });
       return h('form', { className: 'scheda abbina', onsubmit: fai(async () => { if (!s.value) throw new Error('Scegli un ingrediente'); await D.rpc('conferma_abbinamento', { p_riga: r.riga_id, p_fornitore: forn.id, p_ingrediente: s.value, p_motivo: mot.value || null }); avviso('Abbinamento confermato'); await abbina(forn, doc); }) }, h('strong', {}, r.descrizione), h('small', {}, [r.codice && 'cod. ' + r.codice, r.quantita != null && `${mostra(r.quantita)} ${r.unita || '(unità mancante)'}`].filter(Boolean).join(' · ')), h('p', { className: r.ingrediente_id ? 'nota' : 'segnala' }, r.ingrediente_id ? '✓ Confermato' : 'Da abbinare'), campo('Ingrediente', s), r.ingrediente_id && campo('Motivo del cambio', mot), h('button', {}, r.ingrediente_id ? 'Cambia' : 'Conferma')); }));
@@ -196,7 +209,7 @@ async function utenti() {
 
 // ───────── Cornice ─────────
 let vista = 'ricevi';
-const PAGINE = { ricevi, lotti, ingredienti, utenti: () => utenti().catch(errore), coda: () => paginaCoda().catch(errore) };
+const PAGINE = { ricevi, lotti, archivio, utenti: () => utenti().catch(errore), coda: () => paginaCoda().catch(errore) };
 const vai = v => { vista = v; disegna(); scrollTo(0, 0); };
 const fuori = async () => { clearTimeout(tBozza); await D.esci(); M = riepilogo = null; disegna(); };
 async function testa() {
@@ -223,7 +236,7 @@ function disegna() {
     return P.replaceChildren(titolo('Entra'), h('form', { className: 'scheda', onsubmit: fai(async () => { try { await D.entra(e.value.trim(), p.value); } catch (x) { throw x.rete ? new Error(x.message) : x; } await avvia(); }) }, campo('Email', e), campo('Password', p), h('button', { className: 'forte' }, 'Entra'), h('button', { type: 'button', className: 'piatto', onclick: fai(async () => { if (!e.value.trim() || !e.checkValidity()) throw new Error('Scrivi prima la tua email'); await D.recupera(e.value.trim()); avviso('Se l’account esiste, riceverai un’email con il link'); }) }, 'Password dimenticata?'))); }
   if (!D.memoria()) return P.replaceChildren(titolo('Un momento…'), h('p', { className: 'vuoto', id: 'attesa' }, 'Carico i dati.'), h('div', { className: 'azioni' }, h('button', { onclick: () => avvia() }, 'Riprova'), h('button', { onclick: fuori }, 'Esci e cambia account')));
   if (ruolo() === 'consulente' && vista === 'ricevi') vista = 'lotti'; if (vista === 'utenti' && ruolo() !== 'amministratore') vista = 'lotti';
-  $('#menu').append(...[ruolo() !== 'consulente' && ['ricevi', 'Ricevi'], ['lotti', 'Lotti'], ['ingredienti', 'Ingredienti'], ruolo() === 'amministratore' && ['utenti', 'Utenti']].filter(Boolean).map(([v, t]) => h('button', { onclick: () => vai(v), 'aria-current': vista === v ? 'page' : null }, t)));
+  $('#menu').append(...[ruolo() !== 'consulente' && ['ricevi', 'Ricevi'], ['lotti', 'Lotti'], ['archivio', 'Archivio'], ruolo() === 'amministratore' && ['utenti', 'Utenti']].filter(Boolean).map(([v, t]) => h('button', { onclick: () => vai(v), 'aria-current': vista === v ? 'page' : null }, t)));
   PAGINE[vista]();
 }
 async function avvia() {
