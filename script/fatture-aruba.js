@@ -2,12 +2,14 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: orange; icon-glyph: file-invoice;
 
-// FATTURE ARUBA v2 - 02/01/2027
+// FATTURE ARUBA v3 - 02/01/2027
 // Legge le fatture ricevute dal pannello Aruba e le deposita in Ceraldi Fatture,
 // in "Fatture da Aruba" (in cima al Registro). NON scrive nel registro.
 // Nome consigliato in Scriptable: Fatture Aruba. Se ne usi un altro va bene: lo comunica lui all'app.
 // Si copia dall'app, che lo fa anche partire. Qui dentro non ci sono password ne' chiavi
 // segrete: utente, password e chiave di deposito stanno nel portachiavi dell'iPhone.
+// Controllo di quadratura: Aruba dice quante fatture ha per ogni anno. Se quelle censite sono di meno,
+// lo script scorre tutto l'elenco finche' non le trova, qualunque data abbiano.
 // Quando si puo' leggere lo decide il database: al massimo due volte al giorno da solo.
 
 const PANNELLO = 'https://fatturazioneelettronica.aruba.it/';
@@ -285,33 +287,37 @@ async function leggiElenco(anno, pagina) {
     's.setCallBackFunction(function(righe,op,ok){' +
     '  if(!ok){errore("elenco ' + anno + ' non disponibile");return;}' +
     '  function g(d){return d?d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2):"";}' +
-    '  fine({totale:s.getTotalCount(),righe:righe.map(function(r){return{' +
-    '    id:r.get("idFattura"),anno:r.get("data")?r.get("data").getFullYear():' + anno + ',' +
-    '    numero:r.get("numero"),fornitore:r.get("mittente"),ricezione:g(r.get("dataRicezione")),importo:r.get("totaleDocumento")};})});' +
+    '  fine({totale:s.getTotalCount(),righe:righe.map(function(r){var t=r.get("totaleDocumento");return{' +
+    '    id:r.get("idFattura")||"",pos:Number(r.get("posizione"))||0,file:r.get("sdiFileName")||"",numero:String(r.get("numero")||""),' +
+    '    fornitore:r.get("mittente")||"",data:g(r.get("data")),ricezione:g(r.get("dataRicezione")),tipo:String(r.get("tipo")||""),' +
+    '    importo:t===null||t===undefined?"":String(t)};})});' +
     '});s.load();', 40000);
 }
 
-// Tutte le ricevute dal giorno "dal" in poi. L'anno di Aruba e' quello della fattura:
-// a gennaio arrivano ancora fatture di dicembre, quindi si guarda anche l'anno prima.
-async function ricevuteDal(dal) {
-  const anno = new Date().getFullYear(), viste = {}, tutte = [];
-  for (let a = anno; a >= Math.min(anno - 1, Number(dal.slice(0, 4))); a--) {
-    for (let p = 1; p <= 30; p++) {
-      const e = await leggiElenco(a, p);
-      let nuove = 0;
-      e.righe.forEach(function (r) {
-        if (!r.id || viste[r.id]) return;
-        viste[r.id] = true;
-        nuove++;
-        if (!r.ricezione || r.ricezione >= dal) tutte.push(r);
-      });
-      annota('Elenco ' + a + ', pagina ' + p + ': ' + e.righe.length + ' righe');
-      const ultima = e.righe[e.righe.length - 1];
-      if (e.righe.length < PER_PAGINA || !nuove || (ultima.ricezione && ultima.ricezione < dal)) break;
-      await attendi(400);
+// Un intoppo momentaneo non deve fermare il controllo: si riprova una volta.
+async function conUnRitentativo(fa) {
+  try { return await fa(); } catch (e) { annota('Riprovo: ' + pulisci(e)); await attendi(2500); return await fa(); }
+}
+
+// Censisce le fatture di un anno. Si ferma appena i conti tornano; se non tornano arriva in fondo all'elenco.
+// Restituisce quante ne dichiara Aruba e quante non si sono trovate.
+async function censisci(permesso, a) {
+  let viste = 0;
+  for (let p = 1; p <= 300; p++) {
+    const e = await conUnRitentativo(function () { return leggiElenco(a.anno, p); });
+    const censite = await conUnRitentativo(function () {
+      return ceraldi('aruba_censisci', { p_lettura: permesso.lettura, p_anno: a.anno, p_totale: e.totale, p_righe: e.righe });
+    });
+    viste += e.righe.length;
+    annota('Anno ' + a.anno + ', pagina ' + p + ': Aruba ' + e.totale + ', censite ' + censite);
+    if (!e.righe.length || viste >= e.totale) {
+      const mancano = await conUnRitentativo(function () { return ceraldi('aruba_scansione_fine', { p_lettura: permesso.lettura, p_anno: a.anno }); });
+      return { anno: a.anno, totale: e.totale, mancano: mancano };
     }
+    if (!a.completa && censite >= e.totale) return { anno: a.anno, totale: e.totale, mancano: 0 };
+    await attendi(400);
   }
-  return tutte;
+  throw new Error('elenco ' + a.anno + ' troppo lungo');
 }
 
 async function leggiXml(f) {
@@ -337,16 +343,18 @@ async function leggiXml(f) {
 }
 
 async function leggiEDeposita(permesso) {
-  const tutte = await ricevuteDal(permesso.dal);
-  let mancanti = [];
-  for (let i = 0; i < tutte.length; i += 400) {
-    mancanti = mancanti.concat(await ceraldi('aruba_mancanti', { p_ids: tutte.slice(i, i + 400).map(function (r) { return r.id; }) }));
+  const e = { trovate: 0, nuove: 0, presenti: 0, errori: 0, restano: 0, introvabili: 0, motivo: '', conti: [] };
+  for (const a of permesso.anni) {
+    const c = await censisci(permesso, a);
+    e.conti.push(c);
+    e.trovate += c.totale;
+    e.introvabili += c.mancano;
   }
   // Dalla piu' recente: se ci si ferma a meta', le ultime arrivate ci sono gia' e il resto si riprende dopo.
-  const daFare = tutte.filter(function (r) { return mancanti.indexOf(r.id) >= 0; })
-    .sort(function (a, b) { return a.ricezione < b.ricezione ? 1 : a.ricezione > b.ricezione ? -1 : 0; });
-  annota('Ricevute dal ' + gg(permesso.dal) + ': ' + tutte.length + ', da scaricare: ' + daFare.length);
-  const e = { trovate: tutte.length, nuove: 0, presenti: 0, errori: 0, restano: 0, motivo: '' };
+  const daFare = (await ceraldi('aruba_da_scaricare', { p_lettura: permesso.lettura, p_massimo: 500 })).map(function (r) {
+    return { id: r.aruba_id, anno: r.anno, numero: r.numero, fornitore: r.fornitore, ricezione: r.ricezione, importo: r.importo };
+  });
+  annota('Su Aruba ' + e.trovate + ', da scaricare ' + daFare.length);
   let giro = daFare.slice(0, MASSIMO), fermo = false;
   // Due passate: quelle non lette al primo giro si riprovano una volta alla fine.
   for (let passata = 1; passata <= 2 && giro.length && !fermo; passata++) {
@@ -410,10 +418,10 @@ async function lettura(forza) {
   }
 
   let esito, nota;
-  const daRiprendere = e ? e.errori + e.restano : 0;
+  const daRiprendere = e ? e.errori + e.restano + e.introvabili : 0;
   const quante = daRiprendere === 1 ? 'resta 1 fattura da leggere' : 'restano ' + daRiprendere + ' fatture da leggere';
-  if (e && !e.errori) { esito = 'riuscita'; nota = e.restano ? quante : null; }
-  else if (e) { esito = 'errore'; nota = quante + ' (' + e.motivo + ')'; }
+  if (e && !e.errori && !e.introvabili) { esito = 'riuscita'; nota = e.restano ? quante : null; }
+  else if (e) { esito = 'errore'; nota = quante + (e.introvabili ? ' (Aruba ne conta ' + e.introvabili + ' in piu\' di quelle in elenco)' : ' (' + e.motivo + ')'); }
   else { esito = accesso ? 'accesso' : 'errore'; nota = guasto || 'accesso non completato'; }
   await ceraldi('aruba_fine', { p_lettura: permesso.lettura, p_esito: esito, p_trovate: e ? e.trovate : null, p_messaggio: nota });
   annota('Esito: ' + esito + (nota ? ', ' + nota : ''));
@@ -422,7 +430,7 @@ async function lettura(forza) {
   if (!e) return { titolo: 'Lettura non riuscita', testo: nota + torna };
   return {
     titolo: e.nuove === 0 ? (daRiprendere ? 'Lettura non completa' : 'Nessuna fattura nuova') : e.nuove === 1 ? '1 fattura nuova' : e.nuove + ' fatture nuove',
-    testo: (e.presenti ? 'Gia\' nel registro: ' + e.presenti + '. ' : '') + (nota ? 'Attenzione: ' + nota + '. Tocca di nuovo "Leggi adesso" per continuare.' : '') + torna
+    testo: (daRiprendere ? '' : 'Controllate tutte le ' + e.trovate + ' fatture su Aruba: il conto torna. ') + (e.presenti ? 'Gia\' nel registro: ' + e.presenti + '. ' : '') + (nota ? 'Attenzione: ' + nota + '. Tocca di nuovo "Leggi adesso" per continuare.' : '') + torna
   };
 }
 
