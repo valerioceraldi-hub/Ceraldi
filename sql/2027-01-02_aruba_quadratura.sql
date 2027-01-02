@@ -281,6 +281,7 @@ end $$;
 create or replace function public.aruba_sentinella(p_prova boolean default false) returns text
 language plpgsql volatile security definer set search_path = '' as $$
 declare v_ok timestamptz; v_giorni int; v_mancano int; v_titolo text; v_testo text;
+  anon text := 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcXFwdHBwcm1mamxvbG9yZGFxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU4NDQ3MDgsImV4cCI6MjA5MTQyMDcwOH0.kTnxsNY3tua_ya4LCB8-vkVdQ1QBPGtLL7Gfg121d1o';  -- chiave pubblica
 begin
   if not exists (select 1 from public.aruba_letture) then return 'mai usata'; end if;
   select max(finita_il) into v_ok from public.aruba_letture where esito = 'riuscita';
@@ -297,7 +298,7 @@ begin
   if exists (select 1 from public.notifiche where app = 'fatture' and tipo = 'aruba' and creata_il > now() - interval '47 hours') then return 'gia avvisato'; end if;
   if p_prova then return v_titolo || ' | ' || v_testo; end if;
   perform net.http_post(url := 'https://qaqqptpprmfjlolordaq.supabase.co/functions/v1/notifica',
-    headers := jsonb_build_object('Content-Type', 'application/json', 'x-sistema-secret', (select valore from public.app_segreti where chiave = 'sistema_secret')),
+    headers := jsonb_build_object('Content-Type', 'application/json', 'apikey', anon, 'Authorization', 'Bearer ' || anon, 'x-sistema-secret', (select valore from public.app_segreti where chiave = 'sistema_secret')),
     body := jsonb_build_object('app', 'fatture', 'tipo', 'aruba', 'titolo', v_titolo, 'testo', v_testo,
       'link', 'https://valerioceraldi-hub.github.io/Ceraldi/Primanota.html#registro'), timeout_milliseconds := 30000);
   return 'avviso inviato: ' || v_titolo;
