@@ -1,5 +1,5 @@
 // Accesso, chiamate al server, memoria del telefono e coda delle registrazioni.
-import { URL_BASE, CHIAVE } from './config.js';
+import { URL_BASE, CHIAVE, PREFISSO } from './config.js';
 const leggi = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 const scrivi = (k, v) => v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v));
 
@@ -7,8 +7,8 @@ export class Errore extends Error { constructor(m, d = {}) { super(m); Object.as
 const rete = async (url, o) => { try { return await fetch(url, { ...o, signal: AbortSignal.timeout(o.tempo || 20000) }); } catch { throw new Errore('Connessione assente', { rete: true }); } };
 
 // ── Accesso ──
-export const sessione = () => leggi('food.sessione');
-const salvaSessione = s => scrivi('food.sessione', s && { token: s.access_token, rinnovo: s.refresh_token, scade: Date.now() + s.expires_in * 1000, utente: s.user.id, email: s.user.email });
+export const sessione = () => leggi(PREFISSO + '.sessione');
+const salvaSessione = s => scrivi(PREFISSO + '.sessione', s && { token: s.access_token, rinnovo: s.refresh_token, scade: Date.now() + s.expires_in * 1000, utente: s.user.id, email: s.user.email });
 async function gettone(tipo, corpo) {
   const r = await rete(`${URL_BASE}/auth/v1/token?grant_type=${tipo}`, { method: 'POST', headers: { apikey: CHIAVE, 'content-type': 'application/json' }, body: JSON.stringify(corpo) });
   if (r.ok) return salvaSessione(await r.json());
@@ -27,14 +27,14 @@ export async function nuovaPassword(permesso, password) {
   throw new Errore(d.error_code === 'same_password' ? 'È uguale alla password attuale: scegline un’altra, oppure entra con quella' : d.error_code === 'weak_password' ? 'Password troppo debole: scegline una più lunga' : r.status === 401 || r.status === 403 ? 'Link scaduto: chiedine uno nuovo' : 'Password non salvata: riprova');
 }
 export async function esci() {
-  const s = sessione(); scrivi('food.sessione', null); scrivi('food.memoria', null);
+  const s = sessione(); scrivi(PREFISSO + '.sessione', null); scrivi(PREFISSO + '.memoria', null);
   if (s) rete(`${URL_BASE}/auth/v1/logout?scope=local`, { method: 'POST', headers: { apikey: CHIAVE, authorization: `Bearer ${s.token}` } }).catch(() => {});
 }
 // Un solo rinnovo alla volta, anche con più schede aperte.
-const rinnova = vecchio => navigator.locks.request('food.rinnovo', async () => {
+const rinnova = vecchio => navigator.locks.request(PREFISSO + '.rinnovo', async () => {
   const s = sessione(); if (!s) throw new Errore('Entra di nuovo', { accesso: true });
   if (s.token !== vecchio) return;
-  try { await gettone('refresh_token', { refresh_token: s.rinnovo }); } catch (e) { if (e.accesso) scrivi('food.sessione', null); throw e; }
+  try { await gettone('refresh_token', { refresh_token: s.rinnovo }); } catch (e) { if (e.accesso) scrivi(PREFISSO + '.sessione', null); throw e; }
 });
 async function chiama(via, o = {}, riprova = true) {
   let s = sessione(); if (!s) throw new Errore('Entra di nuovo', { accesso: true });
@@ -56,16 +56,16 @@ export const tabella = async via => (await chiama(`/rest/v1/${via}`, { headers: 
 export const foto = async via => URL.createObjectURL(await (await chiama(`/storage/v1/object/authenticated/food-foto/${via}`)).blob());
 
 // ── Elenchi tenuti sul telefono per lavorare senza rete (nessun importo) ──
-export const memoria = () => { const m = leggi('food.memoria'); return m && m.utente === sessione()?.utente ? m : null; };
+export const memoria = () => { const m = leggi(PREFISSO + '.memoria'); return m && m.utente === sessione()?.utente ? m : null; };
 export async function aggiornaMemoria() {
   const utente = sessione()?.utente, ruolo = await rpc('ruolo');
-  if (!ruolo) { scrivi('food.memoria', null); throw new Errore('Il tuo account non è abilitato a Food Control', { escluso: true }); }
+  if (!ruolo) { scrivi(PREFISSO + '.memoria', null); throw new Errore('Il tuo account non è abilitato a Food Control', { escluso: true }); }
   const [fornitori, ingredienti] = await Promise.all([rpc('elenco_fornitori'), tabella('ingredienti?select=*&order=nome')]);
-  if (sessione()?.utente === utente) scrivi('food.memoria', { utente, ruolo, fornitori, ingredienti, quando: Date.now() });
+  if (sessione()?.utente === utente) scrivi(PREFISSO + '.memoria', { utente, ruolo, fornitori, ingredienti, quando: Date.now() });
 }
 
 // ── Coda: ogni registrazione sta sul telefono finché il server non la conferma ──
-const db = () => new Promise((ok, no) => { const r = indexedDB.open('food', 1);
+const db = () => new Promise((ok, no) => { const r = indexedDB.open(PREFISSO, 1);
   r.onupgradeneeded = () => { r.result.createObjectStore('coda', { keyPath: 'id' }); r.result.createObjectStore('bozza', { keyPath: 'utente' }); };
   r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 async function op(negozio, modo, f) { const d = await db(); try { return await new Promise((ok, no) => { const t = d.transaction(negozio, modo), r = f(t.objectStore(negozio)); t.oncomplete = () => ok(r?.result); t.onerror = t.onabort = () => no(t.error); }); } finally { d.close(); } }
@@ -80,7 +80,7 @@ export const salvaBozza = m => op('bozza', 'readwrite', s => m ? s.put({ utente:
 const fatti = {};
 export async function esito(id) { if (fatti[id]) return fatti[id]; const v = (await coda()).find(x => x.id === id); return v ? (v.stato === 'errore' ? { errore: v.errore } : null) : { id }; }
 // Ritorna gli esiti per codice. L'invio ripetuto è sicuro: il server riconosce il codice della registrazione.
-export const invia = () => navigator.locks.request('food.invio', async () => {
+export const invia = () => navigator.locks.request(PREFISSO + '.invio', async () => {
   const esiti = {}, io = sessione()?.utente;
   for (const v of await coda()) {
     if (v.stato !== 'attesa') continue;

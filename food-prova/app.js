@@ -1,4 +1,5 @@
 import * as D from './dati.js';
+import { PROVA } from './config.js';
 const $ = s => document.querySelector(s);
 // Tutto il testo passa da nodi di testo: nessun dato diventa HTML.
 function h(tag, a = {}, ...figli) {
@@ -135,7 +136,7 @@ function esporta() {
     h('button', { onclick: fai(async () => { const r = await prendi(), c = v => { v = String(v); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; };
       const u = URL.createObjectURL(new Blob(['\ufeff' + [CAMPI.map(x => c(x[1])), ...r.map(l => CAMPI.map(x => c(cella(l, x))))].map(x => x.join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' })), a = h('a', { href: u, download: `lotti_${dal.value}_${al.value}.csv` }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }) }, 'CSV'),
     h('button', { onclick: fai(async () => { const r = await prendi(); document.querySelector('#stampa')?.remove();
-      document.body.append(h('div', { id: 'stampa' }, h('h1', {}, 'Registro dei lotti ricevuti — AMBIENTE DI PROVA'), h('p', {}, `Dal ${giorno(dal.value)} al ${giorno(al.value)} · ${r.length} lotti · generato il ${ora(new Date())}`), h('table', {}, h('thead', {}, h('tr', {}, CAMPI.map(x => h('th', {}, x[1])))), h('tbody', {}, r.map(l => h('tr', {}, CAMPI.map(x => h('td', {}, cella(l, x))))))))); window.print(); }) }, 'PDF (stampa)'),
+      document.body.append(h('div', { id: 'stampa' }, h('h1', {}, 'Registro dei lotti ricevuti' + (PROVA ? ' (AMBIENTE DI PROVA)' : '')), h('p', {}, `Dal ${giorno(dal.value)} al ${giorno(al.value)} · ${r.length} lotti · generato il ${ora(new Date())}`), h('table', {}, h('thead', {}, h('tr', {}, CAMPI.map(x => h('th', {}, x[1])))), h('tbody', {}, r.map(l => h('tr', {}, CAMPI.map(x => h('td', {}, cella(l, x))))))))); window.print(); }) }, 'PDF (stampa)'),
     h('button', { onclick: fai(async () => { const r = await D.rpc('eventi_verifica'); avviso(r == null ? 'Registro delle modifiche integro' : `Il registro risulta alterato dall’evento ${r}`, r != null); }) }, 'Verifica integrità')));
 }
 const NOMI = { codice: 'Lotto', scadenza: 'Scadenza', quantita: 'Quantità', unita: 'Unità', temperatura: 'Temperatura', stato: 'Stato', ingrediente_id: 'Ingrediente', fattura_id: 'Fattura collegata' };

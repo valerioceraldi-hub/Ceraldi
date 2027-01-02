@@ -1,0 +1,2 @@
+// Progetto Ceraldi. La chiave è quella pubblica, già usata dalle altre app: i permessi li decide il database.
+export const URL_BASE = 'https://qaqqptpprmfjlolordaq.supabase.co', CHIAVE = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcXFwdHBwcm1mamxvbG9yZGFxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU4NDQ3MDgsImV4cCI6MjA5MTQyMDcwOH0.kTnxsNY3tua_ya4LCB8-vkVdQ1QBPGtLL7Gfg121d1o', PREFISSO = 'foodv', PROVA = false;
