@@ -607,7 +607,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.75.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.76.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -45463,7 +45463,7 @@ async function arAggiorna(){
     if(arVisibile()){ await arLeggiRighe(); AR.letto = Date.now(); }
     AR.errore = '';
   }catch(e){ AR.errore = 'Non riesco a leggere lo stato di Aruba. Controlla la connessione e riprova.'; }
-  arBadge(); arRender();
+  arBadge(); arRender(); arSegui();
 }
 function arBadge(){
   var b = document.getElementById('arBadge'); if(!b) return;
@@ -45474,7 +45474,7 @@ function arBadge(){
 /* ── All'apertura dell'app ── */
 async function arApertura(){
   try{ await arLeggiStato(); }catch(e){ return; }
-  arBadge(); if(arVisibile()) arAggiorna();
+  arBadge(); arSegui(); if(arVisibile()) arAggiorna();
   if(!arPuo() || AR.occupato) return;
   var ultimo = 0; try{ ultimo = +localStorage.getItem(AR_K_LANCIO) || 0; }catch(e){}
   // conLink: l'app è stata aperta da un'altra app su una fattura precisa, non si porta altrove
@@ -45499,19 +45499,22 @@ function arLancia(forza){
   // Se iOS non ha aperto Scriptable siamo ancora qui: si offre il pulsante.
   setTimeout(function(){ if(AR.lancio && document.visibilityState === 'visible'){ AR.lancio = 0; arAvviso('leggi'); } }, 3000);
 }
-function arApriScriptable(coda){ location.href = 'scriptable:///run/' + encodeURIComponent(AR_SCRIPT) + '?' + coda; }
+// Il nome vero lo comunica lo script stesso a ogni lettura: se in Scriptable si chiama in un altro modo va bene lo stesso
+function arNomeScript(){ return (AR.st && AR.st.script) || AR_SCRIPT; }
+function arApriScriptable(coda){ location.href = 'scriptable:///run/' + encodeURIComponent(arNomeScript()) + '?' + coda; }
 
 document.addEventListener('visibilitychange', function(){
   if(document.visibilityState !== 'visible'){ AR.nascosta = Date.now(); return; }
   if(window.CERALDI_IN_PAUSA || !_authSess || !_authSess.acc) return;
-  if(AR.lancio){ AR.lancio = 0; arSegui(0); return; }
+  if(AR.lancio || (AR.st && AR.st.motivo === 'in_corso')){ AR.lancio = 0; arAggiorna().then(function(){ if(AR.st && AR.st.motivo !== 'in_corso') arNovita(); }); return; }
   if(AR.nascosta && Date.now() - AR.nascosta > 1800000){ AR.conLink = false; arApertura(); }
 });
-// Di ritorno da Scriptable: se la lettura è ancora in corso si aspetta che finisca.
-async function arSegui(giro){
-  await arAggiorna();
-  if(AR.st && AR.st.motivo === 'in_corso' && giro < 30){ setTimeout(function(){ if(document.visibilityState === 'visible') arSegui(giro + 1); }, 6000); return; }
-  arNovita();
+// Finché una lettura è in corso si ricontrolla ogni 5 secondi, comunque sia partita. Finita: si dice cosa c'è.
+var _arTimer = null;
+function arSegui(){
+  clearTimeout(_arTimer); _arTimer = null;
+  if(!AR.st || AR.st.motivo !== 'in_corso' || document.visibilityState !== 'visible') return;
+  _arTimer = setTimeout(async function(){ await arAggiorna(); if(AR.st && AR.st.motivo !== 'in_corso') arNovita(); }, 5000);
 }
 
 /* ── Barra in basso: dice cosa c'è e offre subito il modo di farlo ── */
@@ -45531,17 +45534,39 @@ function arVai(){ arAvviso(''); AR.aperta = true; window._tabScrollY['view-lista
 function arEntra(){
   if(AR.avviso === 'nuove') arAvviso('');
   arRender();
-  if(Date.now() - (AR.letto || 0) > 30000) arAggiorna();
+  if(Date.now() - (AR.letto || 0) > 30000 || (AR.st && AR.st.motivo === 'in_corso')) arAggiorna();
 }
 
 /* ── Riquadro in cima al Registro: chiuso è una riga, si apre da solo se c'è qualcosa da fare ── */
-var AR_NO = { in_corso: 'Lettura in corso…', troppi_tentativi: 'Per oggi i tentativi sono finiti: riprova domani.' };
+var AR_NO = { in_corso: 'Resta in Scriptable finché la lettura non finisce.', troppi_tentativi: 'Per oggi i tentativi sono finiti: riprova domani.' };
+function arTipo(td){
+  if(tipoFromTD(td).tipo === 'nota_credito') return 'Nota di credito';
+  return /^TD0[59]$/.test(td) ? 'Nota di debito' : /^TD(1[6-9]|2[0-3])$/.test(td) ? 'Autofattura' : 'Fattura';
+}
 function arRiga(r, tasti){
-  var nc = r.tipo_documento === 'TD04';
-  return '<div class="ar-riga"><div class="ar-r1"><b>' + esc(r.fornitore || 'Fornitore non indicato') + '</b><span>' + (r.importo == null ? '—' : (nc ? '-' : '') + fmt(Math.abs(+r.importo))) + '</span></div>' +
-    '<div class="ar-r2">' + (nc ? 'Nota di credito' : 'Fattura') + ' n° ' + esc(r.numero || '—') + ' del ' + _anData(r.data_doc) + (r.data_ricezione ? ' · ricevuta il ' + _anData(r.data_ricezione) : '') + '</div>' +
+  var tipo = arTipo(r.tipo_documento), nc = tipo === 'Nota di credito';
+  return '<div class="ar-riga"><div class="ar-r1"><b>' + esc(r.fornitore || 'Fornitore non indicato') + '</b><span>' + (r.importo == null ? '—' : (nc ? '−' : '') + fmt(Math.abs(+r.importo))) + '</span></div>' +
+    '<div class="ar-r2">' + (nc ? '<b class="ar-nc">' + tipo + '</b>' : tipo) + ' n° ' + esc(r.numero || '—') + ' del ' + _anData(r.data_doc) + (r.data_ricezione ? ' · ricevuta il ' + _anData(r.data_ricezione) : '') + '</div>' +
     (r.stato === 'in_corso' ? '<div class="ar-motivo">Importazione in corso</div>' : r.motivo ? '<div class="ar-motivo">' + esc(r.motivo) + '</div>' : '') +
-    (tasti && arPuo() ? '<div class="ar-tasti">' + tasti + '</div>' : '') + '</div>';
+    '<div class="ar-tasti"><button onclick="arVedi(' + r.id + ')">Vedi dettagli</button>' + (tasti && arPuo() ? tasti : '') + '</div></div>';
+}
+// Il documento come si vede nel Registro, prima di importarlo. Solo lettura; l'XML si scarica al tocco, uno alla volta.
+async function arVedi(id){
+  var r = AR.righe.find(function(x){ return x.id === id; }); if(!r) return;
+  var mo = document.getElementById('fattMo'), body = document.getElementById('fattMoBody'), att = function(t){ return '<div style="padding:40px;text-align:center;color:rgba(255,255,255,.6);font-size:14px">' + t + '</div>'; };
+  _fattMoDdtId = null;   // non è nel registro: «Rimuovi» non si applica
+  document.getElementById('fattMoElimina').style.display = 'none';
+  document.getElementById('fattMoTitle').textContent = '📎 ' + arTipo(r.tipo_documento) + ' ' + (r.numero || '') + ' — ' + (r.fornitore || '');
+  document.getElementById('fattMoSub').textContent = 'In arrivo da Aruba: non è ancora nel registro';
+  body.innerHTML = att('Carico il documento…');
+  mo.style.zIndex = '100000'; mo.style.display = 'flex'; AR.vedo = id;
+  try{
+    var d = await sbFetch('aruba_arrivo?id=eq.' + id + '&select=xml,nome_file');
+    if(AR.vedo !== id || mo.style.display === 'none') return;
+    if(!d || !d[0] || !d[0].xml) throw new Error('vuoto');
+    body.innerHTML = renderFatturaXML(d[0].xml, { fornitore: r.fornitore, numero: r.numero, data: r.data_doc, importo: r.importo, fatturaAllegataName: d[0].nome_file });
+    body.scrollTop = 0;
+  }catch(e){ if(AR.vedo === id) body.innerHTML = att('Non riesco a caricare il documento. Chiudi e riprova.'); }
 }
 function arRender(){
   var c = document.getElementById('arCard'); if(!c) return;
@@ -45550,13 +45575,13 @@ function arRender(){
   var puo = arPuo(), fermo = S.ultima_riuscita ? Math.floor((Date.now() - new Date(S.ultima_riuscita).getTime()) / 86400000) : null;
   if(AR.errore) h += '<div class="ar-nota">' + esc(AR.errore) + '</div>';
   if(S.ultimo_esito === 'accesso') h += '<div class="ar-nota">Aruba non ha accettato l\'accesso automatico' + (S.ultimo_messaggio ? ': ' + esc(S.ultimo_messaggio) : '') + '. Tocca «Leggi adesso» dall\'iPhone e completa tu l\'accesso.</div>';
-  else if(S.ultimo_esito === 'errore') h += '<div class="ar-nota">L\'ultima lettura non è finita' + (S.ultimo_messaggio ? ': ' + esc(S.ultimo_messaggio) : '') + '. Quello che manca viene ripreso alla prossima.</div>';
+  else if(S.ultimo_esito === 'errore') h += '<div class="ar-nota">L\'ultima lettura non è finita' + (S.ultimo_messaggio ? ': ' + esc(S.ultimo_messaggio) : '') + '. Tocca «Leggi adesso» dall\'iPhone collegato: riprende da dove si era fermata.</div>';
   else if(S.ultimo_esito === 'riuscita' && S.ultimo_messaggio) h += '<div class="ar-nota">Lettura non completa: ' + esc(S.ultimo_messaggio) + '. Tocca «Leggi adesso» per continuare.</div>';
   else if(fermo >= 2) h += '<div class="ar-nota">Nessuna lettura da ' + fermo + ' giorni: potrebbero mancare fatture. Apri l\'app dall\'iPhone collegato.</div>';
 
   var daFare = (S.in_arrivo || 0) + (S.da_vedere || 0), aperta = AR.aperta == null ? !!(daFare || h || AR.setup || (puo && !S.ultima_riuscita)) : AR.aperta;
   h = '<button class="ar-testa" aria-expanded="' + aperta + '" onclick="AR.aperta=' + !aperta + ';arRender()"><span class="ar-tt"><span class="ar-tit">📬 Fatture da Aruba' + (daFare ? ' <span class="rco-badge">' + daFare + '</span>' : '') + '</span>' +
-    '<span class="ar-sub">' + (S.ultima_riuscita ? 'Ultima lettura riuscita: ' + _auQuando(S.ultima_riuscita) : 'Nessuna lettura fatta finora') + (!aperta && h ? ' · <b>da controllare</b>' : '') + '</span></span><span class="ar-fr" aria-hidden="true">' + (aperta ? '⌃' : '⌄') + '</span></button>' + h;
+    '<span class="ar-sub">' + (S.motivo === 'in_corso' ? 'Lettura in corso…' + (S.controllate ? ' ' + arQuante(S.controllate) + (S.controllate === 1 ? ' controllata' : ' controllate') : '') : S.ultima_riuscita ? 'Ultima lettura riuscita: ' + _auQuando(S.ultima_riuscita) : S.ultimo_esito ? 'Nessuna lettura completa finora' : 'Nessuna lettura fatta finora') + (!aperta && h ? ' · <b>da controllare</b>' : '') + '</span></span><span class="ar-fr" aria-hidden="true">' + (aperta ? '⌃' : '⌄') + '</span></button>' + h;
   c.classList.toggle('chiusa', !aperta);
   if(!aperta){ c.innerHTML = h.slice(0, h.indexOf('</button>') + 9); return; }
 
@@ -45602,7 +45627,7 @@ function arSetupHtml(){
   if(P.passo === 0) return '<div class="ar-setup">Preparo lo script…</div>';
   if(P.passo < 0) return '<div class="ar-setup">Non riesco a preparare lo script: controlla la connessione.<button class="btn btn-s" onclick="arApriSetup()">Riprova</button>' + chiudi + '</div>';
   return '<div class="ar-setup"><div class="ar-cap">Collega questo iPhone: due passi</div>' +
-    '<div class="ar-passo"><b>1. Metti lo script in Scriptable</b><span>Tocca «Copia lo script». In Scriptable tocca +, incolla, poi tocca il nome in alto e scrivi <b>' + AR_SCRIPT + '</b>. Tocca Fine e torna qui.</span>' +
+    '<div class="ar-passo"><b>1. Metti lo script in Scriptable</b><span>Tocca «Copia lo script». In Scriptable tocca + (se lo script c\'è già aprilo dai tre puntini e cancella tutto), incolla, poi tocca il nome in alto e scrivi <b>' + esc(arNomeScript()) + '</b>. Tocca Fine e torna qui.</span>' +
     '<button class="btn btn-s" onclick="arCopia(\'script\',this)">' + (P.fatto1 ? '✓ Script copiato' : 'Copia lo script') + '</button></div>' +
     '<div class="ar-passo"><b>2. Collegalo all\'app</b><span>Tocca qui sotto: si apre Scriptable. Se l\'iPhone chiede di incollare, scegli «Consenti». Serve una volta sola.</span>' +
     '<button class="btn btn-p" onclick="arCopia(\'chiave\',this)">Collega e fai la prima lettura</button></div>' + chiudi + '</div>';
@@ -45654,12 +45679,17 @@ async function arImporta(ids, daSola){
   var entrate = 0, dubbi = 0, guasto = false;
   try{
     if(!ids){ await arLeggiRighe(); ids = AR.righe.filter(function(r){ return r.stato === 'in_arrivo' || r.stato === 'in_corso'; }).map(function(r){ return r.id; }); }
+    // Prima le fatture dalla più vecchia, poi le note di credito: così trovano già nel registro la fattura a cui si riferiscono
+    var posto = {}; AR.righe.forEach(function(r){ posto[r.id] = (arTipo(r.tipo_documento) === 'Nota di credito' ? '1' : '0') + (r.data_doc || '') + String(r.id).padStart(12, '0'); });
+    var perOrdine = function(a, b){ return posto[a] < posto[b] ? -1 : posto[a] > posto[b] ? 1 : 0; };
+    ids = ids.slice().sort(perOrdine);
     // I doppioni si cercano nell'elenco in memoria: deve essere quello di adesso
     if(ids.length && !(await loadAll())) throw new Error('registro non aggiornato');
     var piva = await azPiva();
     for(var b = 0; b < ids.length; b += 20){
       // Chi prende per primo ha le fatture: un altro dispositivo riceve un elenco vuoto
       var prese = await sbFetch('rpc/aruba_prendi', { method: 'POST', _az: true, body: JSON.stringify({ p_ids: ids.slice(b, b + 20) }) }) || [];
+      prese.sort(function(x, y){ return perOrdine(x.id, y.id); });
       var files = [], perNome = {};
       for(var i = 0; i < prese.length; i++){
         var r = prese[i], no = arDubbio(r, daSola, piva);
@@ -45725,9 +45755,10 @@ function arAutomazione(card, ico){
 .ar-r1 span{font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
 .ar-r2{font-size:12px;color:var(--ink3);margin-top:2px}
 .ar-motivo{font-size:12px;color:var(--ink);margin-top:5px;padding:7px 9px;background:rgba(255,149,0,.12);border-radius:8px}
-.ar-tasti{display:flex;gap:18px;margin-top:2px}
+.ar-tasti{display:flex;flex-wrap:wrap;gap:0 18px;margin-top:2px}
+.ar-nc{color:var(--red);font-weight:700}
 .ar-tasti button,.ar-link{background:none;border:0;padding:8px 0;font:inherit;font-size:13px;font-weight:600;color:var(--blue);cursor:pointer}
-.ar-tasti button+button{color:var(--ink3)}
+.ar-tasti button[onclick^=arScarta]{color:var(--ink3)}
 .ar-link{display:block;color:var(--ink3);font-weight:500;padding:8px 0 0}
 .ar-det{margin-top:10px;font-size:12.5px;color:var(--ink3)}
 .ar-sw{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding-top:12px;border-top:.5px solid var(--sep);cursor:pointer}
