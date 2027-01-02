@@ -2,10 +2,10 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: orange; icon-glyph: file-invoice;
 
-// FATTURE ARUBA v1 - 02/01/2027
+// FATTURE ARUBA v2 - 02/01/2027
 // Legge le fatture ricevute dal pannello Aruba e le deposita in Ceraldi Fatture,
 // in "Fatture da Aruba" (in cima al Registro). NON scrive nel registro.
-// Nome da dare allo script in Scriptable: Fatture Aruba
+// Nome consigliato in Scriptable: Fatture Aruba. Se ne usi un altro va bene: lo comunica lui all'app.
 // Si copia dall'app, che lo fa anche partire. Qui dentro non ci sono password ne' chiavi
 // segrete: utente, password e chiave di deposito stanno nel portachiavi dell'iPhone.
 // Quando si puo' leggere lo decide il database: al massimo due volte al giorno da solo.
@@ -342,28 +342,39 @@ async function leggiEDeposita(permesso) {
   for (let i = 0; i < tutte.length; i += 400) {
     mancanti = mancanti.concat(await ceraldi('aruba_mancanti', { p_ids: tutte.slice(i, i + 400).map(function (r) { return r.id; }) }));
   }
-  // Dalla piu' vecchia: se ci si ferma a meta', la prossima volta si continua da li'.
-  const daFare = tutte.filter(function (r) { return mancanti.indexOf(r.id) >= 0; }).reverse();
+  // Dalla piu' recente: se ci si ferma a meta', le ultime arrivate ci sono gia' e il resto si riprende dopo.
+  const daFare = tutte.filter(function (r) { return mancanti.indexOf(r.id) >= 0; })
+    .sort(function (a, b) { return a.ricezione < b.ricezione ? 1 : a.ricezione > b.ricezione ? -1 : 0; });
   annota('Ricevute dal ' + gg(permesso.dal) + ': ' + tutte.length + ', da scaricare: ' + daFare.length);
-  const e = { trovate: tutte.length, nuove: 0, presenti: 0, errori: 0, restano: Math.max(0, daFare.length - MASSIMO), motivo: '' };
-  let diFila = 0;
-  for (const f of daFare.slice(0, MASSIMO)) {
-    try {
-      const x = await leggiXml(f);
-      const esito = await ceraldi('aruba_deposita', { p_lettura: permesso.lettura, p_doc: {
-        id: f.id, fornitore: f.fornitore || '', ricezione: f.ricezione || '', piva: x.piva, numero: x.numero, data: x.data,
-        tipo: x.tipo, importo: x.importo !== '' ? x.importo : (f.importo === null || f.importo === undefined ? '' : String(f.importo)),
-        nome: x.nome, xml: x.xml } });
-      if (esito === 'depositata') e.nuove++; else e.presenti++;
-      diFila = 0;
-    } catch (err) {
-      e.errori++;
-      e.motivo = pulisci(err);
-      annota('Non letta: ' + f.numero + ' - ' + e.motivo);
-      if (++diFila >= 3) { e.interrotta = true; break; }
+  const e = { trovate: tutte.length, nuove: 0, presenti: 0, errori: 0, restano: 0, motivo: '' };
+  let giro = daFare.slice(0, MASSIMO), fermo = false;
+  // Due passate: quelle non lette al primo giro si riprovano una volta alla fine.
+  for (let passata = 1; passata <= 2 && giro.length && !fermo; passata++) {
+    const nonLette = [];
+    let diFila = 0;
+    if (passata === 2) { annota('Riprovo ' + giro.length + ' non lette'); await attendi(3000); }
+    for (const f of giro) {
+      if (fermo) { nonLette.push(f); continue; }
+      try {
+        const x = await leggiXml(f);
+        const esito = await ceraldi('aruba_deposita', { p_lettura: permesso.lettura, p_doc: {
+          id: f.id, fornitore: f.fornitore || '', ricezione: f.ricezione || '', piva: x.piva, numero: x.numero, data: x.data,
+          tipo: x.tipo, importo: x.importo !== '' ? x.importo : (f.importo === null || f.importo === undefined ? '' : String(f.importo)),
+          nome: x.nome, xml: x.xml } });
+        if (esito === 'depositata') e.nuove++; else e.presenti++;
+        diFila = 0;
+      } catch (err) {
+        nonLette.push(f);
+        e.motivo = pulisci(err);
+        annota('Non letta: ' + f.numero + ' - ' + e.motivo);
+        if (++diFila >= 3) fermo = true;
+      }
+      await attendi(250);
     }
-    await attendi(250);
+    giro = nonLette;
   }
+  e.errori = giro.length;
+  e.restano = Math.max(0, daFare.length - MASSIMO);
   return e;
 }
 
@@ -381,7 +392,7 @@ const PERCHE_NO = {
 };
 
 async function lettura(forza) {
-  const permesso = await ceraldi('aruba_inizia', { p_dispositivo: Device.name(), p_forza: forza });
+  const permesso = await ceraldi('aruba_inizia', { p_dispositivo: Device.name(), p_forza: forza, p_script: Script.name() });
   if (!permesso.parti) return { titolo: 'Niente da fare', testo: PERCHE_NO[permesso.motivo] || 'Lettura non necessaria ora.' };
 
   let e = null, guasto = '', accesso = true;
@@ -399,8 +410,10 @@ async function lettura(forza) {
   }
 
   let esito, nota;
-  if (e && !e.errori) { esito = 'riuscita'; nota = e.restano ? 'ne restano ' + e.restano + ' per la prossima lettura' : null; }
-  else if (e) { esito = 'errore'; nota = e.errori + (e.errori === 1 ? ' fattura non letta' : ' fatture non lette') + ' (' + e.motivo + ')'; }
+  const daRiprendere = e ? e.errori + e.restano : 0;
+  const quante = daRiprendere === 1 ? 'resta 1 fattura da leggere' : 'restano ' + daRiprendere + ' fatture da leggere';
+  if (e && !e.errori) { esito = 'riuscita'; nota = e.restano ? quante : null; }
+  else if (e) { esito = 'errore'; nota = quante + ' (' + e.motivo + ')'; }
   else { esito = accesso ? 'accesso' : 'errore'; nota = guasto || 'accesso non completato'; }
   await ceraldi('aruba_fine', { p_lettura: permesso.lettura, p_esito: esito, p_trovate: e ? e.trovate : null, p_messaggio: nota });
   annota('Esito: ' + esito + (nota ? ', ' + nota : ''));
@@ -408,8 +421,8 @@ async function lettura(forza) {
   const torna = '\n\nTorna in Ceraldi Fatture.';
   if (!e) return { titolo: 'Lettura non riuscita', testo: nota + torna };
   return {
-    titolo: e.nuove === 0 ? (e.errori ? 'Lettura non completa' : 'Nessuna fattura nuova') : e.nuove === 1 ? '1 fattura nuova' : e.nuove + ' fatture nuove',
-    testo: (e.presenti ? 'Gia\' nel registro: ' + e.presenti + '. ' : '') + (nota ? 'Attenzione: ' + nota + '.' : '') + torna
+    titolo: e.nuove === 0 ? (daRiprendere ? 'Lettura non completa' : 'Nessuna fattura nuova') : e.nuove === 1 ? '1 fattura nuova' : e.nuove + ' fatture nuove',
+    testo: (e.presenti ? 'Gia\' nel registro: ' + e.presenti + '. ' : '') + (nota ? 'Attenzione: ' + nota + '. Tocca di nuovo "Leggi adesso" per continuare.' : '') + torna
   };
 }
 
