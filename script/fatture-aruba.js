@@ -4,7 +4,7 @@
 
 // FATTURE ARUBA v1 - 02/01/2027
 // Legge le fatture ricevute dal pannello Aruba e le deposita in Ceraldi Fatture,
-// in "Fatture da Aruba" (Fiscale > Importazioni). NON scrive nel registro.
+// in "Fatture da Aruba" (in cima al Registro). NON scrive nel registro.
 // Nome da dare allo script in Scriptable: Fatture Aruba
 // Si copia dall'app, che lo fa anche partire. Qui dentro non ci sono password ne' chiavi
 // segrete: utente, password e chiave di deposito stanno nel portachiavi dell'iPhone.
@@ -421,7 +421,7 @@ async function avvia() {
   if (p.collega || !Keychain.contains(K_CHIAVE)) {
     const presa = davanti && prendiChiave();
     if (!presa && !Keychain.contains(K_CHIAVE)) {
-      if (davanti) await messaggio('Da collegare', 'Apri Ceraldi Fatture, vai in Fiscale > Importazioni > Fatture da Aruba e tocca "Collega e fai la prima lettura".\n\nSe l\'iPhone chiede di incollare, scegli Consenti.', ['Ho capito']);
+      if (davanti) await messaggio('Da collegare', 'Apri Ceraldi Fatture, vai nel Registro, apri "Fatture da Aruba" e tocca "Leggi Aruba da questo iPhone", poi "Collega e fai la prima lettura".\n\nSe l\'iPhone chiede di incollare, scegli Consenti.', ['Ho capito']);
       return;
     }
   }
