@@ -203,10 +203,24 @@ async function testa() {
   const n = D.sessione() ? (await D.coda().catch(() => [])).length : 0, s = D.sessione();
   $('#testa').replaceChildren(h('strong', {}, 'Food Control'), s ? h('span', {}, n ? h('button', { className: 'coda', onclick: () => vai('coda') }, `${n} da inviare`) : null, !navigator.onLine && h('em', {}, 'senza rete'), h('button', { className: 'piatto', onclick: fuori }, 'Esci')) : '');
 }
+let permesso = null;
+function paginaPassword() {
+  const a = h('input', { type: 'password', name: 'nuova', autocomplete: 'new-password' }), b = h('input', { type: 'password', name: 'ripeti', autocomplete: 'new-password' });
+  $('#pagina').replaceChildren(titolo('Nuova password', 'Almeno 10 caratteri, diversa da quella delle altre app.'), h('form', { className: 'scheda', onsubmit: fai(async () => { if (a.value.length < 10) throw new Error('Servono almeno 10 caratteri'); if (a.value !== b.value) throw new Error('Le due password non coincidono'); await D.nuovaPassword(permesso, a.value); permesso = null; avviso('Password salvata'); await avvia(); }) },
+    campo('Nuova password', a), campo('Ripeti la password', b), h('button', { className: 'forte' }, 'Salva ed entra'), h('button', { type: 'button', className: 'piatto', onclick: () => { permesso = null; disegna(); } }, 'Annulla')));
+}
+// Il link dell'email: il permesso si legge una volta e sparisce subito dall'indirizzo.
+function leggiLink() {
+  const q = new URLSearchParams(location.hash.slice(1)); if (!q.has('access_token') && !q.has('error')) return;
+  history.replaceState(null, '', location.pathname);
+  if (q.get('type') === 'recovery') { permesso = q.get('access_token'); D.esci(); } else if (q.has('error')) avviso('Link scaduto o già usato: chiedine uno nuovo', true);
+}
+addEventListener('hashchange', () => { leggiLink(); disegna(); });
 function disegna() {
   testa(); const s = D.sessione(), P = $('#pagina'); $('#menu').replaceChildren();
+  if (permesso) return paginaPassword();
   if (!s) { const e = h('input', { type: 'email', name: 'email', autocomplete: 'username', required: true }), p = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
-    return P.replaceChildren(titolo('Entra'), h('form', { className: 'scheda', onsubmit: fai(async () => { try { await D.entra(e.value.trim(), p.value); } catch (x) { throw x.rete ? new Error(x.message) : x; } await avvia(); }) }, campo('Email', e), campo('Password', p), h('button', { className: 'forte' }, 'Entra'))); }
+    return P.replaceChildren(titolo('Entra'), h('form', { className: 'scheda', onsubmit: fai(async () => { try { await D.entra(e.value.trim(), p.value); } catch (x) { throw x.rete ? new Error(x.message) : x; } await avvia(); }) }, campo('Email', e), campo('Password', p), h('button', { className: 'forte' }, 'Entra'), h('button', { type: 'button', className: 'piatto', onclick: fai(async () => { if (!e.value.trim() || !e.checkValidity()) throw new Error('Scrivi prima la tua email'); await D.recupera(e.value.trim()); avviso('Se l’account esiste, riceverai un’email con il link'); }) }, 'Password dimenticata?'))); }
   if (!D.memoria()) return P.replaceChildren(titolo('Un momento…'), h('p', { className: 'vuoto', id: 'attesa' }, 'Carico i dati.'), h('div', { className: 'azioni' }, h('button', { onclick: () => avvia() }, 'Riprova'), h('button', { onclick: fuori }, 'Esci e cambia account')));
   if (ruolo() === 'consulente' && vista === 'ricevi') vista = 'lotti'; if (vista === 'utenti' && ruolo() !== 'amministratore') vista = 'lotti';
   $('#menu').append(...[ruolo() !== 'consulente' && ['ricevi', 'Ricevi'], ['lotti', 'Lotti'], ['ingredienti', 'Ingredienti'], ruolo() === 'amministratore' && ['utenti', 'Utenti']].filter(Boolean).map(([v, t]) => h('button', { onclick: () => vai(v), 'aria-current': vista === v ? 'page' : null }, t)));
@@ -224,4 +238,5 @@ const sveglia = () => { testa(); if (D.sessione() && navigator.onLine) manda().t
 addEventListener('online', sveglia); addEventListener('offline', testa); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && sveglia()); setInterval(sveglia, 60000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 navigator.storage?.persist?.().catch(() => {});
+leggiLink();
 avvia();

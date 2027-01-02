@@ -16,6 +16,16 @@ async function gettone(tipo, corpo) {
   throw new Errore(tipo === 'password' ? 'Email o password non corretti' : 'Accesso scaduto: entra di nuovo', { accesso: true });
 }
 export const entra = (email, password) => gettone('password', { email, password });
+// Password dimenticata: l'email porta a questa pagina con un permesso temporaneo, che non viene mai salvato sul telefono.
+export async function recupera(email) {
+  const r = await rete(`${URL_BASE}/auth/v1/recover?redirect_to=${encodeURIComponent(location.origin + location.pathname)}`, { method: 'POST', headers: { apikey: CHIAVE, 'content-type': 'application/json' }, body: JSON.stringify({ email }) });
+  if (r.status === 429) throw new Errore('Troppe richieste: riprova più tardi'); if (!r.ok) throw new Errore('Invio non riuscito: riprova più tardi');
+}
+export async function nuovaPassword(permesso, password) {
+  const r = await rete(`${URL_BASE}/auth/v1/user`, { method: 'PUT', headers: { apikey: CHIAVE, authorization: `Bearer ${permesso}`, 'content-type': 'application/json' }, body: JSON.stringify({ password }) }), d = await r.json().catch(() => ({}));
+  if (r.ok) return entra(d.email, password);
+  throw new Errore(d.error_code === 'same_password' ? 'È uguale alla password attuale: scegline un’altra, oppure entra con quella' : d.error_code === 'weak_password' ? 'Password troppo debole: scegline una più lunga' : r.status === 401 || r.status === 403 ? 'Link scaduto: chiedine uno nuovo' : 'Password non salvata: riprova');
+}
 export async function esci() {
   const s = sessione(); scrivi('food.sessione', null); scrivi('food.memoria', null);
   if (s) rete(`${URL_BASE}/auth/v1/logout?scope=local`, { method: 'POST', headers: { apikey: CHIAVE, authorization: `Bearer ${s.token}` } }).catch(() => {});
