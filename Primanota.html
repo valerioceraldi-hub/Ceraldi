@@ -607,7 +607,7 @@ function avvisoCreditoIA(){
     </span>
     <div style="min-width:0">
       <h1>Fatture</h1>
-      <p>Caffetteria Ceraldi <span class="app-ver">v10.76.0</span></p>
+      <p>Caffetteria Ceraldi <span class="app-ver">v10.77.0</span></p>
     </div>
   </div>
   <div class="hdr-actions">
@@ -45455,7 +45455,7 @@ function arQuante(n){ return n === 1 ? '1 fattura' : n + ' fatture'; }
 async function arLeggiStato(){ AR.st = await sbFetch('rpc/aruba_stato'); return AR.st; }
 async function arLeggiRighe(){
   var da = new Date(Date.now() - 30 * 86400000).toISOString();
-  AR.righe = await sbFetch('aruba_arrivo?select=' + AR_COL + '&or=(stato.in.(in_arrivo,in_corso,da_vedere),and(stato.eq.scartata,gestita_il.gte.' + da + '))&order=data_ricezione.desc,id.desc&limit=500') || [];
+  AR.righe = await sbFetch('aruba_arrivo?select=' + AR_COL + '&tolta_il=is.null&or=(stato.in.(da_scaricare,in_arrivo,in_corso,da_vedere),and(stato.eq.scartata,gestita_il.gte.' + da + '))&order=data_ricezione.desc,id.desc&limit=500') || [];
 }
 async function arAggiorna(){
   try{
@@ -45539,6 +45539,21 @@ function arEntra(){
 
 /* ── Riquadro in cima al Registro: chiuso è una riga, si apre da solo se c'è qualcosa da fare ── */
 var AR_NO = { in_corso: 'Resta in Scriptable finché la lettura non finisce.', troppi_tentativi: 'Per oggi i tentativi sono finiti: riprova domani.' };
+/* Il conto con Aruba: quante ne dichiara lei, quante ne abbiamo censite una per una, e dove sono adesso */
+function arConto(){
+  var l = (AR.st && AR.st.conto) || [], n = function(x){ return Number(x || 0).toLocaleString('it-IT', { useGrouping: 'always' }); };
+  if(!l.length) return null;
+  var manca = l.reduce(function(t, c){ return t + c.mancano + c.da_scaricare + c.tolte; }, 0);
+  var h = '<div class="ar-conto ' + (manca ? 'ko' : 'ok') + '"><b>' + (manca ? (manca === 1 ? 'Manca 1 fattura' : 'Mancano ' + n(manca) + ' fatture') : '✓ Il conto con Aruba torna') + '</b>' +
+    l.filter(function(c){ return c.aruba || c.controllate; }).map(function(c){ return '<span>' + c.anno + ': ' + n(c.aruba) + ' su Aruba · ' + n(c.controllate - c.da_scaricare - c.tolte) + ' controllate' + '</span>'; }).join('') +
+    (manca ? '<span>Tocca «Leggi adesso» dall\'iPhone collegato: le cerca in tutto l\'elenco di Aruba.</span>' : '') +
+    '<details class="ar-det"><summary>Dove sono</summary>' + l.filter(function(c){ return c.aruba || c.controllate; }).map(function(c){
+      var v = [[c.nel_registro, 'nel registro'], [c.in_arrivo, 'in arrivo, da importare'], [c.da_vedere, 'da vedere'], [c.scartate, 'messe da parte da te'], [c.da_scaricare, 'non ancora scaricate'], [c.tolte, 'tolte dal registro'], [c.mancano, 'mai viste in elenco']];
+      return '<div class="ar-dove"><b>' + c.anno + '</b>' + v.filter(function(x){ return x[0]; }).map(function(x){ return '<div><span>' + x[1] + '</span><span>' + n(x[0]) + '</span></div>'; }).join('') + '<div><span>su Aruba</span><span>' + n(c.aruba) + '</span></div>' +
+        (c.completa_il ? '<small>Elenco riletto per intero: ' + _auQuando(c.completa_il) + '</small>' : '') + '</div>'; }).join('') +
+      '<small>Le autofatture trasmesse sono su Aruba e si contano. Le fatture arrivate da Gmail o scritte a mano no: nel registro possono quindi essercene di più.</small></details></div>';
+  return { manca: manca, html: h };
+}
 function arTipo(td){
   if(tipoFromTD(td).tipo === 'nota_credito') return 'Nota di credito';
   return /^TD0[59]$/.test(td) ? 'Nota di debito' : /^TD(1[6-9]|2[0-3])$/.test(td) ? 'Autofattura' : 'Fattura';
@@ -45548,7 +45563,7 @@ function arRiga(r, tasti){
   return '<div class="ar-riga"><div class="ar-r1"><b>' + esc(r.fornitore || 'Fornitore non indicato') + '</b><span>' + (r.importo == null ? '—' : (nc ? '−' : '') + fmt(Math.abs(+r.importo))) + '</span></div>' +
     '<div class="ar-r2">' + (nc ? '<b class="ar-nc">' + tipo + '</b>' : tipo) + ' n° ' + esc(r.numero || '—') + ' del ' + _anData(r.data_doc) + (r.data_ricezione ? ' · ricevuta il ' + _anData(r.data_ricezione) : '') + '</div>' +
     (r.stato === 'in_corso' ? '<div class="ar-motivo">Importazione in corso</div>' : r.motivo ? '<div class="ar-motivo">' + esc(r.motivo) + '</div>' : '') +
-    '<div class="ar-tasti"><button onclick="arVedi(' + r.id + ')">Vedi dettagli</button>' + (tasti && arPuo() ? tasti : '') + '</div></div>';
+    (r.stato === 'da_scaricare' ? '</div>' : '<div class="ar-tasti"><button onclick="arVedi(' + r.id + ')">Vedi dettagli</button>' + (tasti && arPuo() ? tasti : '') + '</div></div>');
 }
 // Il documento come si vede nel Registro, prima di importarlo. Solo lettura; l'XML si scarica al tocco, uno alla volta.
 async function arVedi(id){
@@ -45579,19 +45594,21 @@ function arRender(){
   else if(S.ultimo_esito === 'riuscita' && S.ultimo_messaggio) h += '<div class="ar-nota">Lettura non completa: ' + esc(S.ultimo_messaggio) + '. Tocca «Leggi adesso» per continuare.</div>';
   else if(fermo >= 2) h += '<div class="ar-nota">Nessuna lettura da ' + fermo + ' giorni: potrebbero mancare fatture. Apri l\'app dall\'iPhone collegato.</div>';
 
-  var daFare = (S.in_arrivo || 0) + (S.da_vedere || 0), aperta = AR.aperta == null ? !!(daFare || h || AR.setup || (puo && !S.ultima_riuscita)) : AR.aperta;
+  var conto = arConto(), daFare = (S.in_arrivo || 0) + (S.da_vedere || 0), aperta = AR.aperta == null ? !!(daFare || h || (conto && conto.manca) || AR.setup || (puo && !S.ultima_riuscita)) : AR.aperta;
   h = '<button class="ar-testa" aria-expanded="' + aperta + '" onclick="AR.aperta=' + !aperta + ';arRender()"><span class="ar-tt"><span class="ar-tit">📬 Fatture da Aruba' + (daFare ? ' <span class="rco-badge">' + daFare + '</span>' : '') + '</span>' +
-    '<span class="ar-sub">' + (S.motivo === 'in_corso' ? 'Lettura in corso…' + (S.controllate ? ' ' + arQuante(S.controllate) + (S.controllate === 1 ? ' controllata' : ' controllate') : '') : S.ultima_riuscita ? 'Ultima lettura riuscita: ' + _auQuando(S.ultima_riuscita) : S.ultimo_esito ? 'Nessuna lettura completa finora' : 'Nessuna lettura fatta finora') + (!aperta && h ? ' · <b>da controllare</b>' : '') + '</span></span><span class="ar-fr" aria-hidden="true">' + (aperta ? '⌃' : '⌄') + '</span></button>' + h;
+    '<span class="ar-sub">' + (S.motivo === 'in_corso' ? 'Lettura in corso…' + (S.controllate ? ' ' + arQuante(S.controllate) + (S.controllate === 1 ? ' controllata' : ' controllate') : '') : S.ultima_riuscita ? 'Ultima lettura riuscita: ' + _auQuando(S.ultima_riuscita) : S.ultimo_esito ? 'Nessuna lettura completa finora' : 'Nessuna lettura fatta finora') + (!aperta && (h || (conto && conto.manca)) ? ' · <b>da controllare</b>' : !aperta && conto ? ' · il conto torna' : '') + '</span></span><span class="ar-fr" aria-hidden="true">' + (aperta ? '⌃' : '⌄') + '</span></button>' + h;
   c.classList.toggle('chiusa', !aperta);
   if(!aperta){ c.innerHTML = h.slice(0, h.indexOf('</button>') + 9); return; }
+  if(conto) h += conto.html;
 
   var di = function(st){ return AR.righe.filter(function(r){ return st.indexOf(r.stato) >= 0; }); };
-  var arrivo = di(['in_arrivo', 'in_corso']), vedere = di(['da_vedere']), scartate = di(['scartata']);
+  var arrivo = di(['in_arrivo', 'in_corso']), vedere = di(['da_vedere']), scartate = di(['scartata']), attese = di(['da_scaricare']);
   if(arrivo.length){
     h += '<div class="ar-cap">' + (arrivo.length === 1 ? '1 fattura in arrivo' : arrivo.length + ' fatture in arrivo') + '</div><div class="ar-lista">' +
       arrivo.map(function(r){ return arRiga(r, r.stato === 'in_corso' ? '' : '<button onclick="arImporta([' + r.id + '])">Importa</button><button onclick="arScarta(' + r.id + ')">Non mi serve</button>'); }).join('') + '</div>';
     if(puo) h += '<button class="btn btn-p" ' + (AR.occupato ? 'disabled' : '') + ' onclick="arImporta()">' + (AR.occupato ? 'Importo…' : arrivo.length === 1 ? 'Importa nel registro' : 'Importa tutte nel registro (' + arrivo.length + ')') + '</button>';
   } else h += '<div class="ar-vuoto">Nessuna fattura in arrivo</div>';
+  if(attese.length) h += '<div class="ar-cap">Su Aruba, non ancora scaricate</div><div class="ar-lista">' + attese.map(function(r){ return arRiga(r, ''); }).join('') + '</div>';
   if(vedere.length) h += '<div class="ar-cap">Da vedere: non sono entrate nel registro</div><div class="ar-lista">' +
     vedere.map(function(r){ return arRiga(r, '<button onclick="arImporta([' + r.id + '])">Riprova</button><button onclick="arScarta(' + r.id + ')">Non mi serve</button>'); }).join('') + '</div>';
   if(scartate.length) h += '<details class="ar-det"><summary>Messe da parte negli ultimi 30 giorni (' + scartate.length + ')</summary>' +
@@ -45736,6 +45753,15 @@ function arAutomazione(card, ico){
 <style>
 .ar-card{background:var(--surface);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:12px}
 .ar-card.chiusa{padding:11px 16px}
+.ar-conto{margin-top:12px;padding:10px 12px;border-radius:12px;font-size:12.5px;line-height:1.5;color:var(--ink)}
+.ar-conto>b{display:block;font-size:14px}.ar-conto>span{display:block}
+.ar-conto.ok{background:var(--pn-ok-bg)}.ar-conto.ok>b{color:var(--pn-ok)}
+.ar-conto.ko{background:var(--pn-ko-bg)}.ar-conto.ko>b{color:var(--pn-ko)}
+.ar-conto .ar-det{margin-top:4px}.ar-conto summary{color:var(--ink2,var(--ink3));cursor:pointer;padding:4px 0}
+.ar-conto small{display:block;font-size:11.5px;color:var(--ink3);line-height:1.45;margin-top:6px}
+.ar-dove{margin:6px 0 8px;color:var(--ink)}
+.ar-dove>div{display:flex;justify-content:space-between;gap:10px;font-variant-numeric:tabular-nums}
+.ar-dove>div:last-of-type{border-top:.5px solid var(--sep);font-weight:700;margin-top:3px;padding-top:3px}
 .ar-testa{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:0;border:0;background:none;font:inherit;text-align:left;color:var(--ink);cursor:pointer}
 .ar-tt{min-width:0}.ar-tt>span{display:block}
 .ar-fr{font-size:20px;line-height:1;color:var(--ink3);flex-shrink:0}
