@@ -198,15 +198,16 @@ async function utenti() {
 let vista = 'ricevi';
 const PAGINE = { ricevi, lotti, ingredienti, utenti: () => utenti().catch(errore), coda: () => paginaCoda().catch(errore) };
 const vai = v => { vista = v; disegna(); scrollTo(0, 0); };
+const fuori = async () => { clearTimeout(tBozza); await D.esci(); M = riepilogo = null; disegna(); };
 async function testa() {
   const n = D.sessione() ? (await D.coda().catch(() => [])).length : 0, s = D.sessione();
-  $('#testa').replaceChildren(h('strong', {}, 'Food Control'), s ? h('span', {}, n ? h('button', { className: 'coda', onclick: () => vai('coda') }, `${n} da inviare`) : null, !navigator.onLine && h('em', {}, 'senza rete'), h('button', { className: 'piatto', onclick: async () => { clearTimeout(tBozza); await D.esci(); M = riepilogo = null; disegna(); } }, 'Esci')) : '');
+  $('#testa').replaceChildren(h('strong', {}, 'Food Control'), s ? h('span', {}, n ? h('button', { className: 'coda', onclick: () => vai('coda') }, `${n} da inviare`) : null, !navigator.onLine && h('em', {}, 'senza rete'), h('button', { className: 'piatto', onclick: fuori }, 'Esci')) : '');
 }
 function disegna() {
   testa(); const s = D.sessione(), P = $('#pagina'); $('#menu').replaceChildren();
   if (!s) { const e = h('input', { type: 'email', name: 'email', autocomplete: 'username', required: true }), p = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
     return P.replaceChildren(titolo('Entra'), h('form', { className: 'scheda', onsubmit: fai(async () => { try { await D.entra(e.value.trim(), p.value); } catch (x) { throw x.rete ? new Error(x.message) : x; } await avvia(); }) }, campo('Email', e), campo('Password', p), h('button', { className: 'forte' }, 'Entra'))); }
-  if (!D.memoria()) return P.replaceChildren(titolo('Un momento…'), h('p', { className: 'vuoto', id: 'attesa' }, 'Carico i dati.'), h('button', { onclick: () => avvia() }, 'Riprova'));
+  if (!D.memoria()) return P.replaceChildren(titolo('Un momento…'), h('p', { className: 'vuoto', id: 'attesa' }, 'Carico i dati.'), h('div', { className: 'azioni' }, h('button', { onclick: () => avvia() }, 'Riprova'), h('button', { onclick: fuori }, 'Esci e cambia account')));
   if (ruolo() === 'consulente' && vista === 'ricevi') vista = 'lotti'; if (vista === 'utenti' && ruolo() !== 'amministratore') vista = 'lotti';
   $('#menu').append(...[ruolo() !== 'consulente' && ['ricevi', 'Ricevi'], ['lotti', 'Lotti'], ['ingredienti', 'Ingredienti'], ruolo() === 'amministratore' && ['utenti', 'Utenti']].filter(Boolean).map(([v, t]) => h('button', { onclick: () => vai(v), 'aria-current': vista === v ? 'page' : null }, t)));
   PAGINE[vista]();
@@ -217,7 +218,7 @@ async function avvia() {
   const b = await D.bozza().catch(() => null); if (b?.m && D.sessione()?.utente === io) M = b.m;
   disegna();
   try { await D.aggiornaMemoria(); if (!prima || prima.ruolo !== ruolo()) disegna(); await manda(); }
-  catch (e) { if (e.escluso || (e.accesso && !D.sessione())) { disegna(); const a = $('#attesa'); if (a) a.textContent = e.message + '.'; avviso(e.message, true); } else if (!prima) { const a = $('#attesa'); if (a) a.textContent = e.message + '.'; } }
+  catch (e) { if (e.escluso || (e.accesso && !D.sessione())) { disegna(); const a = $('#attesa'); if (a) { a.textContent = `${e.message}.${D.sessione() ? ` Accesso eseguito con ${D.sessione().email}.` : ''}`; $('#pagina h1').textContent = 'Accesso non abilitato'; } else avviso(e.message, true); } else if (!prima) { const a = $('#attesa'); if (a) a.textContent = e.message + '.'; } }
 }
 const sveglia = () => { testa(); if (D.sessione() && navigator.onLine) manda().then(e => { if (vista === 'coda' && Object.keys(e).length) paginaCoda(); if (riepilogo?.attesa && Object.values(e).some(x => x?.id)) { riepilogo = Object.values(e).find(x => x?.id); if (vista === 'ricevi') ricevi(); } }).catch(() => {}); };
 addEventListener('online', sveglia); addEventListener('offline', testa); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && sveglia()); setInterval(sveglia, 60000);
