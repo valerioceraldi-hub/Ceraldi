@@ -1,5 +1,5 @@
 // Solo i file dell'app. Dati, accessi e foto non passano mai da questa cache.
-const PREF = 'food', V = PREF + '-v5', FILE = ['./', 'app.css', 'app.js', 'dati.js', 'config.js', 'icona.svg', 'manifest.webmanifest'];
+const PREF = 'food', V = PREF + '-v6', FILE = ['./', 'app.css', 'app.js', 'dati.js', 'config.js', 'icona.svg', 'manifest.webmanifest'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(FILE.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith(PREF + '-') && x !== V).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {

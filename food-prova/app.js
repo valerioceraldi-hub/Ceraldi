@@ -28,11 +28,14 @@ const ingrediente = id => D.memoria()?.ingredienti.find(i => i.id === id);
 const nomeIng = i => i ? i.nome + (i.marchio ? ` (${i.marchio})` : '') : '';
 const sceltaIng = (valore, a, primi) => { primi ||= []; const t = (D.memoria()?.ingredienti || []).filter(i => i.stato !== 'disattivato'), p = primi.map(x => t.find(i => i.id === x.id)).filter(Boolean);
   const s = h('select', a, h('option', { value: '' }, 'Scegli…'), p.length ? h('optgroup', { label: 'Possibili' }, p.map(i => h('option', { value: i.id }, nomeIng(i)))) : null, h('optgroup', { label: 'Tutti' }, t.filter(i => !p.includes(i)).map(i => h('option', { value: i.id }, nomeIng(i))))); s.value = valore || ''; return s; };
-function cercaFornitore(scelto) {
-  const esito = h('div', { className: 'elenco' });
-  const filtra = t => { const q = t.trim().toLowerCase(), r = (D.memoria()?.fornitori || []).filter(f => f.nome.toLowerCase().includes(q)); esito.replaceChildren(h('p', { className: 'nota' }, r.length === 1 ? '1 fornitore' : `${r.length} fornitori`), ...r.map(f => h('button', { type: 'button', className: 'riga', onclick: () => scelto(f) }, f.nome))); if (!r.length) esito.replaceChildren(h('p', { className: 'vuoto' }, 'Nessun fornitore trovato.')); };
-  filtra('');
-  return h('div', {}, campo('Fornitore', h('input', { type: 'search', id: 'cerca-fornitore', placeholder: 'Cerca, o scegli dall’elenco', autocomplete: 'off', oninput: e => filtra(e.target.value) })), esito);
+function cercaFornitore(scelto, tutti) {
+  const esito = h('div', { className: 'elenco' }), mem = D.memoria()?.fornitori || [], ridotto = mem.some(f => f.produzione) && mem.some(f => !f.produzione); let q = '', solo = ridotto && !tutti;
+  const filtra = () => { const r = mem.filter(f => (!solo || f.produzione) && f.nome.toLowerCase().includes(q));
+    esito.replaceChildren(h('p', { className: 'nota' }, (r.length === 1 ? '1 fornitore' : `${r.length} fornitori`) + (solo ? ' di produzione' : '')), ...r.map(f => h('button', { type: 'button', className: 'riga', onclick: () => scelto(f) }, f.nome, tutti && ridotto && f.produzione && h('small', {}, '✓ Visibile agli operatori'))),
+      r.length ? '' : h('p', { className: 'vuoto' }, mem.length ? 'Nessun fornitore trovato.' : 'Nessun fornitore abilitato: chiedi all’amministratore.'),
+      ridotto && !tutti ? h('button', { type: 'button', className: 'piatto', onclick: () => { solo = !solo; filtra(); } }, solo ? 'Cerca in tutti i fornitori' : 'Solo fornitori di produzione') : ''); };
+  filtra();
+  return h('div', {}, campo('Fornitore', h('input', { type: 'search', id: 'cerca-fornitore', placeholder: 'Cerca, o scegli dall’elenco', autocomplete: 'off', oninput: e => { q = e.target.value.trim().toLowerCase(); filtra(); } })), esito);
 }
 
 // ───────── Ricevi merce ─────────
@@ -45,13 +48,47 @@ async function preparaFoto(f) {
     c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); const o = await new Promise(r => c.toBlob(r, 'image/jpeg', .82)); return { tipo: 'image/jpeg', byte: await o.arrayBuffer() }; }
   catch { throw new Error('Foto non leggibile: scattala di nuovo'); }
 }
+const mancano = l => [!l.ingrediente_id && 'ingrediente', !l.codice && 'lotto', !l.scadenza && 'scadenza', !numero(l.quantita) && 'quantità', !l.unita && 'unità'].filter(Boolean);
+// Una riga della fattura può contenere più lotti: un prodotto per lotto. La quantità si riempie solo quando torna con il totale della riga.
+function daRiga(r) {
+  const v = r.lotti?.length ? r.lotti : [{}], torna = v.length === 1 || v.reduce((t, x) => t + Number(x.quantita || 0), 0) === Number(r.quantita);
+  return v.map((x, k) => nuovoLotto({ ingrediente_id: r.ingrediente_id || '', codice: x.codice || '', scadenza: x.scadenza || '', quantita: torna ? mostra(v.length === 1 ? r.quantita : x.quantita) : '', unita: r.unita || '', riga: r.descrizione, chiave: `${r.riga_id}/${k}`, letto: x.testo || '', suggerimenti: r.suggerimenti }));
+}
+function aggiungiRighe(righe, chiuso) {
+  const m = M, c = new Set(m.lotti.map(l => l.chiave).filter(Boolean)), n = righe.flatMap(daRiga).filter(l => !c.has(l.chiave));
+  m.lotti = [...m.lotti.filter(l => l.ingrediente_id || l.codice || l.quantita || m.foto[l.id]), ...n.map(l => ({ ...l, chiuso }))]; if (!m.lotti.length) m.lotti.push(nuovoLotto());
+  ricorda(); ricevi(); return n.length;
+}
+const conta = (n, uno, più) => `${n} ${n === 1 ? uno : più}`;
+function importaTutto() {
+  const righe = M.righe.filter(r => r.merce), ignote = righe.filter(r => !r.ingrediente_id);
+  if (ignote.length && resp()) return nuoviDaFattura(righe, ignote);
+  const n = aggiungiRighe(righe, true); avviso(n ? `${conta(n, 'prodotto importato', 'prodotti importati')}: togli ciò che non è arrivato` : 'Hai già importato questa fattura');
+}
+const misura = u => /^(kg|g|gr|hg)\.?$/i.test(u || '') ? 'g' : /^(l|lt|ml|cl)\.?$/i.test(u || '') ? 'ml' : 'pz';
+// Il responsabile controlla i nomi una volta sola: dalla consegna successiva l'app riconosce i prodotti.
+function nuoviDaFattura(righe, ignote) {
+  const m = M, visti = new Map(); for (const r of ignote) { const k = `${r.codice || ''}|${r.nome.toLowerCase()}`; visti.has(k) ? visti.get(k).righe.push(r) : visti.set(k, { righe: [r] }); }
+  const voci = [...visti.values()]; for (const v of voci) { const r = v.righe[0]; v.si = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Importa ' + r.nome }); v.nome = h('input', { name: 'nome', value: r.nome, autocomplete: 'off' });
+    v.unita = scelta([['g', 'Peso (g)'], ['ml', 'Volume (ml)'], ['pz', 'Pezzi']], misura(r.unita), { name: 'unita_base' }); v.gia = sceltaIng('', { name: 'gia', onchange: () => { v.nuovo.hidden = !!v.gia.value; } }, r.suggerimenti); v.gia.options[0].textContent = 'No, è nuovo';
+    v.nuovo = h('div', {}, campo('Nome', v.nome), campo('Si misura in', v.unita)); v.corpo = h('div', {}, v.gia.options.length > 1 ? campo('È già in archivio?', v.gia) : null, v.nuovo); v.si.addEventListener('change', () => { v.corpo.hidden = !v.si.checked; aggiorna(); }); }
+  const via = h('button', { className: 'forte largo' }), aggiorna = () => { via.textContent = `Salva ${conta(voci.filter(v => v.si.checked).length, 'prodotto', 'prodotti')} e importa`; }; aggiorna();
+  $('#pagina').replaceChildren(indietro('Ricevimento', ricevi), titolo('Prodotti nuovi', 'Non sono ancora in archivio. Togli la spunta a ciò che non entra in produzione, per esempio detersivi o carta.'), h('form', { noValidate: true, onsubmit: fai(async () => {
+    const scelte = voci.filter(v => v.si.checked); for (const v of scelte) if (!v.gia.value && !v.nome.value.trim()) throw new Error('Scrivi il nome di ogni prodotto scelto');
+    if (scelte.length) await D.rpc('importa_prodotti', { p_fornitore: m.fornitore.id, p_righe: scelte.flatMap(v => v.righe.map(r => v.gia.value ? { riga: r.riga_id, ingrediente_id: v.gia.value } : { riga: r.riga_id, nome: v.nome.value.trim(), unita_base: v.unita.value })) });
+    await D.aggiornaMemoria(); const nuove = await D.rpc('righe_documento', { p_fattura: m.fattura_id, p_fornitore: m.fornitore.id }); if (M !== m) return; m.righe = nuove; vista = 'ricevi';
+    const n = aggiungiRighe(nuove.filter(r => r.merce && r.ingrediente_id), true); scrollTo(0, 0); avviso(`${conta(n, 'prodotto importato', 'prodotti importati')}: togli ciò che non è arrivato`); }) },
+    voci.map(v => h('section', { className: 'scheda nuovo' }, h('label', { className: 'spunta' }, v.si, h('span', {}, h('strong', {}, v.righe[0].descrizione), h('small', {}, v.righe.map(r => `${mostra(r.quantita)} ${r.unita || ''}`.trim()).join(' + ')))), v.corpo)), h('p', { className: 'nota' }, 'I nuovi ingredienti restano «da approvare». Gli allergeni non vengono letti dalla fattura.'), via)); scrollTo(0, 0);
+}
 function schedaLotto(l, n) {
+  const via = () => { delete M.foto[l.id]; M.lotti.splice(n, 1); if (!M.lotti.length) M.lotti.push(nuovoLotto()); ricorda(); ricevi(); };
+  if (l.chiuso) { const q = mancano(l); return h('section', { className: 'scheda lotto breve' }, h('button', { type: 'button', className: 'apri', onclick: () => { l.chiuso = false; ricorda(); ricevi(); } }, h('strong', {}, nomeIng(ingrediente(l.ingrediente_id)) || l.riga), h('small', {}, `Lotto ${l.codice || '—'} · scad. ${giorno(l.scadenza) || '—'} · ${l.quantita || '—'} ${l.unita}`), l.scadenza && l.scadenza < oggi() ? h('small', { className: 'segnala' }, '⚠ Scadenza già passata') : null, q.length ? h('small', { className: 'segnala' }, '⚠ Manca: ' + q.join(', ')) : null), h('button', { type: 'button', className: 'piatto', onclick: via, 'aria-label': 'Togli ' + (l.riga || '') }, 'Togli')); }
   const set = k => e => { l[k] = e.target.value; ricorda(); };
   const stato = h('small', {}, M.foto[l.id] ? '✓ Foto pronta' : 'Facoltativa. I dati vanno scritti a mano.');
   const anomalia = campo('Che cosa non va', h('textarea', { rows: 2, value: l.anomalia, oninput: set('anomalia') })); anomalia.hidden = l.esito === 'accettato';
   const scaduto = h('p', { className: 'attenzione', hidden: !(l.scadenza && l.scadenza < oggi()) }, 'Attenzione: la scadenza è già passata.');
-  return h('section', { className: 'scheda lotto' }, h('div', { className: 'capo' }, h('h2', {}, `Prodotto ${n + 1}`), M.lotti.length > 1 && h('button', { type: 'button', className: 'piatto', onclick: () => { delete M.foto[l.id]; M.lotti.splice(n, 1); ricorda(); ricevi(); } }, 'Togli')),
-    l.riga && h('p', { className: 'nota' }, 'Dal documento: ' + l.riga),
+  return h('section', { className: 'scheda lotto' }, h('div', { className: 'capo' }, h('h2', {}, `Prodotto ${n + 1}`), M.lotti.length > 1 && h('button', { type: 'button', className: 'piatto', onclick: via }, 'Togli')),
+    l.riga && h('p', { className: 'nota' }, 'Dal documento: ' + l.riga), l.letto && h('p', { className: 'attenzione letto' }, `In fattura c’è scritto: «${l.letto}». Confronta lotto e scadenza con l’etichetta.`),
     campo('Ingrediente', sceltaIng(l.ingrediente_id, { name: 'ingrediente', onchange: set('ingrediente_id') }, l.suggerimenti)),
     h('div', { className: 'due' }, campo('Lotto', h('input', { name: 'codice', value: l.codice, autocomplete: 'off', autocapitalize: 'characters', oninput: set('codice') })),
       campo('Scadenza', h('input', { name: 'scadenza', type: 'date', value: l.scadenza, onchange: e => { set('scadenza')(e); scaduto.hidden = !(l.scadenza && l.scadenza < oggi()); } }))), scaduto,
@@ -66,11 +103,18 @@ async function righeDocumento(dove) {
   let doc; try { doc = await D.rpc('documenti_fornitore', { p_fornitore: m.fornitore.id }); } catch (e) { if (M === m) dove.replaceChildren(h('p', { className: 'nota' }, e.rete ? 'Senza connessione: scrivi i dati del documento a mano.' : e.message)); return; }
   if (M !== m) return;
   if (!doc.length) return dove.replaceChildren(h('p', { className: 'nota' }, 'Nessuna fattura già registrata per questo fornitore.'));
-  dove.replaceChildren(campo('Fattura già registrata (facoltativa)', scelta([['', 'Nessuna'], ...doc.map(d => [d.fattura_id, `${d.numero || 'senza numero'} del ${giorno(d.data)}${d.num_ddt ? ' · DDT ' + d.num_ddt : ''}`])], m.fattura_id, { id: 'fattura', onchange: fai(async e => {
+  dove.replaceChildren(campo('Fattura già registrata (facoltativa)', scelta([['', 'Nessuna'], ...doc.map(d => [d.fattura_id, `${d.numero || 'senza numero'} del ${giorno(d.data)}${d.num_ddt ? ' · DDT ' + d.num_ddt : ''}${d.ricevuta ? ' · già ricevuta' : ''}`])], m.fattura_id, { id: 'fattura', onchange: fai(async e => {
     const d = doc.find(x => String(x.fattura_id) === e.target.value); m.fattura_id = d?.fattura_id ?? null;
+    if (d?.ricevuta) avviso('Questa fattura è già in un ricevimento: registra solo altra merce', true);
     if (d) { if (d.numero) { m.documento_tipo = 'fattura'; m.documento_numero = d.numero; m.documento_data = d.data || ''; }
       m.righe = await D.rpc('righe_documento', { p_fattura: d.fattura_id, p_fornitore: m.fornitore.id }); } else m.righe = null;
     ricorda(); if (M === m) ricevi(); }) })));
+}
+function righeFattura(m) {
+  if (!m.righe?.length) return null; const merce = m.righe.filter(r => r.merce), altre = m.righe.filter(r => !r.merce), presi = new Set(m.lotti.map(l => l.chiave?.split('/')[0]));
+  const riga = r => h('button', { type: 'button', className: 'riga', onclick: () => avviso(aggiungiRighe([r], false) ? 'Prodotto aggiunto' : 'Questa riga è già nel ricevimento') }, r.descrizione, h('small', {}, `${mostra(r.quantita)} ${r.unita || ''}`.trim(), r.lotti?.length ? ' · lotto letto' : ''), h('small', {}, presi.has(String(r.riga_id)) ? '✓ Nel ricevimento' : r.ingrediente_id ? '✓ ' + nomeIng(ingrediente(r.ingrediente_id)) : 'Da abbinare'));
+  return h('section', { className: 'scheda' }, h('h2', {}, 'Righe della fattura'), merce.length ? [h('p', { className: 'nota' }, `Lotto o scadenza presenti in ${merce.filter(r => r.lotti?.length).length} righe su ${merce.length}. Dove mancano, leggili sull’etichetta.`), h('button', { type: 'button', className: 'forte largo', onclick: importaTutto }, `Importa tutta la fattura (${merce.length})`)] : h('p', { className: 'nota' }, 'In questa fattura non trovo prodotti.'),
+    merce.length ? h('details', { open: merce.length <= 5 && !merce.some(r => presi.has(String(r.riga_id))) }, h('summary', {}, 'Oppure scegli le singole righe'), merce.map(riga)) : null, altre.length ? h('details', {}, h('summary', {}, `Spese e note (${altre.length})`), altre.map(riga)) : null);
 }
 function ricevi() {
   const P = $('#pagina');
@@ -84,9 +128,7 @@ function ricevi() {
   P.replaceChildren(titolo('Ricevi merce'), h('form', { noValidate: true, onsubmit: fai(salva) },
     h('section', { className: 'scheda' }, h('div', { className: 'capo' }, h('h2', {}, m.fornitore.nome), h('button', { type: 'button', className: 'piatto', onclick: () => { Object.assign(m, { fornitore: null, fattura_id: null, righe: null }); ricorda(); ricevi(); } }, 'Cambia')),
       campo('Documento', scelta([['ddt', 'DDT'], ['fattura', 'Fattura'], ['nessuno', 'Nessun documento']], m.documento_tipo, { name: 'documento', onchange: e => { set('documento_tipo')(e); numeroDoc.hidden = m.documento_tipo === 'nessuno'; } })), numeroDoc, doc),
-    m.righe?.length ? h('section', { className: 'scheda' }, h('h2', {}, 'Righe del documento'), h('p', { className: 'nota' }, 'Tocca ciò che è arrivato. Controlla sempre quantità e lotto sulla merce.'), m.righe.map(r => h('button', { type: 'button', className: 'riga', onclick: () => {
-      const l = nuovoLotto({ ingrediente_id: r.ingrediente_id || '', quantita: mostra(r.quantita), unita: r.unita || '', riga: r.descrizione, suggerimenti: r.suggerimenti }), v = m.lotti.findIndex(x => !x.ingrediente_id && !x.codice && !x.quantita && !m.foto[x.id]);
-      v >= 0 ? m.lotti[v] = l : m.lotti.push(l); ricorda(); ricevi(); avviso('Prodotto aggiunto'); } }, r.descrizione, h('small', {}, r.ingrediente_id ? '✓ ' + nomeIng(ingrediente(r.ingrediente_id)) : 'Da abbinare: scegli tu l’ingrediente')))) : null,
+    righeFattura(m),
     m.lotti.map(schedaLotto), h('datalist', { id: 'unita' }, ['kg', 'g', 'l', 'ml', 'pz', 'cartoni', 'sacchi', 'confezioni'].map(u => h('option', { value: u }))),
     h('button', { type: 'button', className: 'largo', onclick: () => { m.lotti.push(nuovoLotto()); ricorda(); ricevi(); document.querySelectorAll('.lotto').item(m.lotti.length - 1).scrollIntoView(); } }, '+ Altro prodotto o altro lotto'),
     h('section', { className: 'scheda' }, campo('Note', h('textarea', { rows: 2, value: m.note, oninput: set('note') }))),
@@ -97,7 +139,7 @@ function ricevi() {
 async function salva() {
   const m = M;
   if (m.documento_tipo !== 'nessuno' && !m.documento_numero.trim()) throw new Error('Scrivi il numero del documento, oppure scegli «Nessun documento»');
-  const lotti = m.lotti.map((l, i) => { const q = numero(l.quantita), t = l.temperatura.trim() ? numero(l.temperatura) : null, no = x => { throw new Error(`Prodotto ${i + 1}: ${x}`); };
+  const lotti = m.lotti.map((l, i) => { const q = numero(l.quantita), t = l.temperatura.trim() ? numero(l.temperatura) : null, no = x => { if (l.chiuso) { l.chiuso = false; ricevi(); document.querySelectorAll('.lotto').item(i)?.scrollIntoView(); } throw new Error(`Prodotto ${i + 1}: ${x}`); };
     if (!l.ingrediente_id) no('scegli l’ingrediente'); if (!(q > 0)) no('scrivi la quantità'); if (!l.unita.trim()) no('scrivi l’unità'); if (l.temperatura.trim() && t === null) no('temperatura non valida');
     if (l.esito !== 'accettato' && !l.anomalia.trim()) no('scrivi che cosa non va');
     return { id: l.id, ingrediente_id: l.ingrediente_id, codice: l.codice, scadenza: l.scadenza || null, quantita: q, unita: l.unita, temperatura: t, foto: m.foto[l.id] ? `${D.sessione().utente}/${l.id}.jpg` : null, esito: l.esito, anomalia: l.esito === 'accettato' ? '' : l.anomalia }; });
@@ -166,7 +208,14 @@ async function scheda(l) {
 let filtro = '', parte = 'ingredienti';
 const schedeArchivio = () => h('div', { className: 'schede' }, [['ingredienti', 'Ingredienti'], ['fornitori', 'Fornitori']].map(([v, t]) => h('button', { 'aria-pressed': String(parte === v), onclick: () => { parte = v; archivio(); } }, t)));
 const archivio = () => parte === 'fornitori' ? fornitori() : ingredienti();
-function fornitori() { $('#pagina').replaceChildren(titolo('Archivio'), schedeArchivio(), h('section', { className: 'scheda' }, cercaFornitore(f => fornitore(f).catch(errore)))); }
+function fornitori() { $('#pagina').replaceChildren(titolo('Archivio'), schedeArchivio(), ruolo() === 'amministratore' ? h('div', { className: 'azioni' }, h('button', { className: 'forte', onclick: () => visibili().catch(errore) }, 'Scegli chi vedono gli operatori')) : '', h('section', { className: 'scheda' }, cercaFornitore(f => fornitore(f).catch(errore), true))); }
+async function visibili() {
+  const v = await D.rpc('fornitori_scelta'); if (vista !== 'archivio') return; const prima = !v.some(f => f.produzione), scelti = new Set(v.filter(f => prima ? f.proposto : f.produzione).map(f => f.id)); let q = '', solo = false;
+  const elenco = h('div'), salva = h('button', { className: 'forte largo', onclick: fai(async () => { const n = await D.rpc('imposta_fornitori', { p_ids: [...scelti] }); await D.aggiornaMemoria(); avviso(`Gli operatori vedono ${conta(n, 'fornitore', 'fornitori')}`); fornitori(); scrollTo(0, 0); }) }), testo = () => { salva.textContent = `Salva (${conta(scelti.size, 'fornitore', 'fornitori')})`; };
+  const vedi = () => { const r = v.filter(f => `${f.nome} ${f.categoria || ''}`.toLowerCase().includes(q) && (!solo || scelti.has(f.id))); elenco.replaceChildren(...(r.length ? r.map(f => h('label', { className: 'spunta voce' }, h('input', { type: 'checkbox', checked: scelti.has(f.id), onchange: e => { e.target.checked ? scelti.add(f.id) : scelti.delete(f.id); testo(); } }), h('span', {}, h('strong', {}, f.nome), h('small', {}, f.categoria || 'senza categoria')))) : [h('p', { className: 'vuoto' }, 'Nessun fornitore trovato.')])); };
+  $('#pagina').replaceChildren(indietro('Fornitori', fornitori), titolo('Fornitori di produzione', 'Gli operatori vedono solo quelli con la spunta.'), prima ? h('p', { className: 'attenzione' }, 'Ho già messo la spunta a merce, latticini e pasticceria, secondo le categorie di Ceraldi Fatture. È una proposta: controlla e salva.') : '',
+    h('section', { className: 'scheda' }, campo('Cerca', h('input', { type: 'search', id: 'cerca-visibili', placeholder: 'Nome o categoria', oninput: e => { q = e.target.value.trim().toLowerCase(); vedi(); } })), h('label', { className: 'spunta' }, h('input', { type: 'checkbox', onchange: e => { solo = e.target.checked; vedi(); } }), h('span', {}, 'Mostra solo quelli scelti')), elenco), h('div', { className: 'fisso' }, salva)); testo(); vedi(); scrollTo(0, 0);
+}
 async function fornitore(f) {
   const [p, l] = await Promise.all([D.rpc('prodotti_fornitore', { p_fornitore: f.id }), D.rpc('cerca_lotti', { p_testo: f.nome })]); if (vista !== 'archivio') return;
   const suoi = l.filter(x => x.fornitore === f.nome), elenco = h('div'), vedi = t => { const q = t.trim().toLowerCase(), r = p.filter(x => `${x.descrizione} ${x.codice || ''} ${nomeIng(ingrediente(x.ingrediente_id))}`.toLowerCase().includes(q));
@@ -195,7 +244,7 @@ async function abbina(forn, doc) {
   const d = await D.rpc('documenti_fornitore', { p_fornitore: forn.id }); doc ||= d[0]?.fattura_id;
   const righe = doc ? await D.rpc('righe_documento', { p_fattura: doc, p_fornitore: forn.id }) : []; if (vista !== 'archivio') return;
   P.replaceChildren(...capo, h('section', { className: 'scheda' }, h('h2', {}, forn.nome), d.length ? campo('Fattura', scelta(d.map(x => [x.fattura_id, `${x.numero || 'senza numero'} del ${giorno(x.data)}`]), doc, { onchange: e => abbina(forn, Number(e.target.value)).catch(errore) })) : h('p', {}, 'Nessuna fattura per questo fornitore.')),
-    ...righe.map(r => { const s = sceltaIng(r.ingrediente_id, {}, r.suggerimenti || []), mot = h('input', { placeholder: 'Obbligatorio se cambi un abbinamento' });
+    ...righe.filter(r => r.merce).map(r => { const s = sceltaIng(r.ingrediente_id, {}, r.suggerimenti || []), mot = h('input', { placeholder: 'Obbligatorio se cambi un abbinamento' });
       return h('form', { className: 'scheda abbina', onsubmit: fai(async () => { if (!s.value) throw new Error('Scegli un ingrediente'); await D.rpc('conferma_abbinamento', { p_riga: r.riga_id, p_fornitore: forn.id, p_ingrediente: s.value, p_motivo: mot.value || null }); avviso('Abbinamento confermato'); await abbina(forn, doc); }) }, h('strong', {}, r.descrizione), h('small', {}, [r.codice && 'cod. ' + r.codice, r.quantita != null && `${mostra(r.quantita)} ${r.unita || '(unità mancante)'}`].filter(Boolean).join(' · ')), h('p', { className: r.ingrediente_id ? 'nota' : 'segnala' }, r.ingrediente_id ? '✓ Confermato' : 'Da abbinare'), campo('Ingrediente', s), r.ingrediente_id && campo('Motivo del cambio', mot), h('button', {}, r.ingrediente_id ? 'Cambia' : 'Conferma')); }));
 }
 
@@ -245,7 +294,7 @@ async function avvia() {
   const io = D.sessione().utente, prima = D.memoria(); M = null; riepilogo = null;
   const b = await D.bozza().catch(() => null); if (b?.m && D.sessione()?.utente === io) M = b.m;
   disegna();
-  try { await D.aggiornaMemoria(); if (!prima || prima.ruolo !== ruolo()) disegna(); await manda(); }
+  try { await D.aggiornaMemoria(); if (!prima || prima.ruolo !== ruolo()) disegna(); else if (vista === 'ricevi' && !riepilogo && !M?.fornitore && !$('#cerca-fornitore')?.value && JSON.stringify(prima.fornitori) !== JSON.stringify(D.memoria().fornitori)) ricevi(); await manda(); }
   catch (e) { if (e.escluso || (e.accesso && !D.sessione())) { disegna(); const a = $('#attesa'); if (a) { a.textContent = `${e.message}.${D.sessione() ? ` Accesso eseguito con ${D.sessione().email}.` : ''}`; $('#pagina h1').textContent = 'Accesso non abilitato'; } else avviso(e.message, true); } else if (!prima) { const a = $('#attesa'); if (a) a.textContent = e.message + '.'; } }
 }
 const sveglia = () => { testa(); if (D.sessione() && navigator.onLine) manda().then(e => { if (vista === 'coda' && Object.keys(e).length) paginaCoda(); if (riepilogo?.attesa && Object.values(e).some(x => x?.id)) { riepilogo = Object.values(e).find(x => x?.id); if (vista === 'ricevi') ricevi(); } }).catch(() => {}); };
